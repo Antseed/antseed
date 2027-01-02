@@ -8,7 +8,7 @@ import { WORKER_E2E_CAPABILITY, WORKER_PROOF_CAPABILITY, workerE2EProviderCapabi
 import { Wallet } from 'ethers';
 import { createStreamingAdapter } from '@antseed/api-adapter';
 import { BoundedChunkBuffer } from './stream-buffer.js';
-import { faultCodeOf, mayStillBeCharged } from './errors.js';
+import { faultCodeOf } from './errors.js';
 import type { ProxyMux } from './proxy-mux.js';
 import { CHANNEL_RESERVE_IN_FLIGHT_CODE, CONNECTION_CAPABILITY_RESPONSE_AUTH_V1 } from '@antseed/protocol/messages';
 import type { SerializedHttpRequest, SerializedHttpResponse, SerializedHttpResponseChunk } from '@antseed/protocol/http';
@@ -73,7 +73,7 @@ function makeHandler(responses: SerializedHttpResponse[], freeTierDelegationsHea
     trackFreeUsageRequestService: vi.fn(),
     prepareFreeUsageOpen: vi.fn(async () => {}),
     estimateCostFromResponse: vi.fn(),
-    bpm: { clearRequestBilling: vi.fn(), markRequestCovered: vi.fn(), releaseRequestCoverage: vi.fn(), beginPaidRequest: vi.fn(), endPaidRequest: vi.fn(), trackVideoRetrieve: vi.fn(() => true), videoJobDuration: vi.fn(() => undefined), videoDeliveryUnsaved: vi.fn(() => false), recordVideoDelivered: vi.fn(), recordVideoFailed: vi.fn(), getActiveSession: vi.fn(() => null), getResponseAuthChannelId: vi.fn(() => null), isOpeningReservePending: vi.fn(() => false), isWorkerSeller: vi.fn(() => false), isRequestCovered: vi.fn(() => false), holdTopUps: vi.fn(() => () => {}), refuseTopUp: vi.fn() },
+    bpm: { clearRequestBilling: vi.fn(), markRequestCovered: vi.fn(), releaseRequestCoverage: vi.fn(), beginPaidRequest: vi.fn(), endPaidRequest: vi.fn(), trackVideoRetrieve: vi.fn(() => true), videoJobDuration: vi.fn(() => undefined), videoDeliveryUnsaved: vi.fn(() => false), recordVideoDelivered: vi.fn(), recordVideoFailed: vi.fn(), getActiveSession: vi.fn(() => null), getResponseAuthChannelId: vi.fn(() => null), isOpeningReservePending: vi.fn(() => false), isWorkerSeller: vi.fn(() => false) },
     handle402,
     applyExternalSpendingAuth: vi.fn(async () => {}),
   };
@@ -146,77 +146,6 @@ describe('BuyerRequestHandler TEE connection binding', () => {
       expect(faultCodeOf(err)).toBe('buyer-tee-connection-changed');
       expect(sendProxyRequest).not.toHaveBeenCalled();
     }
-  });
-});
-
-describe('BuyerRequestHandler connection wait', () => {
-  /** A handler whose connection opens, or fails to, only when told. */
-  const dialling = () => {
-    const { negotiator } = makeHandler([]);
-    const sendProxyRequest = vi.fn((_request: SerializedHttpRequest, onResponse: ProxyAnswer) => onResponse(response(200, {}), { streamingStart: false }));
-    let open!: () => void;
-    let fail!: (error: Error) => void;
-    const connection = new Promise((resolve, reject) => {
-      open = () => resolve({ state: ConnectionState.Connected, send: vi.fn(), on: vi.fn(), off: vi.fn(), channelBinding: null });
-      fail = reject;
-    });
-    const getMux = vi.fn(() => ({ sendProxyRequest, cancelProxyRequest: vi.fn(), activeRequestCount: () => 1 } as never));
-    const handler = new BuyerRequestHandler({}, {
-      localPeerId: toPeerId('4'.repeat(40)),
-      negotiator: negotiator as never,
-      verificationStorage: null,
-      verificationSampler: null,
-      getConnection: () => connection as never,
-      getMux,
-      getVerificationMux: () => ({ waitForResponseAuth: vi.fn(() => new Promise(() => {})) }) as never,
-      registerPaymentMux: vi.fn(),
-    });
-    return { handler, negotiator, sendProxyRequest, getMux, open, fail };
-  };
-
-  it.each(['opens', 'fails'])('ends with an aborted request, which sets up nothing when the connection %s later', async (later) => {
-    const { handler, negotiator, sendProxyRequest, getMux, open, fail } = dialling();
-    const unhandled = vi.fn();
-    process.on('unhandledRejection', unhandled);
-    try {
-      const controller = new AbortController();
-      let error: unknown;
-      const sent = handler.sendRequest(chatPeer(), chatRequest(), undefined, { signal: controller.signal, noNewReserve: true }).catch((e: unknown) => { error = e; });
-      await new Promise((resolve) => setImmediate(resolve));
-      expect(error).toBeUndefined();
-      controller.abort();
-      await new Promise((resolve) => setImmediate(resolve));
-      expect(String(error)).toMatch(/Request chat-request aborted/);
-      // Neither side's fault is claimed: whoever ended it knows why.
-      expect(faultCodeOf(error)).toBeNull();
-      if (later === 'opens') open();
-      else fail(new Error('dial timed out'));
-      await sent;
-      await new Promise((resolve) => setImmediate(resolve));
-      for (const touched of [getMux, sendProxyRequest, negotiator.getOrCreatePaymentMux, negotiator.bpm.refuseTopUp]) expect(touched).not.toHaveBeenCalled();
-      expect(unhandled).not.toHaveBeenCalled();
-    } finally {
-      process.off('unhandledRejection', unhandled);
-    }
-  });
-
-  it('leaves the connection to another request that waits for it', async () => {
-    const { handler, sendProxyRequest, open } = dialling();
-    const controller = new AbortController();
-    const given = handler.sendRequest(chatPeer(), chatRequest('given-up'), undefined, { signal: controller.signal }).catch(() => 'aborted');
-    const other = handler.sendRequest(chatPeer(), chatRequest('other'), undefined, { signal: new AbortController().signal });
-    controller.abort();
-    open();
-    expect(await given).toBe('aborted');
-    expect((await other).statusCode).toBe(200);
-    expect(sendProxyRequest.mock.calls.map(([request]) => request.requestId)).toEqual(['other']);
-  });
-
-  it('fails as the connection does when nothing was aborted', async () => {
-    const { handler, fail } = dialling();
-    const sent = handler.sendRequest(chatPeer(), chatRequest(), undefined, { signal: new AbortController().signal });
-    fail(new Error('dial refused'));
-    await expect(sent).rejects.toThrow('dial refused');
   });
 });
 
@@ -839,101 +768,6 @@ describe('BuyerRequestHandler seller timing', () => {
     await vi.advanceTimersByTimeAsync(30_000);
     expect((await answered).statusCode).toBe(200);
     expect(onPaymentWait).not.toHaveBeenCalled();
-  });
-
-  it('passes on that a request may not open a reserve', async () => {
-    for (const noNewReserve of [true, false]) {
-      const { handler, handle402, sendProxyRequest } = makeHandler([]);
-      sendProxyRequest.mockImplementationOnce(after(50, sellerWantsPayment)).mockImplementationOnce(after(50, ok));
-      const sent = handler.sendRequest(chatPeer(), chatRequest(), undefined, noNewReserve ? { noNewReserve } : {});
-      await vi.advanceTimersByTimeAsync(30_000);
-      expect((await sent).statusCode).toBe(200);
-      expect((handle402.mock.calls as unknown[][])[0]![4]).toBe(noNewReserve);
-    }
-  });
-
-  it('holds the seller\'s top-ups while a request that may not open a reserve runs, however it ends', async () => {
-    for (const [noNewReserve, fails] of [[true, false], [true, true], [false, false]]) {
-      const { handler, handle402, negotiator, sendProxyRequest } = makeHandler([]);
-      const steps: string[] = [];
-      negotiator.bpm.holdTopUps.mockImplementation(((peerId: string) => {
-        steps.push(`hold ${peerId}`);
-        return () => { if (!steps.includes('release')) steps.push('release'); };
-      }) as never);
-      sendProxyRequest.mockImplementationOnce(after(50, sellerWantsPayment)).mockImplementationOnce(after(50, ok));
-      handle402.mockImplementation(async () => {
-        steps.push('pay');
-        if (fails) throw new Error('refused');
-        return { action: 'retry' };
-      });
-      const sent = handler.sendRequest(chatPeer(), chatRequest(), undefined, { noNewReserve }).then(() => 'ok', () => 'failed');
-      await vi.advanceTimersByTimeAsync(1_000);
-      expect(await sent).toBe(fails ? 'failed' : 'ok');
-      expect(steps).toEqual(noNewReserve ? [`hold ${chatPeer().peerId}`, 'pay', 'release'] : ['pay']);
-    }
-  });
-
-  it('refuses a request that may not open a reserve but brings its own payment, before anything is stored or sent', async () => {
-    const { handler, negotiator, sendProxyRequest } = makeHandler([ok]);
-    const request = chatRequest();
-    for (const name of ['x-antseed-spending-auth', 'X-Antseed-Spending-Auth']) {
-      await expect(handler.sendRequest(chatPeer(), { ...request, headers: { ...request.headers, [name]: 'signed' } }, undefined, { noNewReserve: true }))
-        .rejects.toMatchObject({ code: 'invalid-request' });
-    }
-    for (const touched of [negotiator.applyExternalSpendingAuth, negotiator.bpm.holdTopUps, sendProxyRequest]) expect(touched).not.toHaveBeenCalled();
-  });
-
-  it('ends the payment wait of a request that may not open a reserve when it is aborted', async () => {
-    const { handler, handle402, sendProxyRequest } = makeHandler([]);
-    sendProxyRequest.mockImplementation(after(50, sellerWantsPayment));
-    // The seller never acknowledges: the wait fails after its own 30 s, unheard.
-    handle402.mockImplementation(() => new Promise((_, reject) => setTimeout(() => reject(new Error('lock timed out')), 30_000)));
-    const controller = new AbortController();
-    setTimeout(() => controller.abort(), 5_000);
-    const startedAt = Date.now();
-    const failed = handler.sendRequest(chatPeer(), chatRequest(), undefined, { signal: controller.signal, noNewReserve: true })
-      .catch((error: { attribution?: string; code?: string }) => `${error.attribution} ${error.code} after ${Date.now() - startedAt}`);
-    await vi.advanceTimersByTimeAsync(40_000);
-    // The payment took too long, not the seller.
-    expect(await failed).toBe('buyer payment-wait-timeout after 5000');
-    expect(sendProxyRequest).toHaveBeenCalledOnce();
-  });
-
-  it('says when a request that failed may still be charged for: only a paid one that went out unanswered', async () => {
-    const free = { inputUsdPerMillion: 0, outputUsdPerMillion: 0 };
-    const cases: Array<[string, boolean, { pricing?: typeof free; answers?: SerializedHttpResponse; throws?: boolean; covered?: boolean; controlPlane?: boolean }]> = [
-      ['paid', true, {}],
-      ['free', false, { pricing: free }],
-      ['covered by a free allowance', false, { covered: true }],
-      ['control plane', false, { controlPlane: true }],
-      ['never sent', false, { throws: true }],
-      ['answered with a 402 whose payment is not acknowledged', false, { answers: sellerWantsPayment }],
-    ];
-    for (const [name, charged, { pricing, answers, throws, covered, controlPlane }] of cases) {
-      const { handler, handle402, negotiator, sendProxyRequest } = makeHandler([]);
-      negotiator.bpm.isRequestCovered.mockReturnValue(covered === true);
-      sendProxyRequest.mockImplementation((request, onResponse) => {
-        if (throws) throw new Error('connection closed');
-        if (answers) after(50, answers)(request, onResponse);
-      });
-      handle402.mockImplementation(() => new Promise(() => {}));
-      const controller = new AbortController();
-      setTimeout(() => controller.abort(new Error('no answer in time')), 5_000);
-      const failed = handler.sendRequest(chatPeer(pricing), chatRequest(), undefined, { signal: controller.signal, noNewReserve: true, ...(controlPlane ? { controlPlane } : {}) })
-        .catch((error: unknown) => mayStillBeCharged(error));
-      await vi.advanceTimersByTimeAsync(10_000);
-      expect(await failed, name).toBe(charged);
-    }
-  });
-
-  it('returns a reserve 429 at once to a request that may not open a reserve', async () => {
-    const { handler, sendProxyRequest } = makeHandler([]);
-    const inFlight = response(429, { error: { code: CHANNEL_RESERVE_IN_FLIGHT_CODE, message: 'retry shortly' } });
-    sendProxyRequest.mockImplementationOnce(after(50, inFlight)).mockImplementation(after(50, ok));
-    const sent = handler.sendRequest(chatPeer(), chatRequest(), undefined, { noNewReserve: true });
-    await vi.advanceTimersByTimeAsync(30_000);
-    expect((await sent).statusCode).toBe(429);
-    expect(sendProxyRequest).toHaveBeenCalledOnce();
   });
 
   it('negotiates nothing when the payment-wait callback aborts the request', async () => {

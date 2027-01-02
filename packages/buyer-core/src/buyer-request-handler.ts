@@ -5,7 +5,6 @@ import {
   ANTSEED_SPENDING_AUTH_HEADER,
   VIDEO_DOWNLOAD_STREAM_HEADER,
   VIDEO_DOWNLOAD_STREAM_VERSION,
-  headerValue,
   isChannelReserveInFlight,
   isPermanentVideoTooLargeResponse,
   type SerializedHttpRequest,
@@ -38,7 +37,7 @@ import {
   selectTargetProtocolForRequest,
 } from '@antseed/api-adapter';
 import { CONNECTION_CAPABILITY_RESPONSE_AUTH_V1 } from '@antseed/protocol/messages';
-import { buyerFault, markMayStillBeCharged, newReserveRefused, peerFault } from './errors.js';
+import { buyerFault, peerFault } from './errors.js';
 import { adaptPeerFaultErrorResponse } from './peer-error-response.js';
 import {
   WORKER_ASSIGN_PATH,
@@ -125,16 +124,6 @@ export interface RequestExecutionOptions {
    * throws stops it before anything is negotiated.
    */
   onPaymentWait?: () => void;
-  /**
-   * Pay on the seller's open channel only, with what is locked in it now. When the request can only be paid with a
-   * new or larger reserve (there is no channel, or it is exhausted, was never opened on-chain, cannot catch up or can
-   * credit no more workers), it is rejected with a buyer fault. No reserve or top-up is signed or sent again, and an
-   * open channel is neither closed nor dropped. Its own NeedAuths never get a top-up, also after it ended, nor do
-   * those that name no request until the seller's answer starts. It cannot bring its own payment
-   * (`x-antseed-spending-auth`). It does not outwait the seller: `signal` also ends its payment wait, and a reserve
-   * 429 is returned instead of retried.
-   */
-  noNewReserve?: boolean;
 }
 
 export interface BuyerRequestHandlerConfig {
@@ -217,12 +206,6 @@ export function isCoveredByFreeAllowance(response: SerializedHttpResponse): bool
     name.toLowerCase() === FREE_TIER_SERVED_HEADER && value.trim().toLowerCase() === 'covered');
 }
 
-/** The seller's top-ups held for a request that may not lock new funds, and its payment negotiation while one runs. */
-type TopUpHold = { release: () => void; negotiation: Promise<unknown> | null };
-
-/** Whether an answer has arrived that the seller may charge for: what fails after it does not change that. */
-type ReceivedAnswer = { chargeable: boolean };
-
 /**
  * Handles buyer-side outbound request execution: connection setup, streaming,
  * timeouts, abort signals, 402 payment negotiation, and cost tracking.
@@ -245,34 +228,6 @@ export class BuyerRequestHandler {
     callbacks?: RequestStreamCallbacks,
     options?: RequestExecutionOptions,
   ): Promise<SerializedHttpResponse> {
-    // That header names a channel to pay on and is passed to the seller: refused before anything is stored or sent.
-    if (options?.noNewReserve && bringsSpendingAuth(req)) {
-      throw buyerFault(`noNewReserve cannot be combined with an ${ANTSEED_SPENDING_AUTH_HEADER} header`, 'invalid-request');
-    }
-    const releaseTopUps = options?.noNewReserve ? this._deps.negotiator?.bpm?.holdTopUps(peer.peerId) : undefined;
-    const topUpHold: TopUpHold | undefined = releaseTopUps && { release: releaseTopUps, negotiation: null };
-    const received: ReceivedAnswer = { chargeable: false };
-    try {
-      return await this._sendRequest(peer, req, received, callbacks, options, topUpHold);
-    } catch (error) {
-      if (received.chargeable) markMayStillBeCharged(error);
-      throw error;
-    } finally {
-      // An aborted request leaves its payment negotiation running: the hold ends with it.
-      if (topUpHold?.negotiation) void topUpHold.negotiation.then(topUpHold.release, topUpHold.release);
-      else topUpHold?.release();
-    }
-  }
-
-  private async _sendRequest(
-    peer: BuyerPeerView,
-    req: SerializedHttpRequest,
-    received: ReceivedAnswer,
-    callbacks?: RequestStreamCallbacks,
-    options?: RequestExecutionOptions,
-    /** Released when a successful answer starts; it can stream for long, and the channel fills meanwhile. */
-    topUpHold?: TopUpHold,
-  ): Promise<SerializedHttpResponse> {
     if (!req.requestId || typeof req.requestId !== "string") {
       throw buyerFault("requestId must be a non-empty string", 'invalid-request');
     }
@@ -280,8 +235,7 @@ export class BuyerRequestHandler {
     const opName = callbacks ? "sendRequestStream" : "sendRequest";
     debugLog(`[BuyerRequest] ${opName} ${req.method} ${req.path} → peer ${peer.peerId.slice(0, 12)}... (reqId=${req.requestId.slice(0, 8)})`);
 
-    // A connection still being opened is no longer waited for once the request is given up. It goes on opening: others may wait for it.
-    const conn = await untilAborted(this._deps.getConnection(peer), options?.signal, () => new Error(`Request ${req.requestId} aborted`));
+    const conn = await this._deps.getConnection(peer);
     debugLog(`[BuyerRequest] Connection to ${peer.peerId.slice(0, 12)}... state=${conn.state}`);
     if (options?.channelBinding !== undefined && conn.channelBinding !== options.channelBinding) {
       throw buyerFault(
@@ -299,7 +253,6 @@ export class BuyerRequestHandler {
       this._deps.registerPaymentMux(peer.peerId, negotiator.getOrCreatePaymentMux(peer.peerId, conn));
       // A retry reuses the request ID: an earlier covered attempt must not refuse this one's charge.
       negotiator.bpm?.releaseRequestCoverage(peer.peerId, req.requestId);
-      if (options?.noNewReserve) negotiator.bpm?.refuseTopUp(peer.peerId, req.requestId);
     }
 
     // Extract and strip x-antseed-spending-auth header if present (external auth compatibility)
@@ -690,7 +643,6 @@ export class BuyerRequestHandler {
         req,
         (response: SerializedHttpResponse, metadata) => {
           if (settled) return;
-          if (response.statusCode < 400) topUpHold?.release();
           // Mark a covered response as soon as its headers arrive: the seller's
           // NeedAuth travels on another mux and must not beat this.
           if (isCoveredByFreeAllowance(response)) negotiator?.bpm.markRequestCovered(peer.peerId, req.requestId);
@@ -931,8 +883,6 @@ export class BuyerRequestHandler {
           return { answer: await executeRequest(), session };
         } catch (error) {
           if (session) this._deps.negotiator?.bpm?.recordWorkerDelivery(peer.peerId, plainReq.requestId, null);
-          // The seller's claim for it can still be paid (see endPaidRequest), so the caller must know.
-          if (negotiator && bpm && attemptSent && !bpm.isRequestCovered(peer.peerId, req.requestId)) markMayStillBeCharged(error);
           throw error;
         }
       };
@@ -944,7 +894,6 @@ export class BuyerRequestHandler {
           // The channel credits as many workers as one can, and the pool now assigns others: settle
           // and close it (its workers are paid with it), then take them on a new channel.
           if ((error as { code?: unknown })?.code !== WORKER_SLOTS_FULL_CODE || !negotiator) throw error;
-          if (options?.noNewReserve) throw newReserveRefused(peer.peerId);
           const bpm = negotiator.bpm;
           const channelId = bpm?.getActiveSession(peer.peerId)?.sessionId;
           if (!channelId || !bpm?.workerSlotsFull(peer.peerId)) throw error;
@@ -984,8 +933,6 @@ export class BuyerRequestHandler {
           }
         }
         answered = true;
-        // Nothing is owed for an error answer (see estimateCostFromResponse).
-        received.chargeable = Boolean(negotiator) && !isFreeService && answer.statusCode < 400 && !isCoveredByFreeAllowance(answer);
         try {
           // Price what arrived before anything else runs: the seller's NeedAuth
           // for it is the next frame, travels on another mux, and is judged
@@ -1027,7 +974,7 @@ export class BuyerRequestHandler {
       for (let attempt = 1; ; attempt++) {
         const answer = await executeCountedRequest();
         if (!isChannelReserveInFlight(answer)) return answer;
-        if (options?.noNewReserve || attempt >= RESERVE_IN_FLIGHT_MAX_ATTEMPTS) return giveUpReserveRetry(answer);
+        if (attempt >= RESERVE_IN_FLIGHT_MAX_ATTEMPTS) return giveUpReserveRetry(answer);
         if (mux.activeRequestCount() === 0) {
           if (idleRetriesLeft === 0) return giveUpReserveRetry(answer);
           idleRetriesLeft -= 1;
@@ -1086,12 +1033,7 @@ export class BuyerRequestHandler {
           options.onPaymentWait();
           if (options.signal?.aborted) throw new Error(`Request ${req.requestId} aborted`);
         }
-        const negotiation = negotiator.handle402(paymentResponse, peer, conn, req, options?.noNewReserve === true);
-        if (topUpHold) topUpHold.negotiation = negotiation;
-        const result = options?.noNewReserve
-          ? await untilAborted(negotiation, options.signal, () => buyerFault(`Request ${req.requestId} aborted while it was being paid`, 'payment-wait-timeout'))
-          : await negotiation;
-        if (topUpHold) topUpHold.negotiation = null;
+        const result = await negotiator.handle402(paymentResponse, peer, conn, req);
         if (result.action === 'return') {
           return adaptPeerResponse(result.response);
         }
@@ -1475,22 +1417,6 @@ function abortableDelay(ms: number, signal: AbortSignal | undefined): Promise<bo
   });
 }
 
-/** Settles as `work` does, or rejects with `reason()` as soon as `signal` aborts; `work` then goes on unheard. */
-async function untilAborted<T>(work: Promise<T>, signal: AbortSignal | undefined, reason: () => Error): Promise<T> {
-  if (!signal) return work;
-  let onAbort = (): void => {};
-  const aborted = new Promise<never>((_, reject) => {
-    onAbort = () => reject(reason());
-    if (signal.aborted) onAbort();
-    else signal.addEventListener('abort', onAbort, { once: true });
-  });
-  try {
-    return await Promise.race([work, aborted]);
-  } finally {
-    signal.removeEventListener('abort', onAbort);
-  }
-}
-
 /** True when a 402 body carries the seller's payment_required contract (flat or wrapped). */
 function isPaymentRequired402(response: SerializedHttpResponse): boolean {
   try {
@@ -1724,10 +1650,6 @@ function resolveRequestBilling(
   return { requestedService, routedService, billingRoute, videoRoute, freeByPrice };
 }
 
-function bringsSpendingAuth(request: SerializedHttpRequest): boolean {
-  return headerValue(request.headers, ANTSEED_SPENDING_AUTH_HEADER) !== undefined;
-}
-
 /**
  * Free/paid gate for a final serialized request to `peer`, mirroring the exact
  * service extraction, billing-route resolution, and free predicate used in
@@ -1737,7 +1659,9 @@ export function isRequestFreeByPrice(
   peer: BuyerPeerView,
   request: SerializedHttpRequest,
 ): boolean {
-  if (bringsSpendingAuth(request)) return false;
+  if (Object.keys(request.headers).some((name) => name.toLowerCase() === ANTSEED_SPENDING_AUTH_HEADER)) {
+    return false;
+  }
   const { billingRoute, videoRoute, freeByPrice } = resolveRequestBilling(peer, request);
   if (videoRoute && !billingRoute?.unitModel) return false;
   return freeByPrice;

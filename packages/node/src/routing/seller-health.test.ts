@@ -61,118 +61,37 @@ const unstreamed = (book: SellerHealthBook, s: Seller, outputTokens: number, dur
 const streamedAt = (book: SellerHealthBook, s: Seller, tokensPerSecond: number, firstTokenMs = 500): void =>
   book.recordSuccess(s.peerId, s.serviceId, NOW, { firstTokenMs, streamed: true, streamMs: 1000, outputTokens: tokensPerSecond });
 
-describe('hanging and dripping sellers', () => {
-  const STREAMED = { inputTokens: 1_000, outputTokens: 400, streamed: true };
-  const stream = (book: SellerHealthBook, s: Seller, firstTokenMs: number, times = 1, at = NOW, outputTokens = 100, streamMs = 2_000): void => {
-    for (let i = 0; i < times; i += 1) book.recordSuccess(s.peerId, s.serviceId, at, { firstTokenMs, streamMs, outputTokens, streamed: true });
-  };
+describe('how long to wait for a seller the buyer has too little data on', () => {
+  const a = seller('a', 1, 1);
 
-  it('bounds the wait for a stream of a seller with too little data by what the others take, never under a minute', () => {
-    const book = new SellerHealthBook();
-    expect(adaptiveFirstTokenTimeoutMs(null, 400, true)).toBeNull();
+  it('bounds the wait for its stream by what the others take, from one to two minutes', () => {
     expect(adaptiveFirstTokenTimeoutMs(null, 400, true, 1_000)).toBe(60_000);
     expect(adaptiveFirstTokenTimeoutMs(null, 400, true, 20_000)).toBe(80_000);
     expect(adaptiveFirstTokenTimeoutMs(null, 400, true, 500_000)).toBe(120_000);
-    // Without a stream, nothing arrives before the whole answer is made: the full timeout.
-    expect(adaptiveFirstTokenTimeoutMs(null, 1, false, 1_000)).toBeNull();
-    const a = seller('a', 1, 1);
-    stream(book, a, 500);
-    expect(adaptiveFirstTokenTimeoutMs(book.stats(a.peerId, a.serviceId, NOW), 400, true, 1_000)).toBe(60_000);
-    // Two answers are enough data: its own usual time counts, as before.
-    stream(book, a, 500);
-    expect(adaptiveFirstTokenTimeoutMs(book.stats(a.peerId, a.serviceId, NOW), 400, true, 25_000)).toBe(30_000);
+    // One answer is too little data, with or without a stream.
+    for (const record of [streamedAt, unstreamed]) {
+      const book = new SellerHealthBook();
+      record(book, a, 100, 500);
+      expect(adaptiveFirstTokenTimeoutMs(book.stats(a.peerId, a.serviceId, NOW), 400, true, 20_000)).toBe(80_000);
+    }
   });
 
   it('bounds the wait for the first stream of a model when the seller only answered others', () => {
     const book = new SellerHealthBook();
-    const a = seller('a', 1, 1);
-    stream(book, a, 500, 6);
+    for (let i = 0; i < 6; i += 1) streamedAt(book, a, 100);
     const stats = book.stats(a.peerId, 'model-y', NOW)!;
     expect(stats).toMatchObject({ successes: 3, firstTokenMs: null });
-    expect(adaptiveFirstTokenTimeoutMs(stats, 400, true, 1_000)).toBe(60_000);
+    expect(adaptiveFirstTokenTimeoutMs(stats, 400, true, 20_000)).toBe(80_000);
     expect(adaptiveFirstTokenTimeoutMs(stats, 400, true)).toBeNull();
-    expect(adaptiveFirstTokenTimeoutMs(stats, 400, false, 1_000)).toBeNull();
+    expect(adaptiveFirstTokenTimeoutMs(stats, 400, false, 20_000)).toBeNull();
   });
 
-  it('ranks a seller that drips a short answer behind one that does not', () => {
-    const drips = seller('a', 1, 1);
-    const steady = seller('b', 1.1, 1.1);
+  it('keeps the full timeout without a stream or a time to go by, and the own time of a seller that has one', () => {
+    expect(adaptiveFirstTokenTimeoutMs(null, 400, true)).toBeNull();
+    expect(adaptiveFirstTokenTimeoutMs(null, 400, false, 20_000)).toBeNull();
     const book = new SellerHealthBook();
-    // 10 tokens over 20 s: too few to prove a speed, plenty to show a crawl.
-    stream(book, drips, 500, 3, NOW, 10, 20_000);
-    stream(book, steady, 500, 3);
-    expect(book.stats(drips.peerId, drips.serviceId, NOW)).toMatchObject({ tokensPerSecond: null, shortStreamTokensPerSecond: 0.5 });
-    expect(order([drips, steady], book, { spreadTolerance: 0 }, STREAMED).ordered[0]).toBe(steady);
-  });
-
-  it('lets quick short streams end the slowdown of a crawling one', () => {
-    const recovers = seller('a', 1, 1);
-    const steady = seller('b', 1.1, 1.1);
-    const book = new SellerHealthBook();
-    stream(book, recovers, 500, 1, NOW, 10, 20_000);
-    stream(book, steady, 500, 6);
-    const pool = (): Seller[] => order([recovers, steady], book, {}, STREAMED).pool;
-    expect(pool()).toEqual([steady]);
-    // 10 tokens in 0.2 s: too few to prove a speed, but no crawl. One is not enough, a tiny one says nothing.
-    stream(book, recovers, 500, 1, NOW, 10, 200);
-    stream(book, recovers, 500, 5, NOW, 2, 200);
-    expect(pool()).toEqual([steady]);
-    stream(book, recovers, 500, 4, NOW, 10, 200);
-    expect(book.stats(recovers.peerId, recovers.serviceId, NOW)!.shortStreamTokensPerSecond).toBeNull();
-    expect(pool()).toContain(recovers);
-    // A stream long enough to measure ends it at once, and the slowdown survives a restart until then.
-    stream(book, recovers, 500, 1, NOW, 10, 20_000);
-    const restored = SellerHealthBook.parse(JSON.parse(JSON.stringify(book.serialize(NOW))), NOW);
-    expect(restored.stats(recovers.peerId, recovers.serviceId, NOW)!.shortStreamTokensPerSecond).toBe(0.5);
-    stream(book, recovers, 500, 1, NOW, 100, 2_000);
-    expect(book.stats(recovers.peerId, recovers.serviceId, NOW)).toMatchObject({ tokensPerSecond: 50, shortStreamTokensPerSecond: null });
-  });
-
-  it.each<[string, number, number, number]>([
-    ['one crawl long enough to measure', 1, 20, 40_000],
-    ['crawls just under the slow-drip time', 5, 5, 4_999],
-  ])('keeps the slowdown of a crawling seller through %s', (_name, times, tokens, ms) => {
-    const crawls = seller('a', 1, 1);
-    const steady = seller('b', 1.1, 1.1);
-    const book = new SellerHealthBook();
-    // Once fast, so its measured speed alone would put it back.
-    stream(book, crawls, 500, 1, NOW, 160, 2_000);
-    stream(book, crawls, 500, 3, NOW, 10, 20_000);
-    stream(book, steady, 500, 6);
-    stream(book, crawls, 500, times, NOW, tokens, ms);
-    expect(book.stats(crawls.peerId, crawls.serviceId, NOW)!.shortStreamTokensPerSecond).toBeLessThanOrEqual(1);
-    expect(order([crawls, steady], book, {}, STREAMED).pool).toEqual([steady]);
-  });
-
-  it('starts no slowdown from a slow stream long enough to measure', () => {
-    const book = new SellerHealthBook();
-    const a = seller('a', 1, 1);
-    stream(book, a, 500, 1, NOW, 20, 40_000);
-    expect(book.stats(a.peerId, a.serviceId, NOW)).toMatchObject({ tokensPerSecond: 0.5, shortStreamTokensPerSecond: null });
-  });
-
-  it('never reads a speed from a short answer that was quick or tiny', () => {
-    const book = new SellerHealthBook();
-    const a = seller('a', 1, 1);
-    stream(book, a, 500, 1, NOW, 10, 100);
-    stream(book, a, 500, 1, NOW, 19, 4_000);
-    stream(book, a, 500, 1, NOW, 2, 20_000);
-    expect(book.stats(a.peerId, a.serviceId, NOW)!.tokensPerSecond).toBeNull();
-  });
-
-  it('forgives the failures of an outage and nothing else', () => {
-    const book = new SellerHealthBook();
-    const a = seller('a', 1, 1);
-    stream(book, a, 500, 4);
-    book.recordFailure(a.peerId, a.serviceId, NOW, 'response failed verification', 3);
-    for (let i = 0; i < 6; i += 1) book.recordFailure(a.peerId, a.serviceId, NOW, 'request failed');
-    book.forgiveFailures(a.peerId, a.serviceId, NOW, 6);
-    expect(book.stats(a.peerId, a.serviceId, NOW)).toMatchObject({ successes: 4, failures: 3, firstTokenMs: 500 });
-    book.forgiveFailures(a.peerId, a.serviceId, NOW, 50);
-    expect(book.stats(a.peerId, a.serviceId, NOW)!.failures).toBe(0);
-    // A model without a record gets none.
-    book.forgiveFailures(a.peerId, 'model-y', NOW, 1);
-    expect(book.hasRecord(a.peerId, 'model-y')).toBe(false);
+    for (let i = 0; i < 2; i += 1) streamedAt(book, a, 100);
+    expect(adaptiveFirstTokenTimeoutMs(book.stats(a.peerId, a.serviceId, NOW), 400, true, 20_000)).toBe(30_000);
   });
 });
 

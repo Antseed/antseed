@@ -72,16 +72,6 @@ const REQUEST_BILLING_TTL_MS = 5 * 60_000;
 const COVERED_REQUEST_TTL_MS = 60 * 60_000;
 const MAX_COVERED_REQUESTS = 10_000;
 const coveredRequestKey = (sellerPeerId: string, requestId: string): string => `${sellerPeerId.toLowerCase()}\n${requestId}`;
-/** Note `key`, oldest first, for as long as a covered request is remembered. */
-function rememberRequest(marks: Map<string, number>, key: string): void {
-  const now = Date.now();
-  for (const [id, markedAt] of marks) {
-    if (marks.size < MAX_COVERED_REQUESTS && now - markedAt < COVERED_REQUEST_TTL_MS) break;
-    marks.delete(id);
-  }
-  marks.delete(key);
-  marks.set(key, now);
-}
 /** Accepted video jobs awaiting delivery are remembered this long (matches job routes). */
 const VIDEO_JOB_TTL_MS = 30 * 24 * 60 * 60_000;
 const MAX_VIDEO_JOBS = 1_000;
@@ -436,8 +426,6 @@ export class BuyerPaymentManager {
   private readonly _verifiedCost = new Map<string, bigint>();
   /** sellerPeerId -> paid requests dispatched and not yet answered */
   private readonly _inFlightPaidRequests = new Map<string, number>();
-  /** Requests per seller that may lock nothing more (`noNewReserve`) and wait for its answer. */
-  private readonly _topUpHolds = new Map<string, number>();
   /** Per seller: the tail of the queue of reserve top-ups (see topUpReserve). */
   private readonly _topUpLocks = new Map<string, Promise<unknown>>();
   /** Per seller: top-ups queued or running, so one that waited can tell. */
@@ -479,8 +467,6 @@ export class BuyerPaymentManager {
    * they were marked. Nothing is owed for them, so a NeedAuth naming one is refused.
    */
   private readonly _coveredRequests = new Map<string, number>();
-  /** Requests whose payment must not top up the reserve (`refuseTopUp`), kept like the covered ones. */
-  private readonly _topUpRefusals = new Map<string, number>();
   /**
    * sellerPeerId -> requestId -> what the seller can still be paid for on the
    * active channel: a response the buyer received and priced, or an attempt it
@@ -1101,11 +1087,6 @@ export class BuyerPaymentManager {
     return this._pendingReserveAuth.has(sellerPeerId);
   }
 
-  /** What the live channel has locked on-chain while a reserve or top-up is still unconfirmed; null when none is. */
-  getConfirmedReserve(sellerPeerId: string): bigint | null {
-    return this._pendingReserveAuth.get(sellerPeerId)?.confirmedAmount ?? null;
-  }
-
   /** Whether the live channel's opening reserve is still unconfirmed: no AuthAck and no on-chain read has shown it. */
   isOpeningReservePending(sellerPeerId: string): boolean {
     return this._pendingReserveAuth.get(sellerPeerId)?.confirmedAmount === 0n;
@@ -1147,15 +1128,13 @@ export class BuyerPaymentManager {
     paymentMux: PaymentMux,
     targetCumulative?: bigint,
     requestId?: string,
-    /** Sign within the current reserve only; a later request asks for the top-up. */
-    noTopUp = false,
   ): Promise<string> {
     const { sessionId, topUp } = await this._withSellerLock(sellerPeerId, () => this._extendCurrentSpendingAuth(
       sellerPeerId, minBudgetPerRequest, paymentMux, targetCumulative, requestId,
     ));
     // Sent after the SpendingAuth so the seller processes the higher cumulative
     // first, meeting the on-chain settle threshold for topUp.
-    if (topUp && !noTopUp) await this._topUpAfterSpendAuthBestEffort(sellerPeerId, paymentMux, 'extendCurrentSpendingAuth');
+    if (topUp) await this._topUpAfterSpendAuthBestEffort(sellerPeerId, paymentMux, 'extendCurrentSpendingAuth');
     return sessionId;
   }
 
@@ -2065,19 +2044,6 @@ export class BuyerPaymentManager {
     return (this._inFlightPaidRequests.get(sellerPeerId) ?? 0) > 0 || (this._topUpsQueued.get(sellerPeerId) ?? 0) > 0;
   }
 
-  /** Answer this seller's NeedAuths that name no request without a reserve top-up until the returned function is first called. */
-  holdTopUps(sellerPeerId: string): () => void {
-    this._topUpHolds.set(sellerPeerId, (this._topUpHolds.get(sellerPeerId) ?? 0) + 1);
-    let released = false;
-    return () => {
-      if (released) return;
-      released = true;
-      const remaining = (this._topUpHolds.get(sellerPeerId) ?? 0) - 1;
-      if (remaining > 0) this._topUpHolds.set(sellerPeerId, remaining);
-      else this._topUpHolds.delete(sellerPeerId);
-    };
-  }
-
   /** Count a paid request to this seller as in flight until endPaidRequest. */
   beginPaidRequest(sellerPeerId: string): void {
     this._inFlightPaidRequests.set(sellerPeerId, (this._inFlightPaidRequests.get(sellerPeerId) ?? 0) + 1);
@@ -2524,14 +2490,8 @@ export class BuyerPaymentManager {
       await this._handleOneOffNeedAuth(sellerPeerId, payload, paymentMux);
       return;
     }
-    // A NeedAuth that names no request may be for any: also read on arrival, as signing can outlast the hold.
-    const held = !payload.requestId && this._topUpHolds.has(sellerPeerId);
     const topUp = await this._withSellerLock(sellerPeerId, () => this._signForNeedAuth(sellerPeerId, payload, paymentMux));
-    // Delivered work is paid either way; without the top-up, a later NeedAuth or 402 asks for it again.
-    const refused = payload.requestId
-      ? this.refusesTopUp(sellerPeerId, payload.requestId)
-      : held || this._topUpHolds.has(sellerPeerId);
-    if (topUp && !refused) await this._topUpAfterSpendAuthBestEffort(sellerPeerId, paymentMux, 'handleNeedAuth');
+    if (topUp) await this._topUpAfterSpendAuthBestEffort(sellerPeerId, paymentMux, 'handleNeedAuth');
   }
 
   /**
@@ -3536,25 +3496,6 @@ export class BuyerPaymentManager {
     return this._cumulativeAmount.get(sellerPeerId) ?? 0n;
   }
 
-  /**
-   * What the buyer has received from this seller on the live channel and not signed for yet: the seller already counts
-   * it as spent. An answer an older seller would bill higher counts as that seller bills it. Null while a paid request
-   * runs, whose cost is not known. An attempt that was cut off with nothing the buyer can price (see endPaidRequest) is
-   * not in it.
-   */
-  getUnsignedSpend(sellerPeerId: string): bigint | null {
-    if (this._inFlightPaidRequests.has(sellerPeerId)) return null;
-    // Counted costs that could not be signed yet, and those of answers no NeedAuth was handled for.
-    const counted = this.getVerifiedCost(sellerPeerId) - this.getCumulativeAmount(sellerPeerId);
-    let unsigned = counted > 0n ? counted : 0n;
-    for (const record of this._requestLedgers.get(sellerPeerId)?.values() ?? []) {
-      if (record.sellerBilledNothing) continue;
-      const older = record.olderSellerCostUsdc ?? 0n;
-      unsigned += older > record.costUsdc ? older : record.costUsdc;
-    }
-    return unsigned;
-  }
-
   /** The highest cumulative the seller has reported accepting on the active channel (0 if none yet). */
   getSellerAcceptedCumulative(sellerPeerId: string): bigint {
     const accepted = this._sellerAccepted.get(sellerPeerId);
@@ -3838,26 +3779,23 @@ export class BuyerPaymentManager {
     this._workerDeliveries.markFree(sellerPeerId, requestId);
     // Nothing is owed for it, even once the covered record below expires.
     this._requestLedgers.get(sellerPeerId)?.delete(requestId);
-    rememberRequest(this._coveredRequests, coveredRequestKey(sellerPeerId, requestId));
+    const key = coveredRequestKey(sellerPeerId, requestId);
+    const now = Date.now();
+    for (const [id, markedAt] of this._coveredRequests) {
+      if (this._coveredRequests.size < MAX_COVERED_REQUESTS && now - markedAt < COVERED_REQUEST_TTL_MS) break;
+      this._coveredRequests.delete(id);
+    }
+    this._coveredRequests.delete(key);
+    this._coveredRequests.set(key, now);
   }
 
   /**
    * A new attempt of `requestId` is going to `sellerPeerId`: a retry keeps the
    * request ID, and if this attempt is paid its NeedAuth is legitimate even when
-   * an earlier attempt was covered, and may top up even when that one refused to (`refuseTopUp`).
+   * an earlier attempt was covered.
    */
   releaseRequestCoverage(sellerPeerId: string, requestId: string): void {
     this._coveredRequests.delete(coveredRequestKey(sellerPeerId, requestId));
-    this._topUpRefusals.delete(coveredRequestKey(sellerPeerId, requestId));
-  }
-
-  /** Paying for this attempt of `requestId` never tops up the reserve, also once it was answered or given up. */
-  refuseTopUp(sellerPeerId: string, requestId: string): void {
-    rememberRequest(this._topUpRefusals, coveredRequestKey(sellerPeerId, requestId));
-  }
-
-  refusesTopUp(sellerPeerId: string, requestId: string | undefined): boolean {
-    return requestId !== undefined && this._topUpRefusals.has(coveredRequestKey(sellerPeerId, requestId));
   }
 
   /** Whether `sellerPeerId` served the current attempt of `requestId` from a free allowance. */

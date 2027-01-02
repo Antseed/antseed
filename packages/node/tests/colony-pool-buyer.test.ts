@@ -520,18 +520,6 @@ describe('buyer requests to colony pools', () => {
     expect(billing.get('rollover-1')?.context).toMatchObject({ provider: 'colony-pool', service: 'qwen' });
   });
 
-  it('keeps a channel full of workers open for a request that may not open a reserve', async () => {
-    const closed: unknown[] = [];
-    const pool = fakePool({
-      bpm: { getActiveSession: () => ({ sessionId: `0x${'ab'.repeat(32)}` }), latestSpendingAuth: () => null, creditableWorkers: () => [], workerSlotsFull: () => true },
-      negotiator: { requestChannelClose: async (_peer: string, _conn: unknown, options: unknown) => { closed.push(options); return { status: 'closed' }; } },
-    });
-    await expect(pool.handler.sendRequest(peer, chatRequest('kept-1'), undefined, { noNewReserve: true }))
-      .rejects.toMatchObject({ code: 'buyer-session-state', attribution: 'buyer' });
-    expect(closed).toEqual([]);
-    expect(pool.wire.filter((req) => req.path !== WORKER_ASSIGN_PATH)).toHaveLength(0);
-  });
-
   it('binds a request for a service the pool prices at zero to the zero channel, with no payment, beside a paid channel', async () => {
     const channel = `0x${'ab'.repeat(32)}`;
     const latest = { channelId: channel, cumulativeAmount: '9000', metadata: '0x00', signature: `0x${'11'.repeat(65)}` };

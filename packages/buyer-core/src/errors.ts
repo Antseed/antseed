@@ -4,7 +4,7 @@ export type FaultAttribution = 'buyer' | 'peer' | 'unknown';
 const ERROR_CODES = [
   'node-not-started', 'node-stopped', 'invalid-request', 'buyer-stream-limit',
   'buyer-budget-too-low', 'buyer-reserve-misconfigured', 'buyer-session-state',
-  'buyer-deposits-insufficient', 'buyer-reserve-topup-timeout', 'payment-wait-timeout', 'buyer-transport-closed',
+  'buyer-deposits-insufficient', 'buyer-reserve-topup-timeout', 'buyer-transport-closed',
   'buyer-tee-connection-changed', 'invalid-spending-auth-header',
   'chain-rpc-unavailable', 'peer-not-authorized', 'peer-protocol-violation',
 ] as const;
@@ -40,14 +40,6 @@ export function buyerFault(
   return new AntseedRequestError(message, code, 'buyer', options);
 }
 
-/** Paying the seller would take a new or larger reserve, which the request may not lock (`noNewReserve`). */
-export function newReserveRefused(sellerPeerId: string): AntseedRequestError {
-  return buyerFault(
-    `Seller ${sellerPeerId.slice(0, 12)}... needs a new payment reserve, which this request may not open`,
-    'buyer-session-state',
-  );
-}
-
 export function peerFault(
   message: string,
   code: AntseedErrorCode,
@@ -78,16 +70,6 @@ export function faultCodeOf(err: unknown, depth = 0): AntseedErrorCode | null {
     return faultCodeOf(err.cause, depth + 1);
   }
   return null;
-}
-
-/** Marks the error of a paid request that reached the seller and got no whole answer. */
-export function markMayStillBeCharged(err: unknown): void {
-  if (err instanceof Error) (err as Error & { mayStillBeCharged?: boolean }).mayStillBeCharged = true;
-}
-
-/** Whether the seller may still charge for the request that failed with this error: it can finish the answer all the same. */
-export function mayStillBeCharged(err: unknown): boolean {
-  return (err as { mayStillBeCharged?: unknown } | null)?.mayStillBeCharged === true;
 }
 
 const ANTSEED_ERROR_CODES: ReadonlySet<AntseedErrorCode> = new Set(ERROR_CODES);

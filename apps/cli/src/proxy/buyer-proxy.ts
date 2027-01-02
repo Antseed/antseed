@@ -1,4 +1,4 @@
-import { nativeVideoRoute, parseJsonObject, type NativeVideoProtocol } from '@antseed/api-adapter'
+import { nativeVideoRoute, type NativeVideoProtocol } from '@antseed/api-adapter'
 import { ResourceRoutes } from './resource-routes.js'
 import { prepareVideoRequest, recordVideoAcceptance } from './native-video-proxy.js'
 import { downloadVideo, VideoDownloadSlots } from './video-download.js'
@@ -10,7 +10,6 @@ import {
   sanitizeStreamErrorTrailerValue,
 } from '../http/stream-interruption.js'
 import { BUYER_SHUTDOWN_DRAIN_MS } from '../shutdown-timeouts.js'
-import { withDeadlineFallback } from '../deadline.js'
 import { randomUUID } from 'node:crypto'
 import { buildRoutingServices, findPinnedRoutingService, routingServiceFreeStatus } from './routing-services.js'
 import { readFileSync, watchFile, unwatchFile } from 'node:fs'
@@ -32,14 +31,11 @@ import {
   SELLER_SELF_HEALTH_FAILING_CODE,
   isFreeTierExhaustedResponse,
   isRequestFreeByPrice,
-  computeCostUsdc,
   computeTrustScore,
-  estimatePromptTokensForChecks,
   decodeSweepRequest,
   decodeTransferRequest,
   faultAttributionOf,
   faultCodeOf,
-  mayStillBeCharged,
   isModelRouteCoolingDown,
   isModelRouteEligible,
   modelRouteReputationScore,
@@ -49,13 +45,11 @@ import {
   verificationServiceKey,
   DIFF_VERIFICATION_REPUTATION_MULTIPLIER,
   peerSupportsCooperativeClose,
-  requestedMaxOutputTokens,
   isRoutingSelection,
   DEFAULT_BUYER_IDENTITY,
   rankModelRoutes,
   rotateEqualReputationHead,
   SellerHealthBook,
-  SELLER_SPREAD_TOLERANCE,
   orderAdaptiveRoutes,
   reportedSuccessPrior,
   adaptiveFirstTokenTimeoutMs,
@@ -67,7 +61,6 @@ import {
   type BuyerSpendEvent,
   type ServiceHealth,
   type ResponseAuthEvent,
-  type AdaptiveRouteInput,
   type AdaptiveRouteScore,
   type SellerSuccessSample,
   type RouteRequestShape,
@@ -91,7 +84,6 @@ import {
   FlaggedPeers,
   isChannelReserveInFlight,
 } from '@antseed/node'
-import { CHANNEL_KIND } from '@antseed/node/payments'
 import { encodeServedSelection, ROUTE_SELECTION_HEADER, type RouteSelection, type ServedSelection } from './route-selection.js'
 import { canonicalModelKey } from '@antseed/node/model-identity'
 import {
@@ -199,7 +191,6 @@ import {
   type PeerHealthEntry,
 } from './peer-health.js'
 import { PeerAttributionTracker, HEARTBEAT_MS } from './peer-attribution.js'
-import { OutageRecovery, PROBE_BASE_DELAY_MS, PROBE_MAX_FAILURE_MS, type ProbeBlock } from './outage-recovery.js'
 import { classifySellerStream, isEmptyAnswer, isSellerVerificationFailure, readAnswerBody, SseStreamTracker, summarizeStreamedReply, type SellerStreamVerdict } from './response-quality.js'
 import { completedStreamDispatch, dispatchInterruption, type CompletedPeerDispatch } from './dispatch-result.js'
 import { estimateAnthropicPromptTokens, isCountTokensPath } from './count-tokens.js'
@@ -244,7 +235,6 @@ import {
   rankingPreferences,
   secretsMatch,
   routingServicePolicy,
-  type PolicyOrderingAccessors,
   type PolicyPeerFacts,
 } from './route-policy.js'
 
@@ -513,25 +503,7 @@ type FailedAttempt = {
    * count only when another seller then serves it.
    */
   sellerOnly: boolean
-  /**
-   * It took long to fail, or broke its stream: no outage, so an answer does not take it back. `seller` when the seller
-   * was reached; `connection` when nothing came, which an outage on the buyer's side explains as well.
-   */
-  keep?: ProbeBlock
   weight: number
-}
-
-/**
- * Whether a seller's failure is an outage's: one an answer takes back. `doubtful`: only if the buyer's side turns out to
- * be at fault.
- */
-type OutageVerdict = 'outage' | 'doubtful' | 'none'
-
-/** Whether a failure is an outage's (`_recordSellerFailure`). `buyerAtFault`: an outage on the buyer's side is already suspected. */
-function outageOf(failure: FailedAttempt, buyerAtFault = false): OutageVerdict {
-  if (!failure.sellerOnly || failure.keep === 'seller') return 'none'
-  if (failure.keep === undefined || buyerAtFault) return 'outage'
-  return 'doubtful'
 }
 
 /** A buyer-authored payment negotiation failure, flat or adapted to a model API's error shape. */
@@ -562,11 +534,8 @@ export function healthStatusFor(response: { statusCode: number; body: Uint8Array
 /** @internal Exported for tests. */
 export function classifyFailedAttempt(result: DispatchFailure): FailedAttempt {
   if (result.emptyAnswer) return { description: 'answered with no text or tool call', sellerOnly: false, weight: 1 }
-  if (result.timedOut) return { description: result.errorMessage ?? 'no answer in time', sellerOnly: true, keep: result.streamBegan ? 'seller' : 'connection', weight: 0.5 }
-  if (result.errorMessage) {
-    const keep = result.streamBegan ? 'seller' : result.slow ? 'connection' : undefined
-    return { description: `request failed (${result.errorMessage.split('\n')[0]!.slice(0, 120)})`, sellerOnly: true, ...(keep ? { keep } : {}), weight: 1 }
-  }
+  if (result.timedOut) return { description: result.errorMessage ?? 'no answer in time', sellerOnly: true, weight: 0.5 }
+  if (result.errorMessage) return { description: `request failed (${result.errorMessage.split('\n')[0]!.slice(0, 120)})`, sellerOnly: true, weight: 1 }
   // Busy is not broken: it costs the seller less, and only when another seller served.
   if (result.statusCode === 429) return { description: 'HTTP 429 (busy)', sellerOnly: false, weight: 0.5 }
   // The buyer's own payment state with the seller (a catch-up still short, a
@@ -574,7 +543,7 @@ export function classifyFailedAttempt(result: DispatchFailure): FailedAttempt {
   // like busy, not as a broken seller.
   if (isBuyerPaymentNegotiationError(result.responseBody)) return { description: `HTTP ${result.statusCode} (payment catch-up pending)`, sellerOnly: false, weight: 0.5 }
   const sellerOnly = result.statusCode >= 500 || result.statusCode === 401 || result.statusCode === 403 || result.statusCode === 408
-  return { description: `HTTP ${result.statusCode}`, sellerOnly, ...(sellerOnly && (result.slow || result.statusCode === 408) ? { keep: 'seller' } : {}), weight: 1 }
+  return { description: `HTTP ${result.statusCode}`, sellerOnly, weight: 1 }
 }
 
 /**
@@ -618,34 +587,6 @@ function requestShape(request: SerializedHttpRequest): RouteRequestShape {
   }
 }
 
-/** The most held back of the stream of a seller tried early, waiting for its answer to begin. */
-const MAX_HELD_STREAM_BYTES = 1024 * 1024
-
-/** Room for a seller that counts the prompt a little differently, such as one on another version. */
-const PROMPT_ESTIMATE_MARGIN = 1.25
-
-/**
- * The most a chat request, as it is sent, can cost on a route, as its seller estimates it before serving one from an
- * open channel; null when that cannot be told, as for priced output the request sets no limit to.
- */
-function estimateMaxCostUsdc(
-  request: SerializedHttpRequest,
-  route: { inputUsdPerMillion: number | null; outputUsdPerMillion: number | null },
-): bigint | null {
-  const { inputUsdPerMillion, outputUsdPerMillion } = route
-  // Null too for a route priced by the unit.
-  if (inputUsdPerMillion === null || outputUsdPerMillion === null) return null
-  const body = parseJsonObject(request.body)
-  if (!body) return null
-  const maxOutputTokens = requestedMaxOutputTokens(body)
-  if (outputUsdPerMillion > 0 && maxOutputTokens <= 0) return null
-  return computeCostUsdc(
-    Math.ceil(estimatePromptTokensForChecks(body, request.body) * PROMPT_ESTIMATE_MARGIN),
-    maxOutputTokens,
-    { inputUsdPerMillion, outputUsdPerMillion },
-  )
-}
-
 /** The start time assumed of other sellers when the buyer has measured none of them. */
 const UNKNOWN_FIRST_TOKEN_MS = 15_000
 
@@ -656,17 +597,16 @@ function typicalFirstTokenMs(measured: Array<number | null | undefined>): number
 }
 
 /**
- * One dispatch's clock for the seller: when the attempt the seller answers went out, and the
- * seller's own deadline from its usual time (`attemptTimeoutMs`; none without it). With `wholeDispatch` that
- * deadline covers the dispatch from its start: no 402 pauses it and no retry restarts it.
+ * One dispatch's clock for the seller: when the attempt the seller answers went out, and its
+ * deadline, from its usual time or that of others (`attemptTimeoutMs`; none without it).
  */
-function createSellerAttemptClock(startTime: number, requestSignal: AbortSignal, attemptTimeoutMs: number | null, wholeDispatch = false) {
+function createSellerAttemptClock(startTime: number, requestSignal: AbortSignal, attemptTimeoutMs: number | null) {
   // When the attempt the seller answered went out, as the node reports it: the 402 and the
   // channel it opened are not the seller's time. Null: the seller may have held it for an opening
   // reserve, so the answer is not timed (timing attribution only — the deadline still runs).
   let sellerStartedAt: number | null = startTime
   const attemptAbort = new AbortController()
-  // The seller's own deadline, from its usual time: it runs from when the attempt the seller
+  // The seller's deadline: it runs from when the attempt the seller
   // answers went out, pausing only while the buyer negotiates a 402.
   let attemptTimer: ReturnType<typeof setTimeout> | null = null
   const stopDeadline = (): void => {
@@ -675,7 +615,6 @@ function createSellerAttemptClock(startTime: number, requestSignal: AbortSignal,
   }
   const startAttempt = (at: number | null): void => {
     sellerStartedAt = at
-    if (wholeDispatch && attemptTimer) return
     stopDeadline()
     if (!attemptTimeoutMs) return
     attemptTimer = setTimeout(() => attemptAbort.abort(new Error(`no answer within ${Math.round(attemptTimeoutMs / 1000)}s`)), attemptTimeoutMs)
@@ -692,13 +631,12 @@ function createSellerAttemptClock(startTime: number, requestSignal: AbortSignal,
      * start skips first-token timing only; the seller's deadline still runs.
      */
     startAttempt,
-    /** Stops the deadline: when the seller starts answering, and at the end. */
-    stopDeadline,
     /**
-     * Stops it while the buyer negotiates a 402 (signs, reserves, waits for the lock), when no
-     * attempt is out; the retry starts it again.
+     * Stops the deadline: when the seller starts answering, at the end, and while the buyer
+     * negotiates a 402 (signs, reserves, waits for the lock), when no attempt is out; the retry
+     * starts it again.
      */
-    pauseDeadline: (): void => { if (!wholeDispatch) stopDeadline() },
+    stopDeadline,
     /** The seller's own time up to `at`; null when the answer cannot be timed. */
     elapsedAt: (at: number): number | null => sellerStartedAt === null ? null : at - sellerStartedAt,
   }
@@ -988,9 +926,6 @@ type BuyerDispatchContext = {
   trackedRequestIds: string[]
 }
 
-/** Ends this request's claim on the seller it tries early (`OutageRecovery.claimProbe`); null when it has none. */
-type ProbeClaim = { release: (() => void) | null }
-
 type PeerDispatchResult =
   | CompletedPeerDispatch
   | {
@@ -999,16 +934,10 @@ type PeerDispatchResult =
     modelNotFound?: boolean
     /** A 2xx answer with no text and no tool call, held back so another seller can be asked. */
     emptyAnswer?: boolean
-    /** Its answer held something, such as a hosted tool call, that the client's format can't carry: not the seller's failure. */
-    untranslatable?: boolean
-    /** This seller, or one asked before it, may charge for the request although the client gets this error. */
+    /** A seller asked before this one sent a 2xx that said it failed, and may have charged for it. */
     mayBeCharged?: boolean
     /** Given up on after the per-attempt timeout: slow, not necessarily broken. */
     timedOut?: boolean
-    /** It took too long to fail for an outage (`PROBE_MAX_FAILURE_MS`). */
-    slow?: boolean
-    /** A seller tried early began a stream and failed before the client got any of it. */
-    streamBegan?: boolean
     /** Buyer-local fault raised before headers were sent (recorded as local_error in telemetry). */
     buyerFault?: boolean
     /**
@@ -1024,7 +953,7 @@ function dispatchFailure(
   statusCode: number,
   responseHeaders: Record<string, string>,
   body: string | Uint8Array,
-  extras?: { errorMessage?: string | null; timedOut?: boolean; slow?: boolean; buyerFault?: boolean },
+  extras?: { errorMessage?: string | null; timedOut?: boolean; buyerFault?: boolean },
 ): DispatchFailure {
   return {
     done: false,
@@ -1033,7 +962,6 @@ function dispatchFailure(
     responseBody: typeof body === 'string' ? Buffer.from(body) : Buffer.from(body),
     errorMessage: extras?.errorMessage ?? null,
     ...(extras?.timedOut !== undefined ? { timedOut: extras.timedOut } : {}),
-    ...(extras?.slow ? { slow: true } : {}),
     ...(extras?.buyerFault !== undefined ? { buyerFault: extras.buyerFault } : {}),
   }
 }
@@ -1782,8 +1710,6 @@ export class BuyerProxy {
   private _peerHealth: Map<string, PeerHealthEntry> = new Map()
   /** Decides whether a failure is the peer's fault at all. */
   private readonly _attribution = new PeerAttributionTracker()
-  /** Brings a seller that was set aside back soon after it is up again. */
-  private readonly _outages = new OutageRecovery()
   /**
    * What this buyer has seen of each seller and model: how often requests
    * succeed and how fast answers come. Automatic routing ranks by it.
@@ -2244,96 +2170,39 @@ export class BuyerProxy {
 
   /**
    * Sellers the paying identity already has an open payment channel with, so
-   * routing can spread traffic without reserving funds on new sellers. A
-   * one-off channel pays for a single request, so it does not count. Null when
-   * the node cannot say.
+   * routing can spread traffic without reserving funds on new sellers. Null
+   * when the node cannot say.
    */
   private _openChannelPeers(buyerIdentity: string | undefined): Set<string> | null {
-    const channels = this._openSessionChannels(buyerIdentity)
-    return channels && new Set(channels.map((channel) => channel.peerId.toLowerCase()))
-  }
-
-  private _openSessionChannels(buyerIdentity: string | undefined): ReturnType<AntseedNode['getActiveBuyerChannels']> | null {
     const node = this._node as Partial<Pick<AntseedNode, 'getActiveBuyerChannels'>>
     if (typeof node.getActiveBuyerChannels !== 'function') return null
     try {
-      return node.getActiveBuyerChannels(buyerIdentity).filter((channel) => channel.channelKind !== CHANNEL_KIND.ONE_OFF)
+      return new Set(node.getActiveBuyerChannels(buyerIdentity).map((channel) => channel.peerId.toLowerCase()))
     } catch {
       return null
     }
   }
 
-  /**
-   * What is left to pay each seller (or only `peerId`) with on the channel the buyer is using with it now, in USDC base
-   * units: a stored row alone may be an old channel. A seller whose channel does not tell, or that a paid request is
-   * running on, is left out.
-   */
-  private _channelHeadroom(buyerIdentity: string | undefined, peerId?: string): Map<string, bigint> {
-    const headroom = new Map<string, bigint>()
-    for (const channel of this._openSessionChannels(buyerIdentity) ?? []) {
-      if (peerId !== undefined && channel.peerId.toLowerCase() !== peerId) continue
-      // A top-up still on its way does not count: what is locked now must do.
-      const reserve = channel.confirmedReserve ?? channel.reserveCeiling
-      if (!channel.live || reserve === null || channel.unsignedSpend === null) continue
-      // The seller counts an answer as spent before the buyer signs for it.
-      headroom.set(channel.peerId.toLowerCase(), BigInt(reserve) - BigInt(channel.cumulativeSigned) - BigInt(channel.unsignedSpend))
-    }
-    return headroom
-  }
-
-  /** Whether what is left on the seller's open channel now covers the most `request`, as it is sent, can cost. */
-  private _fitsOpenChannel(
-    buyerIdentity: string | undefined,
-    route: { peerId: string; inputUsdPerMillion: number | null; outputUsdPerMillion: number | null },
-    request: SerializedHttpRequest,
-  ): boolean {
-    const peerId = route.peerId.toLowerCase()
-    const left = this._channelHeadroom(buyerIdentity, peerId).get(peerId) ?? 0n
-    if (left <= 0n) return false
-    const cost = estimateMaxCostUsdc(request, route)
-    return cost !== null && cost <= left
-  }
-
   private _attemptTimeoutMs(
     timedLike: { peerId: string; serviceId: string },
     shape: Pick<RouteRequestShape, 'outputTokens' | 'streamed'>,
-    /** What other sellers usually take, for the stream of a seller the buyer has too little data on. Read only then. */
+    /** What other sellers usually take to start, for the stream of a seller the buyer has too little data on. */
     othersFirstTokenMs: (() => number) | null = null,
   ): number | null {
     const stats = this._sellerHealth.stats(timedLike.peerId, this._healthServiceKey(timedLike.serviceId), this._now())
     const streamed = shape.streamed === true
-    const ownMs = adaptiveFirstTokenTimeoutMs(stats, shape.outputTokens, streamed)
-    if (ownMs !== null || !streamed || !othersFirstTokenMs) return ownMs
-    return adaptiveFirstTokenTimeoutMs(stats, shape.outputTokens, streamed, othersFirstTokenMs())
+    return adaptiveFirstTokenTimeoutMs(stats, shape.outputTokens, streamed, streamed && othersFirstTokenMs ? othersFirstTokenMs() : null)
   }
 
-  /**
-   * A seller finished a request without failing it: count the success and how fast it came. `answered`: with an answer
-   * in it. Only that shows an outage of the model is over; a reply without one shows no more than that the seller is reachable.
-   */
-  private _recordSellerSuccess(peerId: string, serviceId: string | null, timing: SellerSuccessSample, answered = true): void {
-    const now = this._now()
-    const service = this._healthServiceKey(serviceId)
-    if (!this._sellerHealth.hasRecord(peerId, service)) this._outages.dropFailures(peerId, service)
-    this._sellerHealth.recordSuccess(peerId, service, now, timing)
-    const forgiven = answered ? this._outages.answered(peerId, service, now) : 0
-    if (forgiven > 0) this._sellerHealth.forgiveFailures(peerId, service, now, forgiven)
+  /** A seller answered: count the success and how fast the answer came. */
+  private _recordSellerSuccess(peerId: string, serviceId: string | null, timing: SellerSuccessSample): void {
+    this._sellerHealth.recordSuccess(peerId, this._healthServiceKey(serviceId), this._now(), timing)
     this._schedulePeerStatePersist()
   }
 
-  /**
-   * A seller failed a request: count it against that seller and model. `outage`: a dropped request or a seller error,
-   * which an answer of the same model takes back once the seller was set aside. A hang or a broken stream is none;
-   * `doubtful` when it becomes one should the buyer's side turn out to be at fault.
-   */
-  private _recordSellerFailure(peerId: string, serviceId: string | null, reason: string, weight = 1, outage: OutageVerdict = 'none'): void {
-    const service = this._healthServiceKey(serviceId)
-    const now = this._now()
-    // The health book drops its oldest records: the failures an answer would take back went with this one.
-    if (!this._sellerHealth.hasRecord(peerId, service)) this._outages.dropFailures(peerId, service)
-    this._sellerHealth.recordFailure(peerId, service, now, reason, weight)
-    if (outage === 'doubtful') this._outages.countDoubtful(peerId, service, weight, now)
-    else if (outage === 'outage') this._outages.countFailure(peerId, service, weight, now)
+  /** A seller failed a request: count it against that seller and model. */
+  private _recordSellerFailure(peerId: string, serviceId: string | null, reason: string, weight = 1): void {
+    this._sellerHealth.recordFailure(peerId, this._healthServiceKey(serviceId), this._now(), reason, weight)
     this._schedulePeerStatePersist()
   }
 
@@ -2529,7 +2398,7 @@ export class BuyerProxy {
     // seen them do: expected cost of a successful answer, spread across the
     // sellers close to the best. An explicit gateway sort or route chain
     // reorders afterwards, but still tries unhealthy sellers late.
-    const adaptiveInput = (candidate: (typeof ranked)[number]): AdaptiveRouteInput => ({
+    const adaptive = orderAdaptiveRoutes(candidates, (candidate) => ({
       peerId: candidate.peerId,
       serviceId: this._healthServiceKey(candidate.serviceId),
       inputUsdPerMillion: candidate.inputUsdPerMillion,
@@ -2542,8 +2411,7 @@ export class BuyerProxy {
       saturated: typeof candidate.peer.maxConcurrency === 'number' && candidate.peer.maxConcurrency > 0
         && (this._inFlightBySeller.get(candidate.peerId.toLowerCase()) ?? 0) >= candidate.peer.maxConcurrency,
       reported: candidate.offer.performance ?? null,
-    })
-    const adaptive = orderAdaptiveRoutes(candidates, adaptiveInput, this._sellerHealth, shape, {
+    }), this._sellerHealth, shape, {
       now,
       affinityKey: input.affinityKey ?? null,
       ...this._adaptiveRouting,
@@ -2563,16 +2431,15 @@ export class BuyerProxy {
     // merged policy).
     const orderingPolicy: RoutingPolicy | null = effectivePolicy
       ?? (routingPreferences?.preferFreePeers ? { preferFreePeers: true } : null)
-    const orderingFacts: PolicyOrderingAccessors<(typeof ranked)[number]> = {
-      peerId: (candidate) => candidate.peerId,
-      totalPrice: (candidate) => modelRouteTotalPrice(candidate),
-      trustScore: (candidate) => this._modelTrust(candidate.peer, candidate.serviceId).trust,
-      latencyMs: (candidate) => healthOf(candidate).observedFirstTokenMs,
-      coolingDown: isCooling,
-      unhealthy: (candidate) => healthOf(candidate).unhealthy,
-    }
     if (orderingPolicy) {
-      const ordering = orderByPolicy(candidates, orderingPolicy, requestedService, orderingFacts)
+      const ordering = orderByPolicy(candidates, orderingPolicy, requestedService, {
+        peerId: (candidate) => candidate.peerId,
+        totalPrice: (candidate) => modelRouteTotalPrice(candidate),
+        trustScore: (candidate) => this._modelTrust(candidate.peer, candidate.serviceId).trust,
+        latencyMs: (candidate) => healthOf(candidate).observedFirstTokenMs,
+        coolingDown: isCooling,
+        unhealthy: (candidate) => healthOf(candidate).unhealthy,
+      })
       for (const candidate of candidates) {
         const reason = ordering.excluded.get(normalizePolicyPeerId(candidate.peerId))
         if (reason) verdicts.get(candidate.peerId)?.reasons.push(reason)
@@ -2682,31 +2549,7 @@ export class BuyerProxy {
       else if (conversationFirst || (input.affinityKey && pool.length > 1 && pool.includes(first) && first === adaptive.ordered[0])) firstPick = 'conversation'
       else if (first === adaptive.ordered[0] && pool.includes(first)) firstPick = pool.length > 1 ? 'spread' : 'best'
     }
-    /** Which of two sellers the policy puts first if both are up; the first of them when it has no preference. */
-    const policyFirst = (pair: Array<(typeof ranked)[number]>) => orderingPolicy
-      ? orderByPolicy(pair, orderingPolicy, requestedService, { ...orderingFacts, coolingDown: () => false, unhealthy: () => false }).ordered[0]
-      : pair[0]
-    // Whether a seller that is set aside may go before `usual` for one request: never under a route for the
-    // model or a sort by trust or latency, never when the policy puts `usual` first or it is the cheaper one for
-    // this request. It is judged as if it were up, on its record without the failures an answer would take back:
-    // it must not be failing, and must share the traffic unless the policy itself puts it first.
-    const mayGoEarly = (candidate: (typeof ranked)[number], usual: (typeof ranked)[number]): boolean => {
-      if (findModelRoute(effectivePolicy, requestedService) || policySort === 'trust' || policySort === 'latency') return false
-      if (policyFirst([candidate, usual]) !== candidate) return false
-      if ((healthOf(candidate).expectedPriceUsd ?? Infinity) > (healthOf(usual).expectedPriceUsd ?? Infinity)) return false
-      const recovered: Pick<SellerHealthBook, 'stats'> = {
-        stats: (peerId, serviceId, at) => {
-          const stats = this._sellerHealth.stats(peerId, serviceId, at)
-          if (!stats || peerId !== candidate.peerId || !this._sellerHealth.hasRecord(peerId, serviceId)) return stats
-          return { ...stats, failures: Math.max(0, stats.failures - this._outages.forgivable(candidate.peer.peerId, serviceId, at)) }
-        },
-      }
-      const up = orderAdaptiveRoutes(candidates, (other) => ({ ...adaptiveInput(other), ...(other === candidate ? { coolingDown: false } : {}) }),
-        recovered, shape, { now, ...this._adaptiveRouting, random: () => 0, explorationRate: 0 })
-      if (up.scores.get(candidate)!.unhealthy) return false
-      return policyFirst([usual, candidate]) === candidate || up.pool.includes(candidate)
-    }
-    return { candidates, verdicts: [...verdicts.values()], effectivePolicy, explored: adaptive.explored, selections, firstPick, mayGoEarly }
+    return { candidates, verdicts: [...verdicts.values()], effectivePolicy, explored: adaptive.explored, selections, firstPick }
   }
 
   /**
@@ -3673,8 +3516,6 @@ export class BuyerProxy {
     peerId: string,
     reason: PeerFailureReason,
     fault: FaultAttribution = 'unknown',
-    /** How long the request took to fail; infinite when its answer had begun, so no other seller could take over. */
-    tookMs = Number.POSITIVE_INFINITY,
   ): void {
     const now = this._now()
     const { verdict, rollbackPeerIds } = this._attribution.classify({
@@ -3689,16 +3530,10 @@ export class BuyerProxy {
     this._peerHealth.set(peerId, entry)
 
     if (rollbackPeerIds.length > 0) {
-      this._rollbackPeerHealth(rollbackPeerIds, 'buyer-side outage detected', true)
+      this._rollbackPeerHealth(rollbackPeerIds, 'buyer-side outage detected', forgiveOutageFailures)
     }
 
-    // Also below the cooldown threshold: quick failures after it must not bring an early retry. A 408 is a seller that
-    // waited in vain, however soon it said so.
-    if (verdict.escalate && (tookMs > PROBE_MAX_FAILURE_MS || reason === 'seller-timeout')) {
-      this._outages.stopProbes(peerId, fault === 'peer' ? 'seller' : 'connection', now)
-    }
     if (verdict.escalate && isCoolingDown(entry, now)) {
-      this._outages.setAside(peerId, entry.failureStreak, now)
       const seconds = Math.round((entry.cooldownUntil - now) / 1000)
       log(
         `Peer ${peerId.slice(0, 12)}... cooling down for ${seconds}s after `
@@ -3722,11 +3557,7 @@ export class BuyerProxy {
    * exempts them: a failing `/v1/models` says nothing about the peer's ability
    * to serve inference.
    */
-  private _recordPeerResponseHealth(peerId: string, statusCode: number, path: string, options?: {
-    streamFailed?: boolean
-    /** The seller's own time to answer; null when it is not known, which is no sign of a slow one. */
-    tookMs?: number | null
-  }): void {
+  private _recordPeerResponseHealth(peerId: string, statusCode: number, path: string, options?: { streamFailed?: boolean }): void {
     if (isControlPlaneServicesPath(path)) {
       if (isProofOfLife(statusCode)) this._rememberSuccessfulPeer(peerId)
       return
@@ -3738,7 +3569,6 @@ export class BuyerProxy {
       // A stream that carried an error or was cut off reached the peer, but
       // shows no recovery: its streak and cooldown stay as they are.
       if (options?.streamFailed) {
-        this._outages.stopProbes(peerId, 'seller', this._now())
         this._rememberPeerAnswerWithoutRecovery(peerId)
         this._schedulePeerStatePersist()
         return
@@ -3761,7 +3591,7 @@ export class BuyerProxy {
       // and buyer connectivity proof, but never clear a cooldown — the peer is
       // still failing.
       this._rememberPeerAnswerWithoutRecovery(peerId)
-      this._recordPeerFailure(peerId, reason, 'peer', options?.tookMs === null ? 0 : options?.tookMs)
+      this._recordPeerFailure(peerId, reason, 'peer')
     }
   }
 
@@ -3775,21 +3605,19 @@ export class BuyerProxy {
   /**
    * Undo failures that turned out not to be the sellers' fault.
    *
-   * After a suspend or a manual clear, the streaks go back to zero. After a
-   * buyer-side outage (`keepSellerOnly`), a seller keeps what its own failures
-   * earned. What stopped its early retries goes the same way.
+   * After a suspend or a manual clear, `rollback` winds the streaks back to
+   * zero. After a buyer-side outage, a seller keeps what its own failures earned.
    */
   private _rollbackPeerHealth(
     peerIds: readonly string[],
     why: string,
-    keepSellerOnly = false,
+    rollback: (entry: PeerHealthEntry) => PeerHealthEntry = resetPeerFailureStreak,
   ): void {
     let changed = false
     for (const peerId of peerIds) {
-      this._outages.rollBack(peerId, keepSellerOnly, this._now())
       const entry = this._peerHealth.get(peerId)
       if (!entry || (entry.failureStreak === 0 && entry.cooldownUntil === 0)) continue
-      this._peerHealth.set(peerId, keepSellerOnly ? forgiveOutageFailures(entry) : resetPeerFailureStreak(entry))
+      this._peerHealth.set(peerId, rollback(entry))
       changed = true
     }
     if (changed) {
@@ -4199,7 +4027,6 @@ export class BuyerProxy {
           streamFirstTokenMs: stats.streamFirstTokenMs == null ? null : Math.round(stats.streamFirstTokenMs),
           tokensPerSecond: stats.tokensPerSecond === null ? null : Math.round(stats.tokensPerSecond),
           provenTokensPerSecond: stats.provenTokensPerSecond == null ? null : Math.round(stats.provenTokensPerSecond),
-          shortStreamTokensPerSecond: stats.shortStreamTokensPerSecond == null ? null : Math.round(stats.shortStreamTokensPerSecond * 10) / 10,
           lastSuccessAt: stats.lastSuccessAt,
           lastFailureAt: stats.lastFailureAt,
           lastFailureReason: stats.lastFailureReason,
@@ -4239,7 +4066,6 @@ export class BuyerProxy {
       // the peer another chance, not asserting that it answered.
       this._rollbackPeerHealth([normalized], 'cleared by request')
       this._sellerHealth.forget(normalized)
-      this._outages.forget(normalized)
       this._queuePeerStateWrite()
       res.writeHead(200, { 'content-type': 'application/json' })
       res.end(JSON.stringify({ ok: true, peerId: normalized }))
@@ -5691,22 +5517,6 @@ export class BuyerProxy {
     /** `recommendation`: a routing service's pick, whose seller, if it names one, is pinned, but not by the user. */
     source: 'direct' | 'recommendation',
   ): Promise<PeerDispatchResult> {
-    const probeClaim: ProbeClaim = { release: null }
-    try {
-      return await this._dispatchInferenceClaiming(probeClaim, res, context, request, trackedConversationId, source)
-    } finally {
-      probeClaim.release?.()
-    }
-  }
-
-  private async _dispatchInferenceClaiming(
-    probeClaim: ProbeClaim,
-    res: ServerResponse,
-    context: BuyerDispatchContext,
-    request: SerializedHttpRequest,
-    trackedConversationId: string | null,
-    source: 'direct' | 'recommendation',
-  ): Promise<PeerDispatchResult> {
     // A chat switched while this request is in flight must keep the new route.
     const conversationPinAtRouting = trackedConversationId
       ? this._conversations.get(trackedConversationId)?.pinnedModel ?? null
@@ -5882,8 +5692,7 @@ export class BuyerProxy {
         plan = planRoutes(selection)
       }
       const { candidatePeers: modelPeers, routePlanByPeerId: modelPlans } = selection
-      const { candidates, verdicts, effectivePolicy, selections } = plan
-      let { explored, firstPick } = plan
+      const { candidates, verdicts, effectivePolicy, explored, selections, firstPick } = plan
       const requireVerified = effectivePolicy?.requireVerified === true
       const requireTee = effectivePolicy?.requireTee === true
       if (candidates.length === 0) {
@@ -5978,52 +5787,6 @@ export class BuyerProxy {
         }))
       }
 
-      // One request may try a cooling seller early, to notice that it is back. The usual first seller
-      // is right behind it. Never against the routing policy or on a dearer seller (`mayGoEarly`): a new
-      // conversation stays on the seller that answers it. Never a turn that has a seller's prompt cache
-      // to lose, a request that brings its own payment, a seller with nothing left on its open channel or at its
-      // concurrency limit, or a video or image, which is not tried on two sellers.
-      const usual = candidates[0]!
-      let probe: typeof usual | undefined
-      const othersMs = new Map<typeof usual, number>()
-      /** What the sellers other than `except` usually take to start answering. */
-      const othersFirstTokenMs = (except: typeof usual): number => {
-        const ms = othersMs.get(except)
-          ?? typicalFirstTokenMs(candidates.map((other) => (other === except ? null : selections.get(other)?.firstTokenMs)))
-        othersMs.set(except, ms)
-        return ms
-      }
-      if (usual !== explored && !preferredPeerId && !(affinityKey && !routingConversationKey) && !nativeVideo && requestProtocol !== 'openai-images' && !requireTee && !requireVerified
-        && !(ANTSEED_SPENDING_AUTH_HEADER in serializedReq.headers) && !isCoolingDown(this._peerHealth.get(usual.peer.peerId), this._now())) {
-        const now = this._now()
-        const buyerIdentity = serializedReq.headers[BUYER_IDENTITY_HEADER]
-        let headroom: Map<string, bigint> | null = null
-        probe = candidates.find((candidate) => {
-          if (!isCoolingDown(this._peerHealth.get(candidate.peer.peerId), now) || !this._outages.isProbeDue(candidate.peer.peerId, now)) return false
-          const selection = selections.get(candidate)
-          if (!selection) return false
-          if (selection.maxConcurrency !== null && selection.inFlight >= selection.maxConcurrency) return false
-          if (this._isRateLimited(buyerIdentity, candidate.peerId, candidate.offer.provider, candidate.serviceId, now)) return false
-          // It is given the usual seller's deadline: there must be one, and it must not be too short for a seller
-          // that usually takes much longer, or that has no deadline of its own.
-          const typicalMs = () => othersFirstTokenMs(candidate)
-          const deadlineMs = this._attemptTimeoutMs(usual, shape, typicalMs)
-          const ownMs = this._attemptTimeoutMs(candidate, shape, typicalMs)
-          if (deadlineMs === null || ownMs === null || ownMs > deadlineMs * (1 + SELLER_SPREAD_TOLERANCE)) return false
-          if (!plan.mayGoEarly(candidate, usual)) return false
-          // Whether this request fits is checked when it is ready to go out.
-          return selection.channel === 'free' || ((headroom ??= this._channelHeadroom(buyerIdentity)).get(candidate.peerId.toLowerCase()) ?? 0n) > 0n
-        })
-        if (probe) {
-          probeClaim.release = this._outages.claimProbe(probe.peer.peerId)
-          candidates.splice(candidates.indexOf(probe), 1)
-          candidates.unshift(probe)
-          explored = probe
-          firstPick = 'exploration'
-          log(`Peer ${probe.peer.peerId.slice(0, 12)}... is cooling down; trying one request to see whether it is back.`)
-        }
-      }
-
       let lastRetry: PeerDispatchResult | null = null
       let lastVerificationError: string | null = null
       // Set once a seller refused for lack of deposits: every other paid
@@ -6044,24 +5807,16 @@ export class BuyerProxy {
           if (peerId === servedBy) continue
           if (servedBy === null && (!failure.sellerOnly || !buyerHealthy)) continue
           const detail = servedBy ? `${failure.description} (peer ${servedBy.slice(0, 12)}... served it)` : failure.description
-          this._recordSellerFailure(peerId, serviceId, detail, failure.weight, outageOf(failure, !buyerHealthy))
-          // Another seller served it, so this one is to blame, also where nothing showed that when it failed. While
-          // an outage on the buyer's side is suspected it is not.
-          if (servedBy !== null && failure.keep && buyerHealthy) this._outages.stopProbes(peerId, failure.keep, this._now())
+          this._recordSellerFailure(peerId, serviceId, detail, failure.weight)
           log(`Peer ${peerId.slice(0, 12)}... ${detail}; counted against its ${serviceId} health.`)
         }
       }
       // Failures that only maybe are the seller's (a client error, an empty
       // answer) get one extra seller to compare against, not the whole list:
-      // when every seller fails, the client gets that answer quickly. A seller
-      // tried early is not that one: the request goes on as if it had not been.
+      // when every seller fails, the client gets that answer quickly.
       let comparisonUsed = false
       // The error of a seller whose 2xx said it failed: the extra seller's empty buffered answer does not replace it.
       let failedReply: DispatchFailure | null = null
-      // A seller given up on may charge for the request all the same. Whichever error the client gets when the others
-      // fail too, it must not repeat the request by itself.
-      let mayBeCharged = false
-      let probeFailed = false
       // A priced model with its own free allowance may still serve a buyer
       // without deposits: the seller answers 402 only when the allowance is out.
       const servesUnfunded = (candidate: (typeof candidates)[number]): boolean =>
@@ -6072,50 +5827,15 @@ export class BuyerProxy {
         trace.previousSkipped = this._previousSellerSkipped(trace.previousSeller, candidates, verdicts)
       }
       for (const [index, selected] of candidates.entries()) {
-        // Only the first seller can be one tried early: that is over once the next one's turn comes.
-        if (index > 0) probeClaim.release?.()
         if (unfunded && !servesUnfunded(selected)) {
           if (trace && selected.peerId.toLowerCase() === trace.previousSeller) trace.previousSkipped = 'needs_funds'
           continue
         }
-        const isProbe = selected === probe
         const buyerIdentity = serializedReq.headers[BUYER_IDENTITY_HEADER]
-        // Sellers that asked this buyer to retry later are ordered last and
-        // are no fallback to time this one against: it keeps the full timeout.
-        const now = this._now()
-        const unmarkedAfter = candidates.slice(index + 1).some((candidate) =>
-          !this._isRateLimited(buyerIdentity, candidate.peerId, candidate.offer.provider, candidate.serviceId, now))
-        // With another seller to fall back on, don't wait far longer than
-        // this one usually takes; the last seller gets the full timeout. A
-        // probe of a seller with no recent data waits no longer than the
-        // seller it stands in for would. A stream of a seller with too little data
-        // is given what the others usually take, and its answer without a stream
-        // the full timeout. Video and image generations keep
-        // the full timeout: an abandoned one still runs, and is paid for,
-        // on the seller while the next seller generates it again.
-        const attemptTimeoutMs = (): number | null => unmarkedAfter && !nativeVideo && requestProtocol !== 'openai-images'
-          ? this._attemptTimeoutMs(
-            selected === explored ? candidates[index + 1]! : selected,
-            shape,
-            () => othersFirstTokenMs(selected),
-          )
-          : null
-        // What is left of the time a seller tried early gets: a check of its attestation counts too.
-        let probeTimeoutMs = isProbe ? attemptTimeoutMs() : null
         // A passing TEE check on a required route pins the request to the attested connection.
         let teeBinding: string | null = null
         if (this._verifier || requireTee) {
-          const verifyStartedAt = Date.now()
-          const verified = this._verifyPeer(selected.peer, signal, { requireVerified, requireTee, buyerIdentity })
-          // Not aborted when the time is up: a request that requires the check may be waiting for the same one.
-          const outcome = probeTimeoutMs === null ? await verified : await withDeadlineFallback(() => verified, probeTimeoutMs, null)
-          if (probeTimeoutMs !== null) probeTimeoutMs -= Date.now() - verifyStartedAt
-          if (outcome === null || (probeTimeoutMs !== null && probeTimeoutMs <= 0)) {
-            log(`Peer ${selected.peer.peerId.slice(0, 12)}... was not verified in the time an early request has; going on to the usual seller.`)
-            // The check goes on and may still pass. Not at once again: each request that waits for it is held up.
-            this._outages.returnProbe(selected.peer.peerId, this._now() + PROBE_BASE_DELAY_MS)
-            continue
-          }
+          const outcome = await this._verifyPeer(selected.peer, signal, { requireVerified, requireTee, buyerIdentity })
           teeBinding = outcome.boundTo ?? null
           if (!outcome.ok) {
             lastVerificationError = `Peer ${selected.peer.peerId.slice(0, 12)}... failed required verification (${outcome.reason ?? 'failed'}).`
@@ -6133,10 +5853,17 @@ export class BuyerProxy {
             rank: index + 1,
             of: candidates.length,
             attempt: index,
-            pick: index === 0 ? firstPick : failedSellers.size > 0 || probeFailed || lastRetry !== null ? 'failover' : 'order',
+            pick: index === 0 ? firstPick : failedSellers.size > 0 || lastRetry !== null ? 'failover' : 'order',
           }))
         }
         const rateLimitKey = rateLimitedSellerKey(buyerIdentity, selected.peer.peerId, selected.offer.provider, selected.serviceId)
+        // Sellers that asked this buyer to retry later are ordered last and
+        // are no fallback to time this one against: it keeps the full timeout.
+        const now = this._now()
+        const unmarkedAfter = candidates.slice(index + 1).some((candidate) =>
+          !this._isRateLimited(buyerIdentity, candidate.peerId, candidate.offer.provider, candidate.serviceId, now))
+        const othersFirstTokenMs = (): number =>
+          typicalFirstTokenMs(candidates.map((other) => (other === selected ? null : selections.get(other)?.firstTokenMs)))
         for (let peerAttempt = 0; peerAttempt < MODEL_RATE_LIMIT_MAX_ATTEMPTS_PER_PEER; peerAttempt += 1) {
           // A long retry-after from an earlier attempt marks this seller; its answer ends that mark.
           const markAtDispatch = this._rateLimitEntry(rateLimitKey, this._now())
@@ -6168,17 +5895,18 @@ export class BuyerProxy {
               routingConversationKey,
               extraAttempt: !comparisonUsed && index + 1 < candidates.length,
               failedReply,
-              mayBeCharged,
-              attemptTimeoutMs: probeTimeoutMs ?? attemptTimeoutMs(),
-              teeBinding,
-              probe: isProbe,
-              fitsOpenChannel: isProbe && selection?.channel !== 'free'
-                ? (request) => {
-                  const fits = this._fitsOpenChannel(buyerIdentity, selected, request)
-                  if (!fits) this._outages.returnProbe(selected.peer.peerId, this._now())
-                  return fits
-                }
+              // With another seller to fall back on, don't wait far longer than
+              // this one usually takes; the last seller gets the full timeout. A
+              // probe of a seller with no recent data waits no longer than the
+              // seller it stands in for would. A stream of a seller with too little
+              // data gets a deadline from what the others usually take; its answer
+              // without a stream the full timeout. Video and image generations keep
+              // the full timeout: an abandoned one still runs, and is paid for,
+              // on the seller while the next seller generates it again.
+              attemptTimeoutMs: unmarkedAfter && !nativeVideo && requestProtocol !== 'openai-images'
+                ? this._attemptTimeoutMs(selected === explored ? candidates[index + 1]! : selected, shape, othersFirstTokenMs)
                 : null,
+              teeBinding,
             },
           )
           trace?.noteAttemptResult(result, res.statusCode, Date.now())
@@ -6191,7 +5919,7 @@ export class BuyerProxy {
             if (result.outcome === 'seller-interrupted') {
               failedSellers.set(selected.peer.peerId, {
                 serviceId: selected.serviceId,
-                failure: { description: streamFailureDescription(result.reason), sellerOnly: true, keep: 'seller', weight: 1 },
+                failure: { description: streamFailureDescription(result.reason), sellerOnly: true, weight: 1 },
               })
             }
             const answered = isDispatchAnswer(result, res.statusCode)
@@ -6211,31 +5939,20 @@ export class BuyerProxy {
           // Never retry a video on another seller: a create may already have
           // started (and been charged), and follow-ups only exist on one seller.
           if (nativeVideo) return result
-          if (result.mayBeCharged) mayBeCharged = true
-          // It could not be paid on its open channel. That says nothing about the seller, the request or the
-          // buyer's deposits: the request goes on as if this seller had not been tried.
-          if (isProbe && (result.statusCode === 402 || isBuyerFault(result) || isBuyerPaymentNegotiationError(result.responseBody))) {
-            log(`Peer ${selected.peer.peerId.slice(0, 12)}... could not be paid on its open channel; going on to the usual seller.`)
-            break
-          }
           if (result === failedReply) {
             // It names the extra seller's rank, not that of the seller whose error this is.
             res.removeHeader(ROUTE_SELECTION_HEADER)
             countFailures(null)
             return result
           }
-          if (!isProbe && result.emptyAnswer && result.statusCode >= 400) failedReply = result
-          if (mayBeCharged) result.mayBeCharged = true
-          if (isProbe) probeFailed = true
-          else lastRetry = result
-          // A reserve 429 to an early retry is about the buyer's own unpaid work, and nothing was retried: no failure.
-          // Nor is an answer that only the translation leaves empty.
-          const notItsFault = isProbe && (result.reserveInFlight || result.untranslatable)
-          if (!isBuyerFault(result) && !result.modelNotFound && result.statusCode !== 402 && !notItsFault) {
+          if (result.emptyAnswer && result.statusCode >= 400) failedReply = result
+          else if (failedReply) result.mayBeCharged = true
+          lastRetry = result
+          if (!isBuyerFault(result) && !result.modelNotFound && result.statusCode !== 402) {
             const failure = classifyFailedAttempt(result)
             failedSellers.set(selected.peer.peerId, { serviceId: selected.serviceId, failure })
             if (!failure.sellerOnly && result.statusCode !== 429) {
-              if (!isProbe) comparisonUsed = true
+              comparisonUsed = true
               log(`Peer ${selected.peer.peerId.slice(0, 12)}... ${failure.description}; asking one more seller.`)
               break
             }
@@ -6267,8 +5984,6 @@ export class BuyerProxy {
             )
             if (tooLong) break
           }
-          // A seller tried early is not waited for: the usual one is next.
-          if (isProbe) break
           if (peerAttempt + 1 >= MODEL_RATE_LIMIT_MAX_ATTEMPTS_PER_PEER) break
           const delayMs = rateLimitRetryDelayMs(askedMs, peerAttempt)
           log(`Peer ${selected.peer.peerId.slice(0, 12)}... is rate-limited; retrying in ${delayMs}ms.`)
@@ -6280,15 +5995,13 @@ export class BuyerProxy {
       }
 
       countFailures(null)
-      if (lastRetry) return lastRetry
-      const unverified = dispatchFailure(502, { 'content-type': 'application/json' }, JSON.stringify({
+      return lastRetry ?? dispatchFailure(502, { 'content-type': 'application/json' }, JSON.stringify({
         error: {
           type: 'peer_verification_failed',
           code: 'peer_verification_failed',
           message: lastVerificationError ?? `No verified peer currently serves model "${requestedService}".`,
         },
       }))
-      return mayBeCharged ? { ...unverified, mayBeCharged: true } : unverified
     }
 
     const pinnedPeerId = explicitPeerId!
@@ -6529,7 +6242,7 @@ export class BuyerProxy {
     // any failure. Failures only the seller can cause still count against it.
     if (!result.done && !isBuyerFault(result) && this._attribution.isBuyerHealthy(this._now())) {
       const failure = classifyFailedAttempt(result)
-      if (failure.sellerOnly) this._recordSellerFailure(selectedPeer.peerId, pinnedServiceId ?? requestedService, failure.description, failure.weight, outageOf(failure))
+      if (failure.sellerOnly) this._recordSellerFailure(selectedPeer.peerId, pinnedServiceId ?? requestedService, failure.description, failure.weight)
     }
     return result
   }
@@ -6680,11 +6393,8 @@ export class BuyerProxy {
       routingConversationKey = null,
       extraAttempt = false,
       failedReply = null,
-      mayBeCharged = false,
       attemptTimeoutMs = null,
       teeBinding = null,
-      probe = false,
-      fitsOpenChannel = null,
     }: {
       gatewayRouted?: boolean
       freeOnly?: boolean
@@ -6692,26 +6402,13 @@ export class BuyerProxy {
       extraAttempt?: boolean
       /** Returned as it is, with nothing sent to the client, when this seller's buffered answer is empty for the client. */
       failedReply?: DispatchFailure | null
-      /** A seller asked before this one may have charged for the request: an error tells the client not to repeat it by itself. */
-      mayBeCharged?: boolean
       /** Give up on this seller if it has not started answering by then, so the next one can be tried. */
       attemptTimeoutMs?: number | null
       /** Send only on the connection with this session hash (a required TEE attestation's). */
       teeBinding?: string | null
-      /**
-       * The seller is tried early, before the one that would have gone first: pay on its open channel only, payment
-       * included in `attemptTimeoutMs`, and return any error it answers with instead of sending it to the client.
-       */
-      probe?: boolean
-      /**
-       * Asked about the request as it is about to go out: false returns a 402 with nothing sent. A seller closes a
-       * channel that a request may not fit, though smaller requests still would.
-       */
-      fitsOpenChannel?: ((request: SerializedHttpRequest) => boolean) | null
     } = {},
   ): Promise<PeerDispatchResult> {
-    const noteAttempt = (): void => { traceFor(res)?.noteAttempt(selectedPeer.peerId, Date.now()) }
-    if (!fitsOpenChannel) noteAttempt()
+    traceFor(res)?.noteAttempt(selectedPeer.peerId, Date.now())
     const gatewayAutoRoute = gatewayRouted && !pinned
     const selectedRoutePlan = routePlanByPeerId.get(selectedPeer.peerId)
       ?? resolvePeerRoutePlan(selectedPeer, requestProtocol, requestedService, explicitProvider, { serviceFilterMode: 'lenient' })
@@ -6796,14 +6493,9 @@ export class BuyerProxy {
       )
       // Only an automatically chosen seller's empty answer is retried or counted against it.
       const emptyAutoRoutedAnswer = recognizedEmptyAnswer && !pinned
-      // A reply with no body, or with nothing the client's format can carry, is no answer for the client either. Only
-      // a seller tried early is held to that: otherwise it is neither retried nor counted against the seller, as before.
-      const bodiless = !isVideo && isBodilessCompletion(response.statusCode, response.body, requestForPeer.path)
-      const untranslatable = probe && !failedAnswer && untranslatedClientEmpty === true
-      const retryEmptyAnswer = extraAttempt && emptyAutoRoutedAnswer || probe && bodiless || untranslatable
-      // The seller may have charged for a 2xx that said it failed: only an empty one is asked of another seller, once,
-      // and any of a seller tried early, whose error is not the client's to get.
-      if (probe && response.statusCode >= 400 || retryEmptyAnswer || !failedAnswer && shouldTryNextPeer(response.statusCode, {
+      const retryEmptyAnswer = extraAttempt && emptyAutoRoutedAnswer
+      // The seller may have charged for a 2xx that said it failed: only an empty one is asked of another seller, once.
+      if (retryEmptyAnswer || !failedAnswer && shouldTryNextPeer(response.statusCode, {
         modelNotFound,
         pinned,
         gatewayAutoRoute,
@@ -6811,27 +6503,25 @@ export class BuyerProxy {
         buyerFault: responseFault === 'buyer',
       })) {
         return {
-          ...dispatchFailure(response.statusCode, responseHeaders, response.body, { slow: sellerMs !== null && sellerMs > PROBE_MAX_FAILURE_MS }),
+          ...dispatchFailure(response.statusCode, responseHeaders, response.body),
           modelNotFound,
           emptyAnswer: retryEmptyAnswer,
-          ...(untranslatable ? { untranslatable } : {}),
-          ...(failedAnswer || response.statusCode < 300 && telemetry.estimatedCostUsd !== 0 ? { mayBeCharged: true } : {}),
           ...(reserveInFlight ? { reserveInFlight: true } : {}),
         }
       }
       if (response.statusCode < 300 && !emptyAutoRoutedAnswer && !isVideo && !isControlPlaneServicesPath(requestForPeer.path)) {
-        this._recordSellerSuccess(
-          selectedPeer.peerId, latencyServiceId, { firstTokenMs: sellerMs, outputTokens: telemetry.usage.outputTokens, streamed: false },
-          !recognizedEmptyAnswer && !bodiless,
-        )
+        this._recordSellerSuccess(selectedPeer.peerId, latencyServiceId, { firstTokenMs: sellerMs, outputTokens: telemetry.usage.outputTokens, streamed: false })
       }
+      // A reply with no body is no answer for the client either; it is
+      // neither retried nor counted against the seller, as before.
+      const bodiless = !isVideo && isBodilessCompletion(response.statusCode, response.body, requestForPeer.path)
       if (failedReply && response.statusCode < 300 && (emptyAutoRoutedAnswer || bodiless || untranslatedClientEmpty)) {
         // The client gets nothing of this seller's: telemetry has no first token, and counts the attempt as empty.
         const trace = traceFor(res)
         if (trace) trace.firstByteAtMs = null
         return failedReply
       }
-      if (mayBeCharged && response.statusCode >= 400) responseHeaders['x-should-retry'] = 'false'
+      if (failedReply && response.statusCode >= 400) responseHeaders['x-should-retry'] = 'false'
       res.writeHead(response.statusCode, responseHeaders)
       res.end(Buffer.from(response.body))
       if (recognizedEmptyAnswer) return { done: true, outcome: 'empty' }
@@ -6911,11 +6601,6 @@ export class BuyerProxy {
           message: `Seller ${short}... is not allowed by the routing policy (resolved billing route is not free, free sellers only).`,
         },
       }))
-    }
-
-    if (fitsOpenChannel) {
-      if (!fitsOpenChannel(requestForPeer)) return dispatchFailure(402, {}, '')
-      noteAttempt()
     }
 
     if (DEBUG()) {
@@ -7011,76 +6696,40 @@ export class BuyerProxy {
       return { response: prepared, freeTierRefusal, adaptedNoAnswer, failedAnswer, untranslatedClientEmpty, modelNotFound, reserveInFlight }
     }
     const startTime = Date.now()
-    const sellerClock = createSellerAttemptClock(startTime, requestSignal, attemptTimeoutMs, probe)
+    const sellerClock = createSellerAttemptClock(startTime, requestSignal, attemptTimeoutMs)
     const nodeRequestOptions = {
       signal: sellerClock.signal,
       pinned,
       onSellerStart: sellerClock.startAttempt,
-      onPaymentWait: sellerClock.pauseDeadline,
+      onPaymentWait: sellerClock.stopDeadline,
       captureResponseAuthPreimages: captureResponseAuthPreimages === '1',
       ...(buyerIdentity ? { buyerIdentity } : {}),
       ...(teeBinding ? { channelBinding: teeBinding } : {}),
-      ...(probe ? { noNewReserve: true } : {}),
     }
     let streamedStatusCode = 0
     let streamStarted = false
-    // The seller sent some of its answer, seen by the client or not.
-    let answerBytes = false
     let advertisedStreamErrorTrailer = false
     // What the client got, read to tell whether it got a whole answer: only
     // when the adapter rewrites the stream, otherwise it is the seller's own.
     let clientTracker = null as SseStreamTracker | null
     // For native streams, defer committing HTTP headers until the first non-empty payload byte
     // (or clean empty completion) so pre-payload failures such as buyer-stream-limit can still
-    // return a structured HTTP error response instead of resetting the socket. So are a translated
-    // stream's of a seller tried early: until the client got some of the answer, the request can still move on.
+    // return a structured HTTP error response instead of resetting the socket.
     let pendingStreamHead: { statusCode: number; headers: Record<string, string>; at: number } | null = null
     const flushStreamHead = (): void => {
       if (!pendingStreamHead) return
       const { statusCode, headers, at } = pendingStreamHead
       pendingStreamHead = null
-      sellerClock.stopDeadline()
       if (!res.headersSent && !res.writableEnded) {
         traceFor(res)?.noteFirstByte(at)
         res.writeHead(statusCode, headers)
       }
     }
-    // The start of the stream of a seller tried early, as the client would get it, until its answer begins: one that
-    // fails before is never seen.
-    let held: Uint8Array[] = []
-    let heldBytes = 0
-    let heldDropped = false
-    const releaseHeld = (): void => {
-      const bytes = held
-      held = []
-      for (const chunk of bytes) writeToClient(chunk)
-    }
-    /** Passes on what a stream sent, as the client gets it, already read by `tracker`. */
-    const passOn = (bytes: Uint8Array, tracker: SseStreamTracker): void => {
-      if (!probe || !pendingStreamHead) return writeToClient(bytes)
-      if (heldDropped) return
-      held.push(bytes)
-      heldBytes += bytes.length
-      // A translated answer can also end whole without any text, such as one cut at the output limit.
-      if (tracker.answerBegan || ['completed', 'incomplete'].includes(streamResponseAdapter?.outcome() ?? '')) return releaseHeld()
-      if (heldBytes <= MAX_HELD_STREAM_BYTES) return
-      if (!tracker.failed) return releaseHeld()
-      // An error came before any answer: none of this stream is for the client, whatever still follows.
-      heldDropped = true
-      held = []
-    }
     const writeToClient = (bytes: Uint8Array): void => {
       if (bytes.length === 0) return
-      // A translated stream tried early that is over without an answer: what the adapter made of that stays here.
-      if (probe && pendingStreamHead && ['error', 'cut_off', 'no_answer'].includes(streamResponseAdapter?.outcome() ?? '')) return
       flushStreamHead()
       res.write(Buffer.from(bytes))
-    }
-    /** Passes on what the adapter made of a stream. */
-    const passOnAdapted = (bytes: Uint8Array): void => {
-      if (bytes.length === 0 || !clientTracker) return
-      clientTracker.feed(bytes)
-      passOn(bytes, clientTracker)
+      clientTracker?.feed(bytes)
     }
     const sellerKey = selectedPeer.peerId.toLowerCase()
     this._inFlightBySeller.set(sellerKey, (this._inFlightBySeller.get(sellerKey) ?? 0) + 1)
@@ -7090,12 +6739,10 @@ export class BuyerProxy {
         const stream: { start: { at: number; body: Uint8Array; tracker: SseStreamTracker } | null } = { start: null }
         const response = await this._node.sendRequestStream(selectedPeer, requestForPeer, {
           onResponseStart: (startResponse: SerializedHttpResponse, metadata: RequestStreamResponseMetadata) => {
-            // Nor is an error stream of a seller tried early passed on: it ends as a failed attempt below.
-            if (!metadata.streaming || probe && startResponse.statusCode >= 400) return
+            if (!metadata.streaming) return
             streamStarted = true
-            // The seller is answering: from here a slow answer is still an answer. One tried early must send some of it.
-            if (!probe) sellerClock.stopDeadline()
-            answerBytes ||= startResponse.body.length > 0
+            // The seller is answering: from here a slow answer is still an answer.
+            sellerClock.stopDeadline()
             const at = Date.now()
             // A stream the upstream sent without a content type is read as SSE, as it is served.
             const tracker = new SseStreamTracker(streamContentType(startResponse.headers['content-type']))
@@ -7114,7 +6761,7 @@ export class BuyerProxy {
             // omit it, which can cause the client's fetch body reader to not
             // detect end-of-stream properly.
             streamingHeaders['content-type'] = streamContentType(streamingHeaders['content-type'])
-            if (mayBeCharged && adaptedStartResponse.statusCode >= 400) streamingHeaders['x-should-retry'] = 'false'
+            if (failedReply && adaptedStartResponse.statusCode >= 400) streamingHeaders['x-should-retry'] = 'false'
             if (streamResponseAdapter) {
               if (
                 adaptedStartResponse.statusCode >= 200
@@ -7132,26 +6779,26 @@ export class BuyerProxy {
                 advertisedStreamErrorTrailer = true
               }
               clientTracker = new SseStreamTracker(streamingHeaders['content-type'])
+              traceFor(res)?.noteFirstByte(at)
+              res.writeHead(adaptedStartResponse.statusCode, streamingHeaders)
+            } else {
+              pendingStreamHead = { statusCode: adaptedStartResponse.statusCode, headers: streamingHeaders, at }
             }
-            pendingStreamHead = { statusCode: adaptedStartResponse.statusCode, headers: streamingHeaders, at }
-            if (streamResponseAdapter && !probe) flushStreamHead()
+            writeToClient(adaptedStartResponse.body)
             tracker.feed(startResponse.body)
-            if (streamResponseAdapter) passOnAdapted(adaptedStartResponse.body)
-            else passOn(startResponse.body, tracker)
           },
           onResponseChunk: (chunk: SerializedHttpResponseChunk) => {
             const started = stream.start
             if (!started) return
             this._markModelActivity()
-            answerBytes ||= chunk.data.length > 0
-            started.tracker.feed(chunk.data)
             if (!streamResponseAdapter) {
-              passOn(chunk.data, started.tracker)
+              writeToClient(chunk.data)
             } else {
               for (const adaptedChunk of streamResponseAdapter.adaptChunk(chunk)) {
-                passOnAdapted(adaptedChunk.data)
+                writeToClient(adaptedChunk.data)
               }
             }
+            started.tracker.feed(chunk.data)
           },
         }, nodeRequestOptions)
 
@@ -7191,19 +6838,13 @@ export class BuyerProxy {
           { byteLength: fullBodyByteLength, read: fullBody },
         )
         const clientSummary = clientTracker?.finish() ?? sellerSummary
-        // An answer that came whole in the stream's last event, or was cut at the output limit, is one all the same.
-        if (held.length > 0 && sellerSummary && classifySellerStream(sellerSummary, requestSignal.aborted) === 'other'
-          && (sellerSummary.hasWholeAnswer || sellerSummary.streamState === 'answered')) releaseHeld()
-        // A stream of a seller tried early that ended with nothing for the client: the request moves on.
-        const nothingSent = probe && streamed && !res.headersSent
-        // A stream's first frame (Anthropic's message_start) can carry the
-        // input and cache counts, so its usage is read from the whole body.
-        const readFullTelemetry = (): ResponseTelemetry => started && started.body.length > 0
-          ? computeResponseTelemetry(requestForPeer, { ...response, body: fullBody() }, selectedPeer)
-          : telemetry
-        const usageTrace = responseForClient.statusCode < 400 && !nothingSent ? traceFor(res) : undefined
+        const usageTrace = responseForClient.statusCode < 400 ? traceFor(res) : undefined
         if (usageTrace) {
-          const fullTelemetry = readFullTelemetry()
+          // A stream's first frame (Anthropic's message_start) can carry the
+          // input and cache counts, so its usage is read from the whole body.
+          const fullTelemetry = started && started.body.length > 0
+            ? computeResponseTelemetry(requestForPeer, { ...response, body: fullBody() }, selectedPeer)
+            : telemetry
           usageTrace.noteUsage(fullTelemetry.usage)
           usageTrace.noteAnswerDetails({
             finishReason: sellerSummary?.finishReason ?? finishReasonFromBody(response.headers['content-type'], response.body),
@@ -7238,10 +6879,8 @@ export class BuyerProxy {
         )
         // An error event or a cut-off answer: the seller was reached, but did not answer.
         const interruptionReason = streamResult.outcome === 'seller-interrupted' ? streamResult.reason : null
-        const noAnswerFailure = nothingSent || !pinned && (adaptedNoAnswer === true || (adapterOutcome !== null && sellerStream === 'empty'))
-        // A seller tried early whose answer only the translation leaves empty: the router is not told, as it neither served nor failed.
-        const untranslatable = nothingSent ? adapterOutcome === 'no_answer' && sellerStream === 'other' : probe && !failedAnswer && untranslatedClientEmpty
-        if (router && responseFault !== 'buyer' && !untranslatable) {
+        const noAnswerFailure = !pinned && (adaptedNoAnswer === true || (adapterOutcome !== null && sellerStream === 'empty'))
+        if (router && responseFault !== 'buyer') {
           router.onResult(selectedPeer, {
             success: !modelNotFound && interruptionReason === null && !noAnswerFailure && !failedAnswer
               && isRouterSuccess(responseForClient.statusCode, requestForPeer.path, retryableStatusCodesFor(gatewayAutoRoute)),
@@ -7254,22 +6893,10 @@ export class BuyerProxy {
           this._recordPeerFailure(selectedPeer.peerId, 'buyer-local', 'buyer')
         } else {
           this._recordPeerResponseHealth(
-            selectedPeer.peerId, healthStatusFor(responseForClient), requestForPeer.path,
-            { streamFailed: interruptionReason !== null, tookMs: started ? Number.POSITIVE_INFINITY : sellerClock.elapsedAt(finishedAt) },
+            selectedPeer.peerId, healthStatusFor(responseForClient), requestForPeer.path, { streamFailed: interruptionReason !== null },
           )
         }
 
-        if (nothingSent) {
-          pendingStreamHead = null
-          // A stream that came to its end says what it cost. After an error or a cut-off, whatever arrived may be charged.
-          const charged = answerBytes && (interruptionReason !== null || readFullTelemetry().estimatedCostUsd !== 0)
-          const mayCost = charged ? { mayBeCharged: true } : {}
-          if (interruptionReason === null) return { ...dispatchFailure(responseForClient.statusCode, {}, ''), emptyAnswer: true, ...(untranslatable ? { untranslatable } : {}), ...mayCost }
-          // The seller said it failed, or cut its stream off: that is its own failure, like a dropped connection.
-          const message = streamFailureDescription(interruptionReason)
-          const failed = adaptPeerResponse({ requestId: requestForPeer.requestId, statusCode: 502, headers: { 'content-type': 'text/plain' }, body: Buffer.from(message) })
-          return { ...dispatchFailure(failed.statusCode, failed.headers, failed.body, { errorMessage: message }), streamBegan: true, ...mayCost }
-        }
         if (started) {
           // Already sent, so there is nothing to compare against: an empty
           // answer counts against an automatically chosen seller by itself.
@@ -7287,7 +6914,7 @@ export class BuyerProxy {
               streamMs: finishedAt - started.at,
               outputTokens: telemetry.usage.outputTokens,
               streamed: true,
-            }, sellerStream !== 'empty' && (sellerState === 'answered' || sellerSummary?.hasWholeAnswer === true || started.tracker.answerBegan))
+            })
           }
           // Flush staged headers if the stream completed cleanly with an empty body.
           flushStreamHead()
@@ -7359,8 +6986,8 @@ export class BuyerProxy {
           this._onModelNotFound(selectedPeer.peerId, requestedService)
         }
         const noAnswerFailure = !pinned && adaptedNoAnswer === true
-        // Report result to router for learning, except what only the translation of an early seller's answer left empty.
-        if (router && responseFault !== 'buyer' && !(probe && !failedAnswer && untranslatedClientEmpty)) {
+        // Report result to router for learning
+        if (router && responseFault !== 'buyer') {
           router.onResult(selectedPeer, {
             success: !modelNotFound && !noAnswerFailure && !failedAnswer
               && isRouterSuccess(response.statusCode, requestForPeer.path, retryableStatusCodesFor(gatewayAutoRoute)),
@@ -7372,7 +6999,7 @@ export class BuyerProxy {
         if (responseFault === 'buyer') {
           this._recordPeerFailure(selectedPeer.peerId, 'buyer-local', 'buyer')
         } else {
-          this._recordPeerResponseHealth(selectedPeer.peerId, healthStatusFor(response), requestForPeer.path, { tookMs: sellerClock.elapsedAt(answeredAt) })
+          this._recordPeerResponseHealth(selectedPeer.peerId, healthStatusFor(response), requestForPeer.path)
         }
 
         return finishBufferedResponse(response, {
@@ -7381,10 +7008,7 @@ export class BuyerProxy {
       }
     } catch (err) {
       pendingStreamHead = null
-      const failedAt = Date.now()
-      const latencyMs = failedAt - startTime
-      // Without the payment before the attempt that failed. All of it when that is not known: the request may have hung.
-      const sellerMs = sellerClock.elapsedAt(failedAt) ?? latencyMs
+      const latencyMs = Date.now() - startTime
       const timedOut = sellerClock.deadlineSignal.aborted && !requestSignal.aborted
       const message = timedOut
         ? (sellerClock.deadlineSignal.reason as Error).message
@@ -7472,7 +7096,7 @@ export class BuyerProxy {
             res.destroy()
           } else {
             for (const chunk of ending) {
-              passOnAdapted(chunk.data)
+              writeToClient(chunk.data)
             }
             if (!alreadyFinishedAnswer && advertisedStreamErrorTrailer && res.chunkedEncoding !== false && typeof res.addTrailers === 'function') {
               const trailerCode = hitBufferLimit
@@ -7517,7 +7141,6 @@ export class BuyerProxy {
         selectedPeer.peerId,
         fault === 'buyer' ? 'buyer-local' : 'request-failed',
         fault,
-        hadSentHeaders || streamStarted ? Number.POSITIVE_INFINITY : sellerMs,
       )
 
       if (hadSentHeaders) {
@@ -7554,13 +7177,8 @@ export class BuyerProxy {
         failureResponse.body,
         fault === 'buyer'
           ? { errorMessage: message, buyerFault: true }
-          : { errorMessage: message, timedOut, slow: sellerMs > PROBE_MAX_FAILURE_MS },
+          : { errorMessage: message, timedOut },
       )
-      // Nobody else is asked instead of a pinned seller: whether to ask it again stays the client's choice.
-      if (probe && answerBytes || !pinned && mayStillBeCharged(err)) failureResult.mayBeCharged = true
-
-      // The usual seller of a request that tried one early is still to be asked: the client got nothing yet.
-      if (probe) return { ...failureResult, ...(streamStarted ? { streamBegan: true } : {}) }
 
       // Once the seller started streaming, never fall back to another seller even if native
       // HTTP headers were still staged waiting for the first payload byte.
@@ -7569,7 +7187,7 @@ export class BuyerProxy {
         if (trace && trace.interrupted === null) {
           trace.interrupted = fault === 'buyer' ? 'buyer' : 'seller'
         }
-        writeDispatchFailure(res, { ...failureResult, mayBeCharged: mayBeCharged || failureResult.mayBeCharged })
+        writeDispatchFailure(res, { ...failureResult, mayBeCharged: failedReply !== null })
         return fault === 'buyer'
           ? { done: true, outcome: 'buyer-interrupted' }
           : { done: true, outcome: 'seller-interrupted', reason: 'stream-error' }

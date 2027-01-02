@@ -29,9 +29,6 @@ function describeFreeTierScreenRefusal(refusal: FreeTierScreenRefusal): string {
     : `moved conversation from ${refusal.owner} (${refusal.messages} messages, ~${refusal.tokens} tokens)`;
 }
 
-/** The most kept of a stream to sign it if it is cut short, as much as a buyer buffers by default. A longer one gets no receipt. */
-const MAX_CUT_STREAM_RECEIPT_BYTES = 16 * 1024 * 1024;
-
 const FREE_TIER_EXHAUSTED_MESSAGES = {
   address: 'This seller free tier has been exhausted for your buyer address.',
   ip: 'This seller free tier has been exhausted for your IP address.',
@@ -50,7 +47,6 @@ import {
   computeUsageCostUsdc,
   estimateTokensFromBytesSampled,
 } from './payments/pricing.js';
-import { ByteBlocks } from './utils/byte-blocks.js';
 import { debugLog, debugWarn, isContentFreeLogging } from './utils/debug.js';
 import { formatRpcErrorForLog } from './payments/rpc-error-log.js';
 import {
@@ -1321,15 +1317,6 @@ export class SellerRequestHandler {
       let heldDoneChunkData: Uint8Array | null = null;
       /** The last two bytes streamed to the buyer (LF is 10): whether a cut stream left a line or an event open. */
       let streamTail: number[] = [10, 10];
-      /** What the stream sent the buyer, for the receipt of one that is cut short. Null: not signed, or more than is kept. */
-      let sentBody: ByteBlocks | null = buyerSupportsResponseAuth && !isDownload ? new ByteBlocks() : null;
-      const keepForReceipt = (data: Uint8Array | undefined): void => {
-        if (!sentBody || !data?.length) return;
-        if (sentBody.length + data.length > MAX_CUT_STREAM_RECEIPT_BYTES) sentBody = null;
-        else sentBody.add(data);
-      };
-      /** The answer to sign when it is not `responseForAuth`: a stream cut short, or null when that is too long to sign. */
-      let cutStream: SerializedHttpResponse | null | undefined;
       let responseStartedAt = startTime;
       // First generated token and in-stream failures of a streamed answer, for the performance this seller announces.
       const chat = detectRequestServiceApiProtocol(request) === 'openai-chat-completions';
@@ -1421,8 +1408,6 @@ export class SellerRequestHandler {
               streamAuthStatusCode = streamResponseStart.statusCode;
               streamAuthHeaders = { ...streamResponseStart.headers };
               mux.sendProxyResponse(streamResponseStart);
-              // The buyer keeps no opening bytes of an error stream.
-              if (statusCode < 400) keepForReceipt(streamResponseStart.body);
             },
             onResponseChunk: (chunk) => {
               if (!streamedResponseStarted) return;
@@ -1439,7 +1424,6 @@ export class SellerRequestHandler {
               }
               if (chunk.data.byteLength > 0) streamTail = [...streamTail, ...chunk.data.subarray(-2)].slice(-2);
               mux.sendProxyChunk(chunk);
-              keepForReceipt(chunk.data);
               // A provider that awaits this stops reading its upstream while the buyer is behind.
               return mux.whenWritable();
             },
@@ -1596,11 +1580,12 @@ export class SellerRequestHandler {
               done: true,
             });
             if (streamAuthHeaders !== null) {
-              const start = { requestId: request.requestId, statusCode: streamAuthStatusCode, headers: streamAuthHeaders };
-              // Billed on the error alone, but signed as the buyer got it.
-              responseForAuth = { ...start, body: errorFrame };
-              keepForReceipt(errorFrame);
-              cutStream = sentBody && { ...start, body: sentBody.concat() };
+              responseForAuth = {
+                requestId: request.requestId,
+                statusCode: streamAuthStatusCode,
+                headers: streamAuthHeaders,
+                body: errorFrame,
+              };
             }
           } else {
             const health = serviceHealthOf(provider.serviceHealth, requestedModel);
@@ -1743,13 +1728,12 @@ export class SellerRequestHandler {
           this._closeFailedVideoJob(videoRoute, responseForAuth, buyerPeerId);
         }
 
-        const signedResponse = cutStream === undefined ? responseForAuth : cutStream;
-        if (signedResponse && buyerSupportsResponseAuth) {
+        if (responseForAuth && buyerSupportsResponseAuth) {
           const channelId = oneOffChannelId ?? spm?.getChannelByPeer(buyerPeerId)?.sessionId ?? null;
           this._sendResponseAuthBestEffort(
             verificationMux,
             responseAuthRequest,
-            signedResponse,
+            responseForAuth,
             {
               buyerPeerId,
               providerName: this.announcedProviderName(provider.name),

@@ -15,8 +15,7 @@
 // `packages/router-core/src/peer-metrics.ts` (`computeFailureCooldownMs`).
 // These constants mirror it; router-core is not a dependency of the CLI and a
 // six-line curve does not justify making it one. Keep the two in step.
-/** A streak this long sets a peer aside. */
-export const PEER_HEALTH_COOLDOWN_STREAK = 3
+const MAX_FAILURES = 3
 const BASE_COOLDOWN_MS = 30_000
 const MAX_DOUBLINGS = 4
 
@@ -75,8 +74,8 @@ export type PeerHealthEntry = PeerHealthRecord & {
 }
 
 export function computeCooldownMs(failureStreak: number): number {
-  if (!Number.isFinite(failureStreak) || failureStreak < PEER_HEALTH_COOLDOWN_STREAK) return 0
-  const penaltyPower = Math.min(MAX_DOUBLINGS, Math.trunc(failureStreak) - PEER_HEALTH_COOLDOWN_STREAK)
+  if (!Number.isFinite(failureStreak) || failureStreak < MAX_FAILURES) return 0
+  const penaltyPower = Math.min(MAX_DOUBLINGS, Math.trunc(failureStreak) - MAX_FAILURES)
   return Math.min(BASE_COOLDOWN_MS * (2 ** penaltyPower), PEER_HEALTH_MAX_COOLDOWN_MS)
 }
 

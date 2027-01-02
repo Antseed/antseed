@@ -42,7 +42,6 @@ function createMockBpm(): BuyerPaymentManager & Record<string, unknown> {
     handleNeedAuth: vi.fn(),
     authorizeSpending: vi.fn().mockResolvedValue(undefined),
     topUpReserve: vi.fn().mockResolvedValue(undefined),
-    refusesTopUp: vi.fn().mockReturnValue(false),
     cleanupSession: vi.fn(),
     clearLockConfirmation: vi.fn(),
     getActiveSession: vi.fn().mockReturnValue(null),
@@ -59,7 +58,6 @@ function createMockBpm(): BuyerPaymentManager & Record<string, unknown> {
     resendCurrentSpendingAuth: vi.fn().mockResolvedValue(undefined),
     resendReserveAuth: vi.fn().mockResolvedValue(undefined),
     replayReserveAmount: vi.fn().mockReturnValue(100_000n),
-    getReserveCeiling: vi.fn().mockReturnValue(1_000_000n),
     resendPendingReserveAuth: vi.fn().mockResolvedValue(undefined),
     isLockConfirmed: vi.fn().mockReturnValue(false),
     isLockRejected: vi.fn().mockReturnValue(false),
@@ -261,23 +259,6 @@ describe('BuyerPaymentNegotiator', () => {
         expect(closeSent()).toBe(true);
       });
 
-      it('a request that may lock nothing more gets none, but a close after it does', async () => {
-        const refusesTopUp = (bpm.refusesTopUp as ReturnType<typeof vi.fn>).mockReturnValue(true);
-        const answered = () => negotiator.estimateCostFromResponse(peer, {
-          requestId: 'early', statusCode: 200,
-          headers: { 'content-type': 'application/json' },
-          body: enc.encode(JSON.stringify({ usage: { prompt_tokens: 100, completion_tokens: 50 } })),
-        }, undefined, 'early');
-        answered();
-        await negotiator.sendPostResponseAuth(peer, conn);
-        expect(bpm.signPerRequestAuth).toHaveBeenCalledOnce();
-        expect(refusesTopUp).toHaveBeenCalledWith(peer.peerId, 'early');
-        expect(bpm.topUpReserve).not.toHaveBeenCalled();
-        answered();
-        await expect(close()).rejects.toThrow(/did not answer/);
-        expect(bpm.topUpReserve).toHaveBeenCalledOnce();
-      });
-
       it('a close stops on any other top-up failure', async () => {
         (bpm.topUpReserve as ReturnType<typeof vi.fn>).mockRejectedValue(new Error('persistence failed'));
         await expect(close()).rejects.toThrow('persistence failed');
@@ -459,7 +440,6 @@ describe('BuyerPaymentNegotiator', () => {
         expect.anything(),
         85119n, // <— the catch-up target the seller asked for
         req.requestId,
-        false,
       );
       expect(result.action).toBe('retry');
     });
@@ -722,73 +702,6 @@ describe('BuyerPaymentNegotiator', () => {
       // Fresh negotiation opens a new channel.
       expect(bpm.authorizeSpending).toHaveBeenCalled();
       expect(result.action).toBe('retry');
-    });
-
-    describe('for a request that may not open a reserve', () => {
-      const catchUp = { minBudgetPerRequest: '10000', suggestedAmount: '100000', requiredCumulativeAmount: '600000', reserveMaxAmount: '1000000' };
-      const base = { minBudgetPerRequest: '10000', suggestedAmount: '100000' };
-      const ask = (body: Record<string, unknown>) => negotiator.handle402(make402Response(body), peer, conn, makeRequest(), true);
-      const hasChannel = () => (bpm.getActiveSession as ReturnType<typeof vi.fn>).mockReturnValue(makeActiveSession(peer.peerId));
-
-      it.each<[string, Record<string, unknown>, () => void]>([
-        ['there is no channel', base, () => {}],
-        ['the channel is exhausted', { ...catchUp, code: 'channel_exhausted' }, () => { hasChannel(); }],
-        ['the seller asks for more than the reserve', { ...catchUp, requiredCumulativeAmount: '1000001', reserveMaxAmount: undefined }, () => { hasChannel(); }],
-        ['the seller asks for more than is locked while a top-up is on its way', { ...catchUp, requiredCumulativeAmount: '1000001', reserveMaxAmount: undefined }, () => {
-          hasChannel();
-          (bpm.getReserveCeiling as ReturnType<typeof vi.fn>).mockReturnValue(2_000_000n);
-          (bpm.hasPendingReserveAuth as ReturnType<typeof vi.fn>).mockReturnValue(true);
-        }],
-        ['the channel was never opened on-chain', base, () => {
-          hasChannel();
-          (bpm.canReplayReserveAuth as ReturnType<typeof vi.fn>).mockReturnValue(true);
-          (channelsClient.getSession as ReturnType<typeof vi.fn>).mockResolvedValue({ buyer: '0x' + '00'.repeat(20), seller: '0x' + '00'.repeat(20), deposit: 0n, settled: 0n, metadataHash: '0x' + '00'.repeat(32), deadline: 0n, settledAt: 0n, closeRequestedAt: 0n, status: 0 });
-        }],
-      ])('refuses, signs nothing and keeps the channel when %s', async (_name, body, arrange) => {
-        arrange();
-        await expect(ask(body)).rejects.toMatchObject({ code: 'buyer-session-state', attribution: 'buyer' });
-        for (const signs of [bpm.authorizeSpending, bpm.resendReserveAuth, bpm.extendCurrentSpendingAuth, bpm.resendCurrentSpendingAuth, bpm.topUpReserve, bpm.retireSession]) {
-          expect(signs).not.toHaveBeenCalled();
-        }
-        expect(depositsClient.getBuyerBalance).not.toHaveBeenCalled();
-      });
-
-      it('keeps the channel when the seller still refuses it after a resend or a catch-up', async () => {
-        const close = vi.spyOn(negotiator, 'requestChannelClose');
-        hasChannel();
-        (bpm.isLockConfirmed as ReturnType<typeof vi.fn>).mockReturnValue(true);
-        // Signed enough already: the first 402 resends it, the same one later would close the channel.
-        (bpm.getCumulativeAmount as ReturnType<typeof vi.fn>).mockReturnValue(700_000n);
-        expect((await ask(catchUp)).action).toBe('retry');
-        const later = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 10_000);
-        await expect(ask(catchUp)).rejects.toMatchObject({ code: 'buyer-session-state' }).finally(() => later.mockRestore());
-        // Signed too little, and catching up signs nothing more.
-        (bpm.getCumulativeAmount as ReturnType<typeof vi.fn>).mockReturnValue(500_000n);
-        await expect(ask(catchUp)).rejects.toMatchObject({ code: 'buyer-session-state' });
-        expect(bpm.extendCurrentSpendingAuth).toHaveBeenCalled();
-        expect(close).not.toHaveBeenCalled();
-        expect(bpm.retireSession).not.toHaveBeenCalled();
-        expect(bpm.authorizeSpending).not.toHaveBeenCalled();
-      });
-
-      it('sends no top-up again, and asks for none while catching up', async () => {
-        hasChannel();
-        (bpm.isLockConfirmed as ReturnType<typeof vi.fn>).mockReturnValue(true);
-        (bpm.hasPendingReserveAuth as ReturnType<typeof vi.fn>).mockReturnValue(true);
-        expect((await ask(base)).action).toBe('retry');
-        (bpm.getCumulativeAmount as ReturnType<typeof vi.fn>).mockReturnValue(500_000n);
-        await expect(ask(catchUp)).rejects.toMatchObject({ code: 'buyer-session-state' });
-        expect((bpm.extendCurrentSpendingAuth as ReturnType<typeof vi.fn>).mock.calls.map((args) => args.at(-1))).toEqual([true]);
-        expect(bpm.resendPendingReserveAuth).not.toHaveBeenCalled();
-      });
-
-      it('still shows a restarted seller the open channel again', async () => {
-        hasChannel();
-        (bpm.isLockConfirmed as ReturnType<typeof vi.fn>).mockReturnValue(true);
-        expect((await ask(base)).action).toBe('retry');
-        expect(bpm.resendCurrentSpendingAuth).toHaveBeenCalledTimes(1);
-        expect(bpm.authorizeSpending).not.toHaveBeenCalled();
-      });
     });
 
     it('retries on the replacement channel instead of retiring it when an exhausted 402 names the old channel', async () => {

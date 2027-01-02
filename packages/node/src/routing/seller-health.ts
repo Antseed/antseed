@@ -71,14 +71,6 @@ const MAX_PROVEN_SPEED_STEP = 2
 const LATENCY_EMA_ALPHA = 0.3
 const MIN_THROUGHPUT_TOKENS = 20
 /**
- * A stream with fewer tokens than that still shows a crawl: this many, over at least this long, slower than the
- * default speed. So a short stream can count a seller slow, never fast.
- */
-const MIN_SLOW_DRIP_TOKENS = 5
-const MIN_SLOW_DRIP_MS = 5_000
-/** A seller's short streams no longer crawl once their typical speed is back at this share of the default. */
-const SHORT_STREAM_RECOVERED_SHARE = 0.8
-/**
  * Bounds on the wait for a stream of a seller the buyer has too little data on. The least is twice that of a seller
  * with a known usual time: other sellers only suggest what this one takes.
  */
@@ -113,11 +105,6 @@ export type SellerHealthStats = {
    * streaming throughput when available.
    */
   provenTokensPerSecond?: number | null
-  /**
-   * Typical speed of the seller's short streams while they crawl; null when they do not. Kept apart from
-   * `tokensPerSecond`: a short stream that is quick proves no speed, so it could never lift a slow one from there.
-   */
-  shortStreamTokensPerSecond?: number | null
   lastSuccessAt: number
   lastFailureAt: number
   lastFailureReason: string | null
@@ -138,11 +125,6 @@ export type SellerSuccessTiming = {
  */
 export type SellerSuccessSample = Omit<SellerSuccessTiming, 'firstTokenMs'> & { firstTokenMs: number | null }
 
-/** What is left of a success or failure counted `elapsedMs` ago, as a share of it. */
-export function sellerHealthDecay(elapsedMs: number, halfLifeMs = SELLER_HEALTH_HALF_LIFE_MS): number {
-  return 0.5 ** (Math.max(0, elapsedMs) / halfLifeMs)
-}
-
 function emptyStats(now: number): SellerHealthStats {
   return {
     successes: 0,
@@ -152,7 +134,6 @@ function emptyStats(now: number): SellerHealthStats {
     streamFirstTokenMs: null,
     tokensPerSecond: null,
     provenTokensPerSecond: null,
-    shortStreamTokensPerSecond: null,
     lastSuccessAt: 0,
     lastFailureAt: 0,
     lastFailureReason: null,
@@ -184,7 +165,7 @@ export class SellerHealthBook {
   private _decayed(stats: SellerHealthStats, now: number): SellerHealthStats {
     const elapsed = now - stats.decayedAt
     if (elapsed <= 0) return stats
-    const factor = sellerHealthDecay(elapsed, this._halfLifeMs)
+    const factor = 0.5 ** (elapsed / this._halfLifeMs)
     return { ...stats, successes: stats.successes * factor, failures: stats.failures * factor, decayedAt: now }
   }
 
@@ -224,7 +205,6 @@ export class SellerHealthBook {
         }
         const measuredSample = throughputSample(outputTokens, streamMs)
         if (measuredSample !== null) next.tokensPerSecond = ema(stats.tokensPerSecond, measuredSample)
-        next.shortStreamTokensPerSecond = nextShortStreamSpeed(stats.shortStreamTokensPerSecond ?? null, outputTokens, streamMs, measuredSample)
       } else if (wholeMs !== null) {
         // Only the whole time is known: take out the generation time, at the speed this answer has just
         // updated, to estimate when it started. Where that leaves nothing, a share of the answer counts.
@@ -257,15 +237,6 @@ export class SellerHealthBook {
       matched = true
     }
     if (!matched) this.recordFailure(peerId, null, now, reason, weight)
-  }
-
-  /**
-   * Take back `count` failures of a seller's model: those of an outage it has shown to be over. Any other failure
-   * it earned stays, and so do its speed and start times.
-   */
-  forgiveFailures(peerId: string, serviceId: string | null, now: number, count: number): void {
-    if (!this.hasRecord(peerId, serviceId)) return
-    this._update(peerId, serviceId, now, (stats) => ({ ...stats, failures: Math.max(0, stats.failures - count) }))
   }
 
   /**
@@ -346,7 +317,6 @@ export class SellerHealthBook {
         streamFirstTokenMs,
         tokensPerSecond,
         provenTokensPerSecond: positiveThroughputOrNull(value.provenTokensPerSecond),
-        shortStreamTokensPerSecond: positiveThroughputOrNull(value.shortStreamTokensPerSecond),
         lastSuccessAt,
         lastFailureAt,
         lastFailureReason: typeof value.lastFailureReason === 'string' ? value.lastFailureReason.slice(0, 200) : null,
@@ -443,8 +413,6 @@ function observedFirstTokenMs(stats: SellerHealthStats | null, streamed = false)
  */
 function observedTokensPerSecond(stats: SellerHealthStats | null, streamed: boolean, fallback: number): number | null {
   const measured = stats?.tokensPerSecond ?? null
-  const crawling = streamed ? stats?.shortStreamTokensPerSecond ?? null : null
-  if (crawling !== null) return Math.min(crawling, measured ?? fallback)
   if (streamed && measured !== null) return measured
   const proven = stats?.provenTokensPerSecond ?? 0
   return proven > (measured ?? fallback) ? proven : measured
@@ -460,22 +428,6 @@ function throughputSample(outputTokens: number, durationMs: number | null): numb
   return outputTokens >= MIN_THROUGHPUT_TOKENS && durationMs !== null && durationMs > 0
     ? outputTokens / (durationMs / 1000)
     : null
-}
-
-/**
- * The speed of the seller's crawling short streams after one more stream. A slowdown starts with a stream too short to
- * prove a speed that takes long all the same (`MIN_SLOW_DRIP_MS`). Every further stream then counts at its own speed,
- * at most the default, so a few quick ones end it, and one that is quick and long enough to measure ends it at once.
- * A stream of a few tokens says nothing. `measured`: the stream's own speed (`throughputSample`).
- */
-function nextShortStreamSpeed(previous: number | null, outputTokens: number, streamMs: number | null, measured: number | null): number | null {
-  if (streamMs === null || outputTokens < MIN_SLOW_DRIP_TOKENS) return previous
-  const speed = Math.min(DEFAULT_TOKENS_PER_SECOND, measured ?? (streamMs > 0 ? outputTokens / (streamMs / 1000) : Infinity))
-  const recovered = SHORT_STREAM_RECOVERED_SHARE * DEFAULT_TOKENS_PER_SECOND
-  if (previous === null) return measured === null && streamMs >= MIN_SLOW_DRIP_MS ? speed : null
-  if (measured !== null && speed >= recovered) return null
-  const next = ema(previous, speed)
-  return next < recovered ? next : null
 }
 
 /** Typical speed among sellers the buyer has measured, used for sellers it has not. */
@@ -569,7 +521,7 @@ export type AdaptiveOrder<T> = {
 export function orderAdaptiveRoutes<T>(
   candidates: T[],
   input: (candidate: T) => AdaptiveRouteInput,
-  book: Pick<SellerHealthBook, 'stats'>,
+  book: SellerHealthBook,
   shape: RouteRequestShape,
   options: AdaptiveOrderOptions,
 ): AdaptiveOrder<T> {
