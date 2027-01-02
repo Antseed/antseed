@@ -41,6 +41,7 @@
     "@antseed/payments": "workspace:*",
     "@antseed/provider-core": "workspace:*",
     "@antseed/router-core": "workspace:*",
+    "@antseed/sealed-boots": "workspace:*",
     "@antseed/telemetry": "workspace:*",
     "@peculiar/x509": "^2.0.0",
     "@simplewebauthn/server": "^13.1.0",

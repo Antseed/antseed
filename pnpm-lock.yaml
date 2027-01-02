@@ -320,6 +320,9 @@ importers:
       '@antseed/router-core':
         specifier: workspace:*
         version: link:../../packages/router-core
+      '@antseed/sealed-boots':
+        specifier: workspace:*
+        version: link:../../packages/sealed-boots
       '@antseed/telemetry':
         specifier: workspace:*
         version: link:../../packages/telemetry
@@ -1083,6 +1086,15 @@ importers:
         specifier: ^2.0.0
         version: 2.1.9(@types/node@22.7.5)(lightningcss@1.32.0)(sass@1.97.3)(terser@5.46.0)
 
+  packages/sealed-boots:
+    devDependencies:
+      typescript:
+        specifier: 'catalog:'
+        version: 7.0.2
+      vitest:
+        specifier: ^2.0.0
+        version: 2.1.9(@types/node@22.7.5)(lightningcss@1.32.0)(sass@1.97.3)(terser@5.46.0)
+
   packages/telemetry:
     devDependencies:
       '@types/node':
@@ -1446,6 +1458,9 @@ importers:
       '@antseed/provider-core':
         specifier: workspace:*
         version: link:../../packages/provider-core
+      '@antseed/sealed-boots':
+        specifier: workspace:*
+        version: link:../../packages/sealed-boots
       better-sqlite3:
         specifier: ^12.6.2
         version: 12.6.2

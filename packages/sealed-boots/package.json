@@ -1,0 +1,27 @@
+{
+  "name": "@antseed/sealed-boots",
+  "version": "0.1.0",
+  "description": "Boot records of sealed machines that Antseed publishes, loaded by the buyer and the colony pool",
+  "type": "module",
+  "files": [
+    "dist"
+  ],
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "prebuild": "node ../../scripts/remove-paths.mjs dist",
+    "build": "tsc && node -e \"require('node:fs').cpSync('src/boots', 'dist/boots', { recursive: true })\"",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "typescript": "catalog:",
+    "vitest": "^2.0.0"
+  }
+}

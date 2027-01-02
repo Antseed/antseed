@@ -92,7 +92,7 @@ On/off settings take `true` or `false` (`1` or `0` also work, in any case). The 
 
 ## Reference values
 
-A worker joins only if its TPM evidence matches a reference you give the pool. `COLONY_POOL_SEALED_SPARKS` is the path of a JSON file listing them:
+A worker joins only if its TPM evidence matches a published reference (`@antseed/sealed-boots`) or one you give the pool. `COLONY_POOL_SEALED_SPARKS` is the path of a JSON file listing yours:
 
 ```json
 [
@@ -107,7 +107,7 @@ A worker joins only if its TPM evidence matches a reference you give the pool. `
 
 `bootPcrs`, `files` and `dataPaths` are the record of a good boot, which [spark-seal](https://github.com/Antseed/spark-seal)'s `verify.py enroll` writes. Add `chips` yourself: the TPMs of the machines you mean, as lowercase hex without colons (`openssl x509 -inform der -noout -fingerprint -sha256` on the certificate from `tpm2_nvread 0x01c00002`). Only list chips you know are in a Spark: a TPM module anyone can buy gives a certificate from the same maker.
 
-Antseed publishes references in its repository, none yet. Your pool's check admits workers; buyers check each worker again against references of their own, so publish yours where buyers can judge them.
+Antseed publishes references in the `@antseed/sealed-boots` package. Your pool's check admits workers; buyers check each worker again against references of their own, so publish yours where buyers can judge them.
 
 A buyer checks the same proof against its own references. A CLI buyer lists those Antseed doesn't publish in a file of the same format, named in its config:
 

@@ -11,11 +11,11 @@ A request to a colony pool passes through two parties: the pool seller, which ro
 
 ## The proof
 
-A buyer encrypts nothing to a worker until it has verified, itself, the proof of the worker's machine. For a sealed Spark the proof shows the decryption key is held by the locked machine; [a Mac's proof](#limits) does not show where the key is. The buyer sends the worker a fresh challenge through the pool, and checks the answer against reference values it has: shipped with Antseed, or set in its own configuration (`colonyPoolSealedSparks` in the SDK, `buyer.colonyPoolSealedSparksFile` in the CLI's config). The pool makes the same check, with its own references, before a worker joins. Neither trusts the other's result, and a worker's report about itself counts for nothing.
+A buyer encrypts nothing to a worker until it has verified, itself, the proof of the worker's machine. For a sealed Spark the proof shows the decryption key is held by the locked machine; [a Mac's proof](#limits) does not show where the key is. The buyer sends the worker a fresh challenge through the pool, and checks the answer against reference values it has: published by Antseed in `@antseed/sealed-boots`, or set in its own configuration (`colonyPoolSealedSparks` in the SDK, `buyer.colonyPoolSealedSparksFile` in the CLI's config). The pool makes the same check, with its own references, before a worker joins. Neither trusts the other's result, and a worker's report about itself counts for nothing.
 
 Two kinds of machine can pass, and they don't prove the same:
 
-- A [sealed DGX Spark](/docs/local-ai/worker). Its TPM shows that the machine booted and ran only what the reference allows, on a chip the reference names, and that it recorded the worker's keys at boot. Antseed publishes the references in its repository. **None are published yet**, so until one is, or you configure one, no Spark passes.
+- A [sealed DGX Spark](/docs/local-ai/worker). Its TPM shows that the machine booted and ran only what the reference allows, on a chip the reference names, and that it recorded the worker's keys at boot. Antseed publishes references in the `@antseed/sealed-boots` package, which the CLI and the pool plugin load; an SDK buyer passes them as `colonyPoolSealedSparks`. A reference covers only the chips it names, so any other Spark passes only where you configure one.
 - A [Mac](#macs).
 
 ## Macs

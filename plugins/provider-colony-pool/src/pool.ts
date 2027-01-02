@@ -117,8 +117,8 @@ const MAX_PENDING_PROOFS = 8;
 const MAX_QUEUED_PROOFS = 64;
 
 /**
- * `sealedSparks` are the operator's references, beside the shipped ones: a Spark joins only once it proved
- * it is one of them. Buyers check each worker against references of their own.
+ * `sealedSparks` are every reference the pool trusts, published and the operator's: a Spark joins only once
+ * it proved it is one of them. Buyers check each worker against references of their own.
  */
 export interface ColonyPoolOptions extends WorkerProofTrust {
   poolId: string;
