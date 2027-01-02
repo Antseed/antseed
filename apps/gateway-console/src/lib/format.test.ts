@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { describeLimits, formatBaseUnits, formatDuration, formatElapsed, formatPricePerMillion, formatPriceRange, formatUsd, parseUsdInput, periodStart, shortId, usdcForInput, usdcToNumber } from './format'
+import { describeLimits, formatDuration, formatElapsed, formatPricePerMillion, formatPriceRange, formatUsd, parseUsdInput, periodStart, shortId, usdcForInput, usdcToNumber } from './format'
 import { draftToLimits, limitsToDraft } from './limits'
 import { formatAnts } from './ants'
 
@@ -95,15 +95,5 @@ describe('time helpers', () => {
     expect(formatElapsed(151_000)).toBe('02:31')
     expect(formatElapsed(-5_000)).toBe('00:00')
     expect(formatElapsed(3_725_000)).toBe('1:02:05')
-  })
-})
-
-describe('formatBaseUnits', () => {
-  it('rounds down, or to the nearest for spend, on the digits', () => {
-    const cases: Array<[bigint, string, string]> = [
-      [0n, '$0.00', '$0.00'], [99n, '<$0.0001', '<$0.0001'], [5_049n, '$0.005', '$0.005'], [9_950n, '$0.0099', '$0.01'],
-      [15_000n, '$0.01', '$0.02'], [1_999_999n, '$1.99', '$2.00'], [1_234_567_890_000n, '$1,234,567.89', '$1,234,567.89'],
-    ]
-    for (const [units, down, nearest] of cases) expect([formatBaseUnits(units), formatBaseUnits(units, { nearest: true })]).toEqual([down, nearest])
   })
 })

@@ -719,7 +719,7 @@ test('a restart is refused with 429 until the minimum interval since the buyer s
 test('balances reads chain state per identity and caches it', async (t) => {
   let reads = 0
   const reader: BuyerBalanceReader = {
-    getBuyerBalance: async () => { reads += 1; return { available: 1_500_000n, reserved: 250_000n, lastActivityAt: 1_700_000_000n } },
+    getBuyerBalance: async () => { reads += 1; return { available: 1_500_000n, reserved: 250_000n } },
     getUSDCBalance: async () => 3_000_000n,
     getBuyerCreditLimit: async () => 10_000_000n,
     getOperator: async () => '0x0000000000000000000000000000000000000000',
@@ -732,7 +732,6 @@ test('balances reads chain state per identity and caches it', async (t) => {
     address: '0x' + '1'.repeat(40),
     available: '1.500000',
     reserved: '0.250000',
-    lastActivityAt: 1_700_000_000,
     walletUsdc: '3.000000',
     creditLimit: '10.000000',
     operator: null,

@@ -335,7 +335,7 @@ export interface BuyerProxyConfig {
 
 /** The DepositsClient reads `GET /_antseed/balances` needs. */
 export interface BuyerBalanceReader {
-  getBuyerBalance(address: string): Promise<{ available: bigint; reserved: bigint; lastActivityAt?: bigint }>
+  getBuyerBalance(address: string): Promise<{ available: bigint; reserved: bigint }>
   getBuyerCreditLimit(address: string): Promise<bigint>
   getOperator(address: string): Promise<string>
   getUSDCBalance(address: string): Promise<bigint>
@@ -349,8 +349,6 @@ export interface BuyerBalances {
   address: string
   available: string
   reserved: string
-  /** When the deposits last took a deposit, lock or charge of this wallet (unix seconds). */
-  lastActivityAt?: number
   walletUsdc: string | null
   creditLimit: string | null
   operator: string | null
@@ -2704,7 +2702,6 @@ export class BuyerProxy {
         address,
         available: formatUsdcBaseUnits(balance.value.available),
         reserved: formatUsdcBaseUnits(balance.value.reserved),
-        ...(balance.value.lastActivityAt === undefined ? {} : { lastActivityAt: Number(balance.value.lastActivityAt) }),
         walletUsdc: wallet.status === 'fulfilled' ? formatUsdcBaseUnits(wallet.value) : null,
         creditLimit: creditLimit.status === 'fulfilled' ? formatUsdcBaseUnits(creditLimit.value) : null,
         operator: operator.status === 'fulfilled' && operator.value && operator.value.toLowerCase() !== ZERO_ADDRESS

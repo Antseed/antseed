@@ -1,13 +1,10 @@
 import { describe, expect, it } from 'vitest'
-import { BaseError, ContractFunctionExecutionError, ContractFunctionRevertedError, createPublicClient, decodeFunctionData, encodeErrorResult, encodeFunctionData, encodeFunctionResult, getAddress, http, multicall3Abi } from 'viem'
-import { base } from 'viem/chains'
-import type { ChainInfo } from '../api/types'
+import { BaseError, ContractFunctionExecutionError, ContractFunctionRevertedError, encodeErrorResult } from 'viem'
 import { seed } from '../mock/data'
 import { mockOperatorState, OPERATOR_SCENARIOS, scenarioOperator, UNKNOWN_OPERATOR } from '../mock/operator'
-import { ACCEPTED_CHANNELS_ABI, DEPOSITS_OPERATOR_ABI } from '../wallet/operator-abi'
-import { contractAddress } from './chain'
+import { DEPOSITS_OPERATOR_ABI } from '../wallet/operator-abi'
 import {
-  authorizeBlocker, authorizeNeedsSignInWallet, checkAuthorization, acceptedChannels, eligibleWallets, OperatorPreflightError, operatorGate, operatorTxError, operatorView, relationFor, revertErrorName, selfOperatorNotConnected, selfWithdrawSweepNotice, SWEEP_RESTART_GRACE_MS,
+  authorizeBlocker, authorizeNeedsSignInWallet, checkAuthorization, eligibleWallets, OperatorPreflightError, operatorGate, operatorTxError, operatorView, relationFor, revertErrorName, selfOperatorNotConnected, selfWithdrawSweepNotice, SWEEP_RESTART_GRACE_MS,
   type OperatorState,
 } from './operator'
 
@@ -200,116 +197,5 @@ describe('mock operator states', () => {
     expect(relationFor(MINE, BUYER, 'm1', wallets).relation).toBe('yours')
     expect(relationFor(MINE, BUYER, 'm2', wallets)).toEqual({ relation: 'member', memberLabel: 'One' })
     expect(relationFor(OTHER, BUYER, 'm1', wallets).relation).toBe('unknown')
-  })
-})
-
-describe('acceptedChannels', () => {
-  const [A, B, DEPOSITS, REGISTRY] = ['a1', 'b1', 'd1', 'e1'].map((byte) => `0x${byte.repeat(20)}` as const) as [`0x${string}`, `0x${string}`, `0x${string}`, `0x${string}`]
-  const ZERO = `0x${'00'.repeat(20)}` as const
-  /** A chain with these answers; anything else reverts. */
-  const chain = (answers: Record<string, `0x${string}`>) => async (address: string, getter: string) => {
-    const answer = answers[`${address} ${getter}`]
-    if (!answer) throw new Error('execution reverted')
-    return answer
-  }
-  const registered = (channels: `0x${string}`) => chain({ [`${DEPOSITS} registry`]: REGISTRY, [`${REGISTRY} channels`]: channels })
-
-  it('names the contract an exit goes to, or stops it', async () => {
-    // What the deposits contract accepts now, also after the registry has switched.
-    expect(await acceptedChannels(DEPOSITS, registered(A))).toBe(A)
-    expect(await acceptedChannels(DEPOSITS, registered(B))).toBe(B)
-    // The first deployments have no registry.
-    expect(await acceptedChannels(DEPOSITS, chain({ [`${DEPOSITS} channelsContract`]: A }))).toBe(A)
-    for (const [deposits, read] of [[DEPOSITS, chain({ [`${DEPOSITS} registry`]: REGISTRY })], [DEPOSITS, registered(ZERO)], [DEPOSITS, chain({})], [null, registered(A)]] as const) {
-      await expect(acceptedChannels(deposits, read)).rejects.toBeInstanceOf(OperatorPreflightError)
-    }
-  })
-
-  it('asks the deposits contract itself only when it answered that it has no registry', async () => {
-    const answers: Array<[object, `0x${string}` | null]> = [
-      // No such getter: no data, or a revert without a reason, as different nodes report it.
-      [{ result: '0x' }, A],
-      [{ error: { code: -32000, message: 'execution reverted' } }, A],
-      [{ error: { code: 3, message: 'execution reverted', data: '0x' } }, A],
-      [{ error: { code: 3, message: 'execution reverted', data: '0x990a094b' } }, null],
-      [{ error: { code: -32000, message: 'execution reverted: out of gas' } }, null],
-      [{ error: { code: -32603, message: 'internal error' } }, null],
-      [{ result: '0x1234' }, null],
-    ]
-    for (const [answer, expected] of answers) {
-      const client = createPublicClient({ transport: http('http://rpc.example.test', { retryCount: 0, fetchFn: async (_url, init) => {
-        const { id, params } = JSON.parse(String(init!.body)) as { id: number; params: [{ data: string }] }
-        const own = params[0].data === encodeFunctionData({ abi: ACCEPTED_CHANNELS_ABI, functionName: 'channelsContract' })
-        return Response.json({ jsonrpc: '2.0', id, ...(own ? { result: `0x${A.slice(2).padStart(64, '0')}` } : answer) })
-      } }) })
-      const read = (address: `0x${string}`, functionName: 'registry' | 'channels' | 'channelsContract') => client.readContract({ address, abi: ACCEPTED_CHANNELS_ABI, functionName })
-      expect(await acceptedChannels(DEPOSITS, read).catch(() => null), JSON.stringify(answer)).toBe(expected && getAddress(expected))
-    }
-  })
-
-  it('recognizes a deposits contract without a registry in a batched read too', async () => {
-    // As the console reads the chain: calls made together go out as one, which answers for each whether it failed.
-    const answers: Array<[object, `0x${string}` | null]> = [
-      [{ success: false, returnData: '0x' }, A],
-      [{ success: true, returnData: '0x' }, A],
-      [{ success: false, returnData: '0x990a094b' }, null],
-      [{ success: true, returnData: '0x1234' }, null],
-      // The whole batch fails: that says nothing about the contract.
-      [{ error: { code: -32603, message: 'internal error' } }, null],
-      [{ error: { code: -32603, message: 'internal error', data: '0x' } }, null],
-      [{ error: { code: -32005, message: 'rate limited' } }, null],
-      [{ status: 502 }, null],
-    ]
-    for (const [answer, expected] of answers) {
-      const client = createPublicClient({ chain: base, batch: { multicall: { wait: 16 } }, transport: http('http://rpc.example.test', { retryCount: 0, fetchFn: async (_url, init) => {
-        const { id, params } = JSON.parse(String(init!.body)) as { id: number; params: [{ data: `0x${string}` }] }
-        const calls = decodeFunctionData({ abi: multicall3Abi, data: params[0].data }).args![0] as ReadonlyArray<{ callData: string }>
-        const own = calls.every(({ callData }) => callData === encodeFunctionData({ abi: ACCEPTED_CHANNELS_ABI, functionName: 'channelsContract' }))
-        if (!own && 'status' in answer) return new Response('bad gateway', { status: 502 })
-        if (!own && 'error' in answer) return Response.json({ jsonrpc: '2.0', id, ...answer })
-        const reply = (own ? { success: true, returnData: `0x${A.slice(2).padStart(64, '0')}` } : answer) as { success: boolean; returnData: `0x${string}` }
-        return Response.json({ jsonrpc: '2.0', id, result: encodeFunctionResult({ abi: multicall3Abi, functionName: 'aggregate3', result: calls.map(() => reply) }) })
-      } }) })
-      const read = (address: `0x${string}`, functionName: 'registry' | 'channels' | 'channelsContract') => client.readContract({ address, abi: ACCEPTED_CHANNELS_ABI, functionName })
-      expect(await acceptedChannels(DEPOSITS, read).catch(() => null), JSON.stringify(answer)).toBe(expected && getAddress(expected))
-    }
-  })
-
-  it('ignores a stale configured channels address, re-reads per call, and fails closed when unset or reverting', async () => {
-    const STALE = `0x${'f1'.repeat(20)}` as const
-    const chainInfo: ChainInfo = {
-      chainId: 8453,
-      name: 'base-mainnet',
-      rpcUrl: null,
-      explorerUrl: null,
-      contracts: { deposits: DEPOSITS, channels: STALE },
-    }
-    let current: `0x${string}` = A
-    const calls: string[] = []
-    const liveRead = async (address: `0x${string}`, getter: 'registry' | 'channels' | 'channelsContract'): Promise<`0x${string}`> => {
-      calls.push(`${address}:${getter}`)
-      if (address === DEPOSITS && getter === 'registry') return REGISTRY
-      if (address === REGISTRY && getter === 'channels') return current
-      throw new Error('execution reverted')
-    }
-
-    const deposits = contractAddress(chainInfo, 'deposits')
-    expect(await acceptedChannels(deposits, liveRead)).toBe(A)
-    current = B
-    expect(await acceptedChannels(deposits, liveRead)).toBe(B)
-    expect(calls).toEqual([`${DEPOSITS}:registry`, `${REGISTRY}:channels`, `${DEPOSITS}:registry`, `${REGISTRY}:channels`])
-
-    // Fails closed with refresh=false when registry or channels is unset or reverts, even if legacy channelsContract exists.
-    const failureCases = [
-      chain({ [`${DEPOSITS} registry`]: ZERO }),
-      chain({ [`${DEPOSITS} registry`]: REGISTRY, [`${REGISTRY} channels`]: ZERO }),
-      chain({ [`${DEPOSITS} registry`]: REGISTRY, [`${DEPOSITS} channelsContract`]: STALE }),
-      chain({ [`${DEPOSITS} channelsContract`]: ZERO }),
-      chain({}),
-    ]
-    for (const read of failureCases) {
-      await expect(acceptedChannels(deposits, read)).rejects.toMatchObject({ name: 'OperatorPreflightError', refresh: false })
-    }
-    await expect(acceptedChannels(ZERO, liveRead)).rejects.toMatchObject({ name: 'OperatorPreflightError', refresh: false })
   })
 })

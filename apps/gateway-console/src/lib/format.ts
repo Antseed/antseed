@@ -1,4 +1,3 @@
-import { usdcAmountToBaseUnits } from '@antseed/wallet-config'
 import type { LimitPeriod, SpendLimits, Usdc } from '../api/types'
 
 const USDC_DECIMALS = 6
@@ -10,19 +9,12 @@ export function usdcToNumber(value: Usdc | null | undefined): number {
   return Number.isFinite(parsed) ? parsed : 0
 }
 
-/** A wire USDC decimal string in base units, to calculate with (invalid or missing → 0). */
-export function usdcToBaseUnits(value: Usdc | null | undefined): bigint {
-  return usdcAmountToBaseUnits(value ?? '') ?? 0n
-}
-
 /**
  * Dollar display: cents normally, up to 4 decimals for sub-cent amounts so
- * small per-request costs never read as $0.00. A bigint is base units: see
- * `formatBaseUnits`.
+ * small per-request costs never read as $0.00.
  */
-export function formatUsd(value: Usdc | number | bigint | null | undefined, options: { compact?: boolean } = {}): string {
+export function formatUsd(value: Usdc | number | null | undefined, options: { compact?: boolean } = {}): string {
   if (value === null || value === undefined) return '—'
-  if (typeof value === 'bigint') return formatBaseUnits(value)
   const amount = typeof value === 'number' ? value : usdcToNumber(value)
   const sign = amount < 0 ? '-' : ''
   const abs = Math.abs(amount)
@@ -32,19 +24,6 @@ export function formatUsd(value: Usdc | number | bigint | null | undefined, opti
   if (abs !== 0 && abs < 0.0001) return `${sign}<$0.0001`
   if (abs !== 0 && abs < 0.01) return `${sign}$${abs.toFixed(4).replace(/0+$/, '').replace(/\.$/, '')}`
   return `${sign}$${abs.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
-}
-
-/**
- * Base units (never negative) as `formatUsd` shows dollars, worked out on the
- * digits. Rounded down, so it never says more than there is; `nearest` is for
- * spend, which is rounded as other spend is.
- */
-export function formatBaseUnits(units: bigint, { nearest = false }: { nearest?: boolean } = {}): string {
-  const rounded = (step: bigint): bigint => (nearest ? units + step / 2n : units) / step
-  if (units !== 0n && units < 100n) return '<$0.0001'
-  if (units !== 0n && units < 10_000n) return `$${`0.${String(rounded(100n)).padStart(4, '0')}`.replace(/0+$/, '')}`
-  const cents = rounded(10_000n)
-  return `$${(cents / 100n).toLocaleString('en-US')}.${String(cents % 100n).padStart(2, '0')}`
 }
 
 /** Normalize a user-entered dollar amount into a wire decimal string; null for blank, throws on invalid. */

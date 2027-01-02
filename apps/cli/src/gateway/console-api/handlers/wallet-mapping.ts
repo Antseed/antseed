@@ -2,7 +2,6 @@
 import type { AntsChainConfig, RewardsView } from '@antseed/ants'
 import { formatAntsExact } from '@antseed/ants'
 import { getChainConfig } from '@antseed/node'
-import { OPEN_STATUSES, type ChannelChainState } from '../../channel-chain-reader.js'
 import { CHANNEL_CLOSE_GRACE_MS, type Channel, type ChainInfo, type DepositWatch, type Rewards, type Usdc, type Wallet } from '../types.js'
 
 const USDC_DECIMALS = 6
@@ -58,7 +57,6 @@ export function mapBalances(body: unknown): Omit<Wallet, 'buyerIdentity' | 'depo
     address: typeof raw['address'] === 'string' ? raw['address'] : '',
     available: decimalUsdc(raw['available']),
     reserved: decimalUsdc(raw['reserved']),
-    ...(typeof raw['lastActivityAt'] === 'number' ? { lastActivityAt: raw['lastActivityAt'] } : {}),
     walletUsdc: decimalUsdc(raw['walletUsdc']),
     creditLimit: creditLimit === null || creditLimit === undefined ? null : decimalUsdc(creditLimit),
     operator: optionalAddress(raw['operator']),
@@ -128,6 +126,17 @@ export function mapChannel(value: unknown): Channel | null {
   }
 }
 
+/** A channel's on-chain record (AntseedChannels `channels(id)`); status 0 = no record, 1 active, 2 settled, 3 timed out. */
+export interface ChannelChainState {
+  status: number
+  deposit: bigint
+  settled: bigint
+  closeRequestedAt: bigint
+}
+
+/** Rows the buyer still counts as open; the chain may say otherwise. */
+export const OPEN_CHANNEL_STATUSES: ReadonlySet<string> = new Set(['active', 'open', 'closing', 'withdrawable'])
+
 /**
  * The buyer's channel store can lag the chain (a seller-side settle or close
  * is not always observed), and its `reserveCeiling` falls back to the
@@ -135,19 +144,19 @@ export function mapChannel(value: unknown): Channel | null {
  * started. Where the chain answered, its status and locked deposit win.
  * Status 0 (no record yet, e.g. a reserve still landing) keeps the local row
  * until its reserve deadline passes: the reserve can no longer land then, so
- * the row is 'expired' and holds nothing. A row the buyer retired is listed as
- * open while the chain holds its reserve.
+ * the row is 'expired' and holds nothing.
+ * A row the buyer retired is open again while the chain still holds its
+ * reserve; any other answer leaves it as it is.
  */
 export function applyChannelChainState(channel: Channel, state: ChannelChainState | undefined, nowSeconds: number, deadline: number | null = null): Channel {
   if (!state) return channel
-  const retired = !OPEN_STATUSES.has(channel.status)
+  const retired = !OPEN_CHANNEL_STATUSES.has(channel.status)
+  if (retired && (state.status !== 1 || state.deposit <= state.settled)) return channel
   if (state.status === 0) {
-    // As ChannelStateReader's `landing`: no reserve can land after a block past the deadline. This clock only where no block time is known.
-    return !retired && deadline !== null && deadline > 0 && (state.blockTime ?? nowSeconds) > deadline
+    return deadline !== null && deadline > 0 && nowSeconds > deadline
       ? { ...channel, status: 'expired', reserved: '0.000000', canCooperativeClose: false }
       : channel
   }
-  if (state.status === 1 && retired && state.deposit <= state.settled) return channel
   let status = retired ? 'active' : channel.status
   if (state.status === 2) status = 'settled'
   else if (state.status === 3) status = 'timedout'
@@ -155,7 +164,6 @@ export function applyChannelChainState(channel: Channel, state: ChannelChainStat
   const open = state.status === 1
   return {
     ...channel,
-    ...(state.contract !== undefined ? { contract: state.contract } : {}),
     status,
     reserved: open ? baseUnitsToUsdc(state.deposit) : '0.000000',
     canCooperativeClose: channel.canCooperativeClose && open && state.closeRequestedAt === 0n,
@@ -164,13 +172,26 @@ export function applyChannelChainState(channel: Channel, state: ChannelChainStat
   }
 }
 
-/** The rows of a `GET /_antseed/channels` body, as the chain has them where `states` says. */
-export function mapChannels(body: unknown, states: ReadonlyMap<string, ChannelChainState> = new Map(), nowSeconds = 0): Channel[] {
+/** Each buyer channel row's reserve `deadline` (unix seconds) and seller address, by channel id. */
+export function channelChainHints(body: unknown): { deadlines: Map<string, number>; sellers: Map<string, string> } {
   const rows = record(body)['channels']
-  return (Array.isArray(rows) ? rows : []).flatMap((row) => {
-    const channel = mapChannel(row)
-    return channel ? [applyChannelChainState(channel, states.get(channel.channelId), nowSeconds, count(record(row)['deadline']))] : []
-  })
+  const deadlines = new Map<string, number>()
+  const sellers = new Map<string, string>()
+  for (const row of Array.isArray(rows) ? rows : []) {
+    const raw = record(row)
+    const id = text(raw['channelId']) ?? text(raw['sessionId'])
+    if (!id) continue
+    const deadline = count(raw['deadline'])
+    if (deadline !== null) deadlines.set(id, deadline)
+    const seller = text(raw['seller'])
+    if (seller) sellers.set(id, seller)
+  }
+  return { deadlines, sellers }
+}
+
+export function mapChannels(body: unknown): Channel[] {
+  const rows = record(body)['channels']
+  return Array.isArray(rows) ? rows.map(mapChannel).filter((row): row is Channel => row !== null) : []
 }
 
 /** Buyer-side rewards only, like the desktop's VPR summary: usage rewards plus legacy buyer emissions, each claimable on its own. */

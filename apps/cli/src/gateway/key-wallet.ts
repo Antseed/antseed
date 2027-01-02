@@ -6,19 +6,20 @@
  * app on a key, Antseed Desktop included, reads these here rather than from
  * the chain or a buyer of its own.
  */
+import { createHash } from 'node:crypto'
 import { formatAntsExact, resolveAntsChain, type AntsChainConfig } from '@antseed/ants'
 import { Contract } from 'ethers'
 import type { RetailPriceMap } from '@antseed/node/retail-prices'
 import { ChainReadCache } from '../proxy/chain-read-cache.js'
 import { buyerFetch } from './buyer-control.js'
-import { ChannelStateReader, type ReadStates } from './channel-states.js'
-import { gatewayChainProvider, isInDeposits, missedAt, OPEN_STATUSES, type ChannelChainState } from './channel-chain-reader.js'
-import { createRewardsReader, REWARDS_TTL_MS } from './console-api/handlers/wallet-chain.js'
-import { baseUnitsToUsdc, mapBalances, record } from './console-api/handlers/wallet-mapping.js'
+import { createRewardsReader, gatewayChainProvider, readChannelStates, RETIRED_CHANNELS_TTL_MS, REWARDS_TTL_MS } from './console-api/handlers/wallet-chain.js'
+import { baseUnitsToUsdc, mapBalances, record, type ChannelChainState } from './console-api/handlers/wallet-mapping.js'
 import type { KeyRewards, KeyWalletBalance } from './server.js'
 
+const CHANNELS_TTL_MS = 30_000
 const PRICES_TTL_MS = 10 * 60_000
 const PRICES_RETRY_MS = 60_000
+const OPEN_STATUSES = new Set(['active', 'open', 'pending', 'closing', 'close_requested', 'withdrawable'])
 
 const text = (value: unknown): string => (typeof value === 'string' ? value : typeof value === 'number' ? String(value) : '')
 
@@ -31,42 +32,28 @@ function baseUnits(value: unknown): bigint {
 }
 
 /**
- * Signed but not yet settled, in base units, that can still be charged from
- * these deposits: on the open channels, as the console counts them. The chain
- * wins where it was read. A channel it calls ended holds nothing; one the
- * buyer retired counts while it is held open; and one the contract in use has
- * no record of counts until no reserve for it can land, whatever a contract
- * only its seller names says. A channel still in use that couldn't be read
- * counts with the buyer's own settled amount (often none), which overstates
- * what is pending, so the balance shown errs low, never high.
+ * Signed but not yet settled on the buyer's open channels, in base units.
+ * The chain's settled amount wins where it was read; a channel the chain
+ * calls closed holds nothing. Where it couldn't be read the buyer's own
+ * settled amount (often none) is used, which overstates what is pending, so
+ * the balance shown errs low, never high. A channel the buyer retired counts
+ * only while the chain holds its reserve.
  */
 export function pendingSpend(channelsBody: unknown, states: ReadonlyMap<string, ChannelChainState>): bigint {
+  const rows = record(channelsBody)['channels']
+  if (!Array.isArray(rows)) return 0n
   let total = 0n
-  for (const row of channelRows(channelsBody)) {
+  for (const raw of rows) {
+    const row = record(raw)
+    const open = OPEN_STATUSES.has(text(row['status']))
     const state = states.get(text(row['channelId']))
-    const held = state && isInDeposits(state) ? state : undefined
-    if (isRetired(row)) {
-      if (!held || held.deposit <= held.settled) continue
-    } else if (state && !held) {
-      const deadline = Number(row['deadline'] ?? 0)
-      if ((state.status > 1 && state.contract !== null) || (deadline > 0 && (missedAt(state) ?? 0) > deadline)) continue
-    }
+    if (state ? state.status !== 1 || (!open && state.deposit <= state.settled) : !open) continue
     const signed = baseUnits(row['cumulativeSigned'])
-    // Once a close is requested the reserve cannot be raised, so no more than it can be charged.
-    const chargeable = held && held.closeRequestedAt > 0n && signed > held.deposit ? held.deposit : signed
-    const settled = held ? held.settled : baseUnits(row['settledAmount'])
-    if (chargeable > settled) total += chargeable - settled
+    const settled = state ? state.settled : baseUnits(row['settledAmount'])
+    if (signed > settled) total += signed - settled
   }
   return total
 }
-
-const channelRows = (channelsBody: unknown): Array<Record<string, unknown>> => {
-  const rows = record(channelsBody)['channels']
-  return Array.isArray(rows) ? rows.map(record) : []
-}
-
-/** The buyer no longer uses it, though the chain can still hold it open. */
-const isRetired = (row: Record<string, unknown>): boolean => !OPEN_STATUSES.has(text(row['status']))
 
 export interface KeyWalletReaderOptions {
   buyerPort: number
@@ -76,7 +63,7 @@ export interface KeyWalletReaderOptions {
   fetchRetailPrices: () => Promise<RetailPriceMap | null>
   /** Seams for tests. */
   resolveChain?: () => Promise<AntsChainConfig>
-  readStates?: ReadStates
+  readStates?: (chain: AntsChainConfig, ids: string[], sellers: ReadonlyMap<string, string>) => Promise<Map<string, ChannelChainState>>
   readRewards?: ReturnType<typeof createRewardsReader>
   transfersEnabled?: (chain: AntsChainConfig) => Promise<boolean>
   now?: () => number
@@ -85,7 +72,7 @@ export interface KeyWalletReaderOptions {
 export function createKeyWalletReader(options: KeyWalletReaderOptions) {
   const now = options.now ?? Date.now
   const resolveChain = options.resolveChain ?? (() => resolveAntsChain(options.configPath))
-  const channelStates = new ChannelStateReader(options.readStates, now)
+  const readStates = options.readStates ?? ((chain, ids, sellers) => readChannelStates(chain, ids, sellers))
   const readRewards = options.readRewards ?? createRewardsReader()
   const transfersEnabled = options.transfersEnabled ?? (async (chain: AntsChainConfig) => {
     if (!chain.antsTokenAddress) return false
@@ -103,21 +90,36 @@ export function createKeyWalletReader(options: KeyWalletReaderOptions) {
     return response.ok ? response.json() : null
   }
 
+  /** The chain's records of the buyer's open channels, or of the ones it retired; null when they can't be read. */
+  async function channelStates(body: unknown, open: boolean): Promise<Map<string, ChannelChainState> | null> {
+    const channels = record(body)['channels']
+    const rows = (Array.isArray(channels) ? channels : []).map(record).filter((row) => OPEN_STATUSES.has(text(row['status'])) === open)
+    const ids = rows.map((row) => text(row['channelId'])).filter(Boolean).sort()
+    if (ids.length === 0) return new Map()
+    // A retired channel is looked up without its seller: only the contract its close goes to can charge these deposits.
+    const sellers = new Map(open ? rows.map((row) => [text(row['channelId']), text(row['seller'])] as [string, string]).filter(([, seller]) => seller) : [])
+    try {
+      const key = `channels:${open ? 'open' : 'retired'}:${createHash('sha256').update(ids.join(',')).digest('hex')}`
+      return (await cache.read(key, { ttlMs: open ? CHANNELS_TTL_MS : RETIRED_CHANNELS_TTL_MS }, async () => readStates(await resolveChain(), ids, sellers))).value
+    } catch {
+      return null
+    }
+  }
+
   return {
     /** The wallet's deposits; null when the buyer can't say. */
     async balance(identity: string, { fresh = false }: { fresh?: boolean } = {}): Promise<KeyWalletBalance | null> {
       const body = await buyerJson(`/_antseed/balances${fresh ? '?fresh=1' : ''}`, identity)
       if (!body) return null
       const balances = mapBalances(body)
-      // Retired rows too: the chain can still hold their reserves, and the sellers can still settle what was signed.
       const channels = await buyerJson('/_antseed/channels?all=1', identity).catch(() => null)
       let pending: bigint
       let pendingStale = false
       if (channels) {
-        const { states } = await channelStates.read(channels, resolveChain)
-        pending = pendingSpend(channels, states)
-        // What a retired channel holds is not guessed, so it may be missing here.
-        pendingStale = channelRows(channels).some((row) => isRetired(row) && !states.has(text(row['channelId'])))
+        const [open, retired] = await Promise.all([channelStates(channels, true), channelStates(channels, false)])
+        pending = pendingSpend(channels, new Map([...(open ?? []), ...(retired ?? [])]))
+        // Unread, what a retired channel holds signed is missing here.
+        pendingStale = retired === null
         lastPending.set(identity, pending)
       } else {
         const last = lastPending.get(identity)

@@ -1,21 +1,17 @@
-import { InvalidArgumentError, type Command } from 'commander';
+import type { Command } from 'commander';
 import chalk from 'chalk';
 import ora from 'ora';
-import type { ChannelsClient, CloseChannelResultPayload, StoredChannel } from '@antseed/node';
+import type { CloseChannelResultPayload, StoredChannel } from '@antseed/node';
 import { CHANNEL_KIND, CHANNEL_STATUS } from '@antseed/node/payments';
 import { getGlobalOptions } from '../types.js';
 import { loadConfig } from '../../../config/loader.js';
-import type { AntseedConfig } from '../../../config/types.js';
 import { assertBuyerIsAuthorizedWallet } from './authorized-wallet-check.js';
-import { channelsContract } from '../../../gateway/channel-chain-reader.js';
-import { loadAuthorizingIdentity } from './set-authorized-wallet.js';
 import {
   createChannelsClient,
   createDepositsClient,
   formatUsdc,
   loadCryptoContext,
   openChannelStore,
-  requireCryptoConfig,
   shortId,
 } from '../../payment-utils.js';
 
@@ -61,7 +57,7 @@ export function secondsUntilChannelWithdrawReady(
   return Math.max(0, readyAt - nowSeconds);
 }
 
-export function formatWait(seconds: number): string {
+function formatWait(seconds: number): string {
   const minutes = Math.ceil(seconds / 60);
   if (minutes <= 1) return 'about 1 minute';
   return `about ${minutes} minutes`;
@@ -87,17 +83,6 @@ function resolveOnChainChannel(dataDir: string, address: string, channelIdOrPref
   } finally {
     store.close();
   }
-}
-
-/** Refuses the empty name an unset shell variable leaves, which must not mean the default wallet. */
-function identityName(value: string): string {
-  if (!value.trim()) throw new InvalidArgumentError('Name a buyer identity.');
-  return value;
-}
-
-/** A client for the only contract that can return a reserve: the one the deposits contract accepts, whatever is configured. */
-async function createExitClient(config: AntseedConfig): Promise<ChannelsClient> {
-  return createChannelsClient(config, { channelsContractAddress: await channelsContract(requireCryptoConfig(config)) });
 }
 
 /**
@@ -227,21 +212,19 @@ export function registerBuyerChannelWithdrawCommands(channelsCmd: Command, buyer
 
   channelsCmd
     .command('request-close <channelId>')
-    .description('Request timeout close for a buyer payment channel that is still open on-chain so reserved funds can be withdrawn after the grace period. Takes a listed id or prefix, or any full channel id')
-    .option('--identity <name>', 'exit with this buyer identity\'s wallet (e.g. a gateway workspace\'s) instead of the default one', identityName)
+    .description('Request timeout close for a buyer payment channel that is still open on-chain so reserved funds can be withdrawn after the grace period')
     .option('--json', 'output as JSON', false)
     .action(async (channelId: string, options) => {
       const json = channelsJsonRequested(options, channelsCmd);
       const globalOpts = getGlobalOptions(buyerCmd);
       const config = await loadConfig(globalOpts.config);
-      const { wallet, address } = await loadAuthorizingIdentity(globalOpts.dataDir, options.identity);
-      const identityFlag = options.identity ? ` --identity ${options.identity}` : '';
+      const { wallet, address } = await loadCryptoContext(globalOpts.dataDir);
+      const channelsClient = createChannelsClient(config);
 
       const localChannel = resolveOnChainChannel(globalOpts.dataDir, address, channelId);
 
       const spinner = ora(`Requesting timeout close for channel ${shortId(localChannel.sessionId, 18)}...`).start();
       try {
-        const channelsClient = await createExitClient(config);
         const onChain = await channelsClient.getSession(localChannel.sessionId);
         // The chain decides, not the stored status, which can say settled before the seller's close lands.
         // The status comes first: a channel the chain does not know has no buyer to compare.
@@ -269,12 +252,12 @@ export function registerBuyerChannelWithdrawCommands(channelsCmd: Command, buyer
           }
           console.log(chalk.yellow(`Close was already requested for ${shortId(localChannel.sessionId, 18)}.`));
           console.log(waitSeconds === 0
-            ? chalk.green(`It is ready to withdraw now: antseed buyer channels withdraw ${localChannel.sessionId}${identityFlag}`)
+            ? chalk.green('It is ready to withdraw now: antseed buyer channels withdraw ' + localChannel.sessionId)
             : chalk.dim(`Withdraw should be available in ${formatWait(waitSeconds)}.`));
           return;
         }
 
-        await assertBuyerIsAuthorizedWallet(createDepositsClient(config), address, 'request a channel close', options.identity);
+        await assertBuyerIsAuthorizedWallet(createDepositsClient(config), address, 'request a channel close');
         const txHash = await channelsClient.requestClose(wallet, localChannel.sessionId);
         spinner.succeed(chalk.green(`Requested timeout close for ${shortId(localChannel.sessionId, 18)}`));
         if (json) {
@@ -287,7 +270,7 @@ export function registerBuyerChannelWithdrawCommands(channelsCmd: Command, buyer
         }
         console.log(chalk.dim(`Transaction: ${txHash}`));
         console.log(chalk.dim(`Withdraw reserved funds after ${formatWait(CHANNEL_CLOSE_GRACE_PERIOD_SECONDS)}:`));
-        console.log(chalk.cyan(`  antseed buyer channels withdraw ${localChannel.sessionId}${identityFlag}`));
+        console.log(chalk.cyan(`  antseed buyer channels withdraw ${localChannel.sessionId}`));
       } catch (err) {
         spinner.fail(chalk.red(`Close request failed: ${(err as Error).message}`));
         process.exit(1);
@@ -296,21 +279,19 @@ export function registerBuyerChannelWithdrawCommands(channelsCmd: Command, buyer
 
   channelsCmd
     .command('withdraw <channelId>')
-    .description('Withdraw/release reserved buyer funds after a channel timeout close grace period has elapsed. Takes a listed id or prefix, or any full channel id')
-    .option('--identity <name>', 'exit with this buyer identity\'s wallet (e.g. a gateway workspace\'s) instead of the default one', identityName)
+    .description('Withdraw/release reserved buyer funds after a channel timeout close grace period has elapsed')
     .option('--json', 'output as JSON', false)
     .action(async (channelId: string, options) => {
       const json = channelsJsonRequested(options, channelsCmd);
       const globalOpts = getGlobalOptions(buyerCmd);
       const config = await loadConfig(globalOpts.config);
-      const { wallet, address } = await loadAuthorizingIdentity(globalOpts.dataDir, options.identity);
-      const identityFlag = options.identity ? ` --identity ${options.identity}` : '';
+      const { wallet, address } = await loadCryptoContext(globalOpts.dataDir);
+      const channelsClient = createChannelsClient(config);
 
       const localChannel = resolveOnChainChannel(globalOpts.dataDir, address, channelId);
 
       const spinner = ora(`Withdrawing reserved funds for channel ${shortId(localChannel.sessionId, 18)}...`).start();
       try {
-        const channelsClient = await createExitClient(config);
         const onChain = await channelsClient.getSession(localChannel.sessionId);
         if (onChain.status !== ON_CHAIN_STATUS_ACTIVE) {
           throw new Error(`On-chain channel is ${CHANNEL_STATUS_LABELS[onChain.status] ?? `status ${onChain.status}`}; nothing active remains to withdraw.`);
@@ -319,7 +300,7 @@ export function registerBuyerChannelWithdrawCommands(channelsCmd: Command, buyer
           throw new Error(`Configured wallet ${address} is not the on-chain buyer for this channel.`);
         }
         if (onChain.closeRequestedAt <= 0n) {
-          throw new Error(`Close has not been requested yet. Run \`antseed buyer channels request-close ${localChannel.sessionId}${identityFlag}\` first.`);
+          throw new Error(`Close has not been requested yet. Run \`antseed buyer channels request-close ${localChannel.sessionId}\` first.`);
         }
         const waitSeconds = secondsUntilChannelWithdrawReady(
           onChain.closeRequestedAt,
@@ -330,7 +311,7 @@ export function registerBuyerChannelWithdrawCommands(channelsCmd: Command, buyer
         }
 
         const refund = onChain.deposit > onChain.settled ? onChain.deposit - onChain.settled : 0n;
-        await assertBuyerIsAuthorizedWallet(createDepositsClient(config), address, 'withdraw a channel reserve', options.identity);
+        await assertBuyerIsAuthorizedWallet(createDepositsClient(config), address, 'withdraw a channel reserve');
         const txHash = await channelsClient.withdraw(wallet, localChannel.sessionId);
         spinner.succeed(chalk.green(`Withdrew reserved funds for ${shortId(localChannel.sessionId, 18)}`));
         if (json) {

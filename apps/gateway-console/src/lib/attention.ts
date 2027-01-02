@@ -6,17 +6,17 @@
  * Workspace admins and org admins only: plain members cannot act on any.
  */
 import { useQuery } from '@tanstack/react-query'
-import type { Wallet } from '../api/types'
+import { api } from '../api'
 import { useConsole } from '../app/context'
 import { verifierAttention } from './alerts'
 import { withdrawableSummary } from './channels'
 import { canManageVerifierAlerts, isWorkspaceAdmin } from './nav'
 import { lacksOperator, useWorkspaceOperators } from './operator'
-import { channelsQuery, useAlertsConfig } from './queries'
+import { qk, useAlertsConfig } from './queries'
 
 /** The open channels of a workspace (shared by the balance figures, the banners and the table). */
-export function useOpenChannels(workspaceId: string, enabled = true, wallet?: Wallet) {
-  return useQuery({ ...channelsQuery(workspaceId, false, wallet), enabled })
+export function useOpenChannels(workspaceId: string, enabled = true) {
+  return useQuery({ queryKey: qk.channels(workspaceId, false), queryFn: () => api.wallet.channels(workspaceId, false), enabled })
 }
 
 export interface WalletAttention {
@@ -27,7 +27,7 @@ export interface WalletAttention {
   /** The viewer may authorize one (org owner). */
   canAuthorize: boolean
   /** The open workspace's channels ready to withdraw. */
-  withdrawable: { count: number; amount: bigint }
+  withdrawable: { count: number; amount: number }
   /** Any of the above for the open workspace: the Wallet nav item gets a dot. */
   wallet: boolean
 }
@@ -40,7 +40,7 @@ export function useWalletAttention(): WalletAttention {
   const rows = operators.data ?? []
   const missingOperator = new Set(rows.filter(lacksOperator).map((row) => row.workspaceId))
   const current = rows.find((row) => row.workspaceId === workspace.id)
-  const withdrawable = withdrawableSummary(channels.data?.channels ?? [])
+  const withdrawable = withdrawableSummary(channels.data ?? [])
   const currentMissingOperator = missingOperator.has(workspace.id)
   return {
     missingOperator,

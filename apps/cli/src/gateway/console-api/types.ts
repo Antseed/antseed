@@ -429,8 +429,6 @@ export interface Wallet {
   /** Credits deposited in AntseedDeposits and available to spend. */
   available: Usdc
   reserved: Usdc
-  /** When the deposits last took a deposit, lock or charge of this wallet (unix seconds): tells equal balances apart. */
-  lastActivityAt?: number
   /** USDC sitting in the wallet itself, not yet swept into deposits. */
   walletUsdc: Usdc
   creditLimit: Usdc | null
@@ -600,8 +598,6 @@ export interface Channel {
   closeRequestedAt: number | null
   /** Already settled to the seller on chain; null when the chain was not read. `spent - settled` is authorized but not yet charged. */
   settled: Usdc | null
-  /** The contract the chain has it on, where an on-chain close goes; null when it is on one that only its seller names, which cannot return the reserve; absent when that is not known. */
-  contract?: string | null
 }
 
 /** AntseedChannels' grace period between an on-chain close request and the withdrawal. */

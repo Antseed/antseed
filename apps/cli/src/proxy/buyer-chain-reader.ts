@@ -37,9 +37,9 @@ export class BuyerChainReads {
     this.usdc = new Contract(options.usdcAddress, ERC20_ABI, options.provider)
   }
 
-  async getBuyerBalance(address: string): Promise<{ available: bigint; reserved: bigint; lastActivityAt: bigint }> {
-    const [available, reserved, lastActivityAt] = await this.deposits.getFunction('getBuyerBalance').staticCall(address) as [bigint, bigint, bigint]
-    return { available, reserved, lastActivityAt }
+  async getBuyerBalance(address: string): Promise<{ available: bigint; reserved: bigint }> {
+    const [available, reserved] = await this.deposits.getFunction('getBuyerBalance').staticCall(address) as [bigint, bigint]
+    return { available, reserved }
   }
 
   async getBuyerCreditLimit(address: string): Promise<bigint> {
@@ -76,7 +76,7 @@ export class CachedBuyerChainReader {
     this.cache = options.cache ?? new ChainReadCache()
   }
 
-  getBuyerBalance(address: string): Promise<{ available: bigint; reserved: bigint; lastActivityAt: bigint }> {
+  getBuyerBalance(address: string): Promise<{ available: bigint; reserved: bigint }> {
     return this.read(`balance:${key(address)}`, BALANCE_TTL_MS, address, () => this.reads.getBuyerBalance(address))
   }
 

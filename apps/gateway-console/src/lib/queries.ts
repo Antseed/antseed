@@ -1,8 +1,7 @@
-import { queryOptions, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { api, type ApiClient, type UsageFilter } from '../api'
-import type { Wallet, Workspace } from '../api/types'
-import { isDepositPending, isPendingExact } from './channels'
-import { usdcToBaseUnits } from './format'
+import type { Workspace } from '../api/types'
+import { isDepositPending } from './channels'
 
 /**
  * Query keys. One key holds one shape: the first segment groups a resource
@@ -173,21 +172,6 @@ export function useWallet(workspaceId: string, enabled = true) {
     enabled,
     // While a payment is moving into the credits, check again until it lands, so nobody has to reload.
     refetchInterval: (query) => (query.state.data && isDepositPending(query.state.data) ? 5_000 : false),
-  })
-}
-
-/**
- * A workspace's channels, asked for again while the chain has not confirmed all of them or a reserve can still land.
- * With the wallet, always, as it is; `exact` says whether figures worked out from both are. The gateway reads the two apart,
- * so they must show the same balance, last changed at the same time: a top-up settles and reserves again without changing what is reserved.
- */
-export function channelsQuery(workspaceId: string, all: boolean, wallet?: Pick<Wallet, 'available' | 'reserved' | 'lastActivityAt' | 'stale'>) {
-  const balance = wallet && [usdcToBaseUnits(wallet.available), usdcToBaseUnits(wallet.reserved), wallet.lastActivityAt].filter((part) => part !== undefined).join(' ')
-  return queryOptions({
-    queryKey: qk.channels(workspaceId, all),
-    queryFn: () => api.wallet.channels(workspaceId, all),
-    refetchInterval: ({ state: { data } }) => (data?.unconfirmed ? 5_000 : wallet || data?.landing ? 30_000 : false),
-    select: (data) => ({ ...data, exact: !data.unconfirmed && !data.landing && wallet !== undefined && !wallet.stale && (data.balance ?? balance) === balance && isPendingExact(data.channels, wallet.reserved) }),
   })
 }
 

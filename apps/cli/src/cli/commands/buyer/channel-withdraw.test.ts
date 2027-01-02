@@ -6,10 +6,9 @@ import { join } from 'node:path';
 import { Command } from 'commander';
 import { ChannelsClient, DepositsClient, loadOrCreateIdentity, type StoredChannel } from '@antseed/node';
 import { openChannelStore } from '../../payment-utils.js';
-import { createBuyerIdentity } from '../../../buyer-identities/store.js';
 import { registerBuyerChannelsCommand } from './channels.js';
 import { registerBuyerWithdrawCommand } from './withdraw.js';
-import { MISSING_ON_CHAIN, buyerChannel, buyerCommandHarness, onChain, stubChannelsContract } from './test-helpers.js';
+import { MISSING_ON_CHAIN, buyerChannel, buyerCommandHarness, onChain } from './test-helpers.js';
 import {
   CHANNEL_CLOSE_GRACE_PERIOD_SECONDS,
   resolveBuyerChannelById,
@@ -98,7 +97,6 @@ for (const operation of ['list', 'request-close', 'withdraw', 'close'] as const)
     }
     const configPath = join(dataDir, 'config.json');
     writeFileSync(configPath, JSON.stringify({ payments: { crypto: { chainId: 'base-local' } } }));
-    stubChannelsContract(context);
     context.mock.method(ChannelsClient.prototype, 'getSession', async () => ({
       buyer: identity.wallet.address,
       status: 1,
@@ -168,40 +166,18 @@ test('channels withdraw releases the reserve of a full channel id the store has 
 });
 
 for (const operation of ['request-close', 'withdraw'] as const) {
-  test(`channels ${operation} refuses a full channel id that belongs to another buyer on-chain`, async (context) => {
+  test(`channels ${operation} sends nothing for a full channel id of another buyer, or one the chain has no record of`, async (context) => {
     const harness = await buyerCommandHarness(context);
     const id = '0x' + 'b6'.repeat(32);
     const requestClose = context.mock.method(ChannelsClient.prototype, 'requestClose', async () => 'close-tx');
     const withdraw = context.mock.method(ChannelsClient.prototype, 'withdraw', async () => 'withdraw-tx');
+    const run = (state: typeof MISSING_ON_CHAIN) => runFailing(context, () => harness.run(registerBuyerChannelsCommand, ['channels', operation, id], { [id]: state }));
 
-    const message = await runFailing(context, () => harness.run(registerBuyerChannelsCommand, ['channels', operation, id], { [id]: onChain('0x' + '77'.repeat(20), 1) }));
-
-    assert.match(message, /is not the on-chain buyer for this channel/);
+    assert.match(await run(onChain('0x' + '77'.repeat(20), 1)), /is not the on-chain buyer for this channel/);
+    assert.match(await run(MISSING_ON_CHAIN), /On-chain channel is none/);
     assert.equal(requestClose.mock.callCount() + withdraw.mock.callCount(), 0);
   });
-
-  test(`channels ${operation} still refuses a prefix or a short id the store has no row for`, async (context) => {
-    const harness = await buyerCommandHarness(context);
-    harness.seed(buyerChannel('0x' + 'b7'.repeat(32), harness.buyer));
-    context.mock.method(process, 'exit', (code?: string | number | null) => { throw new Error(`process.exit(${code})`); });
-
-    await assert.rejects(
-      harness.run(registerBuyerChannelsCommand, ['channels', operation, '0xb8b8'], {}),
-      /No local buyer channel found for 0xb8b8/,
-    );
-  });
 }
-
-test('channels withdraw says when no channel with the id is recorded on-chain', async (context) => {
-  const harness = await buyerCommandHarness(context);
-  const id = '0x' + 'b9'.repeat(32);
-  const withdraw = context.mock.method(ChannelsClient.prototype, 'withdraw', async () => 'withdraw-tx');
-
-  const message = await runFailing(context, () => harness.run(registerBuyerChannelsCommand, ['channels', 'withdraw', id], { [id]: MISSING_ON_CHAIN }));
-
-  assert.match(message, /On-chain channel is none; nothing active remains to withdraw/);
-  assert.equal(withdraw.mock.callCount(), 0);
-});
 
 // `channels` declares --json too, so commander gives it the flag: every placement a user can type must print JSON.
 for (const placement of ['after the subcommand', 'before the subcommand'] as const) {
@@ -308,7 +284,7 @@ for (const step of ['request-close', 'withdraw'] as const) {
   test(`channels ${step} with no authorized wallet says how to set one and sends nothing`, async (context) => {
     const harness = await buyerCommandHarness(context);
     const id = '0x' + 'c1'.repeat(32);
-    harness.seed(buyerChannel(id, harness.buyer, { status: 'ghost' }));
+    harness.seed(buyerChannel(id, harness.buyer));
     const requestClose = context.mock.method(ChannelsClient.prototype, 'requestClose', async () => 'close-tx');
     const withdraw = context.mock.method(ChannelsClient.prototype, 'withdraw', async () => 'withdraw-tx');
     const state = step === 'withdraw'
@@ -316,7 +292,7 @@ for (const step of ['request-close', 'withdraw'] as const) {
       : onChain(harness.buyer, 1);
 
     const printed = await runFailing(context, () => harness.run(
-      registerBuyerChannelsCommand, ['channels', step, '0xc1c1'], { [id]: state }, { authorizedWallet: NO_AUTHORIZED_WALLET },
+      registerBuyerChannelsCommand, ['channels', step, id], { [id]: state }, { authorizedWallet: NO_AUTHORIZED_WALLET },
     ));
 
     assert.match(printed, /No authorized wallet is set/);
@@ -325,34 +301,6 @@ for (const step of ['request-close', 'withdraw'] as const) {
     assert.equal(withdraw.mock.callCount(), 0);
   });
 }
-
-test('channels request-close and withdraw --identity exit with that identity\'s wallet, and the next step names it', async (context) => {
-  const harness = await buyerCommandHarness(context);
-  const team = (await createBuyerIdentity(harness.dataDir, 'team-a')).address!;
-  const id = '0x' + 'c3'.repeat(32);
-  const requestClose = context.mock.method(ChannelsClient.prototype, 'requestClose', async () => 'close-tx');
-  const withdraw = context.mock.method(ChannelsClient.prototype, 'withdraw', async () => 'withdraw-tx');
-  const run = (step: string, closeRequestedAt: bigint, authorizedWallet = team) => harness.run(
-    registerBuyerChannelsCommand, ['channels', step, id, '--identity', 'team-a'], { [id]: { ...onChain(team, 1), closeRequestedAt } }, { authorizedWallet },
-  );
-  const signer = async (call: { arguments: unknown[] }) => (call.arguments[0] as { address: string }).address;
-
-  const { stdout } = await run('request-close', 0n);
-  assert.match(stdout, new RegExp(`channels withdraw ${id} --identity team-a`));
-  await run('withdraw', BigInt(Math.floor(Date.now() / 1000) - 901));
-  assert.deepEqual([await signer(requestClose.mock.calls[0]!), await signer(withdraw.mock.calls[0]!)], [team, team]);
-
-  const printed = await runFailing(context, () => run('request-close', 0n, NO_AUTHORIZED_WALLET));
-  // Not the advice to fund the workspace's signing key and hand it the deposits.
-  assert.match(printed, /Authorize a separate wallet in the Gateway Console/);
-  assert.doesNotMatch(printed, /--self/);
-  // A gateway's Default workspace has an identity too.
-  const printedDefault = await runFailing(context, () => harness.run(
-    registerBuyerChannelsCommand, ['channels', 'request-close', id, '--identity', 'default'], { [id]: onChain(harness.buyer, 1) }, { authorizedWallet: NO_AUTHORIZED_WALLET },
-  ));
-  assert.match(printedDefault, /Authorize a separate wallet in the Gateway Console/);
-  assert.doesNotMatch(printedDefault, /--self/);
-});
 
 test('channels request-close when another wallet is authorized names it and sends nothing', async (context) => {
   const harness = await buyerCommandHarness(context);
@@ -414,107 +362,4 @@ test('buyer withdraw with no authorized wallet says how to set one and sends not
 
   assert.match(printed, /antseed buyer set-authorized-wallet --self/);
   assert.equal(withdraw.mock.callCount(), 0);
-});
-
-test('channels request-close and withdraw --identity normalize full ids without local rows and print no success text on failed checks', async (context) => {
-  const harness = await buyerCommandHarness(context);
-  const workspace = (await createBuyerIdentity(harness.dataDir, 'workspace-a')).address!;
-  const canonicalId = '0x' + 'ab'.repeat(32);
-  const paddedUpperId = `  0X${'AB'.repeat(32)}  `;
-  const readyCloseAt = BigInt(Math.floor(Date.now() / 1000) - CHANNEL_CLOSE_GRACE_PERIOD_SECONDS - 1);
-
-  const requestClose = context.mock.method(ChannelsClient.prototype, 'requestClose', async () => 'close-tx');
-  const withdraw = context.mock.method(ChannelsClient.prototype, 'withdraw', async () => 'withdraw-tx');
-  context.mock.method(process, 'exit', (code?: string | number | null) => { throw new Error(`process.exit(${code})`); });
-
-  const rc = await harness.run(
-    registerBuyerChannelsCommand,
-    ['channels', 'request-close', paddedUpperId, '--identity', 'workspace-a', '--json'],
-    { [canonicalId]: onChain(workspace, 1) },
-    { authorizedWallet: workspace },
-  );
-  assert.deepEqual(JSON.parse(rc.stdout), {
-    channelId: canonicalId,
-    transaction: 'close-tx',
-    withdrawAfterSeconds: CHANNEL_CLOSE_GRACE_PERIOD_SECONDS,
-  });
-
-  const wd = await harness.run(
-    registerBuyerChannelsCommand,
-    ['channels', 'withdraw', paddedUpperId, '--identity', 'workspace-a', '--json'],
-    { [canonicalId]: { ...onChain(workspace, 1, 200_000n), closeRequestedAt: readyCloseAt } },
-    { authorizedWallet: workspace },
-  );
-  assert.deepEqual(JSON.parse(wd.stdout), {
-    channelId: canonicalId,
-    transaction: 'withdraw-tx',
-    deposit: '1000000',
-    settled: '200000',
-    estimatedRefund: '800000',
-  });
-  assert.deepEqual(
-    [await requestClose.mock.calls[0]!.arguments[0]!.getAddress(), requestClose.mock.calls[0]!.arguments[1]],
-    [workspace, canonicalId],
-  );
-  assert.deepEqual(
-    [await withdraw.mock.calls[0]!.arguments[0]!.getAddress(), withdraw.mock.calls[0]!.arguments[1]],
-    [workspace, canonicalId],
-  );
-
-  const successText = /Close requested|Requested timeout close|Reserve returned|Withdrew reserved funds/i;
-  for (const step of ['request-close', 'withdraw'] as const) {
-    const validState = step === 'withdraw' ? { ...onChain(workspace, 1), closeRequestedAt: readyCloseAt } : onChain(workspace, 1);
-
-    const runCheckedFailure = async (state: typeof validState, setup?: () => Array<{ mock: { restore(): void } }>): Promise<string> => {
-      const stdout: string[] = [];
-      const stderr: string[] = [];
-      const writeMock = context.mock.method(process.stderr, 'write', (chunk: string | Uint8Array) => { stderr.push(String(chunk)); return true; });
-      const extraMocks: Array<{ mock: { restore(): void } }> = [];
-      try {
-        await assert.rejects(
-          async () => {
-            const runPromise = harness.run(
-              registerBuyerChannelsCommand,
-              ['channels', step, canonicalId, '--identity', 'workspace-a'],
-              { [canonicalId]: state },
-              { authorizedWallet: workspace },
-            );
-            extraMocks.push(context.mock.method(console, 'log', (...args: unknown[]) => { stdout.push(args.join(' ')); }));
-            if (setup) extraMocks.push(...setup());
-            await runPromise;
-          },
-          /process\.exit\(1\)/,
-        );
-      } finally {
-        for (const mock of extraMocks.reverse()) mock.mock.restore();
-        writeMock.mock.restore();
-      }
-      return `${stdout.join('\n')}\n${stderr.join('\n')}`;
-    };
-
-    const txCallsBefore = requestClose.mock.callCount() + withdraw.mock.callCount();
-
-    // 1. Wrong on-chain buyer.
-    const wrongBuyerOut = await runCheckedFailure({ ...validState, buyer: OTHER_WALLET });
-    assert.match(wrongBuyerOut, /is not the on-chain buyer/);
-    assert.doesNotMatch(wrongBuyerOut, successText);
-    assert.equal(requestClose.mock.callCount() + withdraw.mock.callCount(), txCallsBefore);
-
-    // 2. Authorized-wallet lookup failure.
-    const opFailOut = await runCheckedFailure(validState, () => [
-      context.mock.method(DepositsClient.prototype, 'getOperator', async () => { throw new Error('rpc unavailable'); }),
-    ]);
-    assert.match(opFailOut, /rpc unavailable/);
-    assert.doesNotMatch(opFailOut, successText);
-    assert.equal(requestClose.mock.callCount() + withdraw.mock.callCount(), txCallsBefore);
-
-    // 3. Transaction gas-estimation failure.
-    const gasFailOut = await runCheckedFailure(validState, () => [
-      context.mock.method(ChannelsClient.prototype, step === 'request-close' ? 'requestClose' : 'withdraw', async () => {
-        throw new Error('estimateGas failed');
-      }),
-    ]);
-    assert.match(gasFailOut, /estimateGas failed/);
-    assert.doesNotMatch(gasFailOut, successText);
-  }
 });
