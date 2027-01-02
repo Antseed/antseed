@@ -9,7 +9,7 @@
  * A stream is read once, as it arrives, by `SseStreamTracker`, in memory that
  * does not grow with the stream: every check of a stream reads its summary.
  */
-import { isStreamError, isStreamErrorType, parseJsonObject, SseLineScanner } from '@antseed/api-adapter'
+import { chatResponseFailure, isStreamError, isStreamErrorType, parseJsonObject, SseLineScanner } from '@antseed/api-adapter'
 import type { FinishReason } from '../telemetry/buyer.js'
 
 type Json = Record<string, unknown>
@@ -782,20 +782,25 @@ export function summarizeStreamBody(contentType: string | undefined, body: Uint8
 }
 
 /** Whether an answer is empty (`SseStreamSummary.isEmpty`), whether it positively answered, and why it ended. */
-type AnswerReading = Pick<SseStreamSummary, 'isEmpty' | 'hasAnswer' | 'finishReason'>
+type AnswerReading = Pick<SseStreamSummary, 'isEmpty' | 'hasAnswer' | 'finishReason'> & { chatFailed?: boolean }
 
 /** One whole JSON body. One that is not a JSON object, or is longer than is read, counts as an answer that does not say why it ended. */
-function readJsonBody(body: Uint8Array): AnswerReading {
+function readJsonBody(body: Uint8Array, checkChat = false): AnswerReading {
   const parsed = body.length > MAX_INSPECTED_ANSWER_BYTES ? null : parseJsonObject(body)
   if (!parsed) return { isEmpty: false, hasAnswer: false, finishReason: 'unknown' }
   const content = new AnswerContent()
   content.feed(parsed)
-  return { isEmpty: content.empty, hasAnswer: content.answered, finishReason: finishReasonOfEvent(parsed) ?? 'unknown' }
+  return {
+    isEmpty: content.empty,
+    hasAnswer: content.answered,
+    finishReason: finishReasonOfEvent(parsed) ?? 'unknown',
+    ...(checkChat && chatResponseFailure(parsed, null, 'all') ? { chatFailed: true } : {}),
+  }
 }
 
 /** One whole body: a stream is read as one whatever its length, any other body as JSON. */
-export function readAnswerBody(contentType: string | undefined, body: Uint8Array): AnswerReading {
-  return isSseContentType(contentType) ? summarizeStreamBody(contentType, body) : readJsonBody(body)
+export function readAnswerBody(contentType: string | undefined, body: Uint8Array, checkChat = false): AnswerReading {
+  return isSseContentType(contentType) ? summarizeStreamBody(contentType, body) : readJsonBody(body, checkChat)
 }
 
 /**
