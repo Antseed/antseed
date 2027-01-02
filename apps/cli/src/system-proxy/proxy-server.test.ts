@@ -1457,6 +1457,8 @@ test('Proxy: tells a Responses client once that its stream failed when the buyer
       ['response.failed twice', partial + failed + failed, true, 0, 1, null],
       ['the same after its last event', partial + completed + 'data: {"error":{"message":"The seller did not finish"}}\n\n', true, 1, 0, null],
       ['no trailer', partial, false, 0, 0, null],
+      ['no trailer, and response.failed again after the last event', partial + failed + completed + failed, false, 0, 1, null],
+      ['no trailer, and an error after response.failed and the last event', partial + failed + completed + 'event: error\ndata: {"type":"error","message":"again"}\n\n', false, 0, 1, null],
     ] as const) {
       frames = body
       trailer = withTrailer

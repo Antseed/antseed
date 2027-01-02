@@ -128,8 +128,8 @@ function saysItFailed(parsed: Record<string, unknown>, from: ServiceApiProtocol,
   if (from === 'openai-responses' && (parsed.status === 'failed' || parsed.status === 'cancelled')) return true;
   if (from === 'openai-chat-completions') return chatResponseFailure(parsed) !== null;
   if (responseError(parsed) !== null || isStreamErrorType(parsed.type)) return true;
-  // Some Responses sellers fill in an empty error, such as `{}`, on an answer that is whole.
-  const placeholder = from === 'openai-responses' && parsed.status === 'completed' && !noAnswer
+  // Some Responses sellers fill in an empty error, such as `{}`, on an answer that is whole, or cut short at a limit.
+  const placeholder = from === 'openai-responses' && (parsed.status === 'completed' || parsed.status === 'incomplete') && !noAnswer
     && typeof parsed.error === 'object' && !hasErrorDetail(parsed.error);
   return !placeholder && hasErrorField(parsed);
 }

@@ -263,12 +263,14 @@ describe('transformResponse with a 2xx answer that says it failed', () => {
     }
   });
 
-  it.each([{}, [], { code: null, message: '' }])('takes the error %j of a completed Responses answer for none', (error) => {
-    for (const streamRequested of [false, true]) {
+  it.each([{}, [], { code: null, message: '' }])('takes the error %j of a completed or incomplete Responses answer for none', (error) => {
+    const statuses = [{ status: 'completed' }, { status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' } }];
+    for (const [streamRequested, status] of [false, true].flatMap((streamed) => statuses.map((each) => [streamed, each] as const))) {
       for (const to of ['openai-chat-completions', 'anthropic-messages'] as const) {
-        const body = { id: 'r1', status: 'completed', error, output: OUTPUT };
+        const body = { id: 'r1', ...status, error, output: OUTPUT };
         const { response: result, noAnswer } = translate('openai-responses', to, body, streamRequested);
         expect([result.statusCode, noAnswer]).toEqual([200, false]);
+        expect(new TextDecoder().decode(result.body)).toContain('half an answer');
         expect(new TextDecoder().decode(result.body)).toBe(new TextDecoder().decode(translate('openai-responses', to, { ...body, error: null }, streamRequested).response.body));
         for (const failed of [{ ...body, output: [] }, { ...body, status: 'failed' }, { ...body, type: 'error' }, { ...body, error: { detail: 'upstream failed' } }]) {
           expect(translate('openai-responses', to, failed, streamRequested).response.statusCode).toBe(424);
