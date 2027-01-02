@@ -42,7 +42,7 @@ function main() {
   }
 
   // Electron downloads its app the first time it is asked for, not when it is installed.
-  require(path.dirname(electronPackageJson));
+  if (!process.env.ELECTRON_SKIP_BINARY_DOWNLOAD) require(path.dirname(electronPackageJson));
 
   const electronPackageDir = path.dirname(electronPackageJson);
   const distDir = path.join(electronPackageDir, 'dist');
