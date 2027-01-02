@@ -28,7 +28,7 @@ type ToolRenderItem = {
   status: 'running' | 'success' | 'error';
   output: string;
   outputLineCount: number;
-  diff: string;
+  diff: DiffLine[];
   additions: number;
   removals: number;
   previewUrl?: string;
@@ -74,15 +74,41 @@ function extractToolDiff(block: ContentBlock): string {
   return buildNewFileDiff(block);
 }
 
-function countDiffStats(diff: string): { additions: number; removals: number } {
+type DiffLine = {
+  text: string;
+  kind: 'diffAdded' | 'diffRemoved' | 'diffFile' | 'diffHunk' | 'diffContext';
+};
+
+function parseToolDiff(source: string): Pick<ToolRenderItem, 'diff' | 'additions' | 'removals'> {
+  const diff: DiffLine[] = [];
   let additions = 0;
   let removals = 0;
-  for (const line of diff.split('\n')) {
-    if (line.startsWith('+++') || line.startsWith('---')) continue;
-    if (line.startsWith('+')) additions += 1;
-    if (line.startsWith('-')) removals += 1;
+  const lines = source ? source.split('\n') : [];
+  // A hunk consumes both ranges. Context belongs to both, a change to just one.
+  // Even a pair of "--- old" and "+++ new" can be content inside those ranges.
+  let remaining = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const text = lines[i]!;
+    if (text.startsWith('@@')) {
+      const ranges = /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/.exec(text);
+      // A synthetic new-file diff uses a bare @@ and runs to the end of the tool.
+      remaining = ranges ? Number(ranges[1] ?? 1) + Number(ranges[2] ?? 1) : Infinity;
+      diff.push({ text, kind: 'diffHunk' });
+    } else if (remaining <= 0 && /^---[ \t]/.test(text) && /^\+\+\+[ \t]/.test(lines[i + 1] ?? '')) {
+      diff.push({ text, kind: 'diffFile' }, { text: lines[i + 1]!, kind: 'diffFile' });
+      i += 1;
+    } else if (text.startsWith('+') || text.startsWith('-')) {
+      remaining -= 1;
+      const added = text.startsWith('+');
+      if (added) additions += 1;
+      else removals += 1;
+      diff.push({ text, kind: added ? 'diffAdded' : 'diffRemoved' });
+    } else {
+      if (text.startsWith(' ')) remaining -= 2;
+      diff.push({ text, kind: 'diffContext' });
+    }
   }
-  return { additions, removals };
+  return { diff, additions, removals };
 }
 
 const PREVIEW_TOOL_NAMES = new Set(['open_browser_preview', 'start_dev_server']);
@@ -145,7 +171,6 @@ function buildToolRenderItem(block: ContentBlock, index: number): ToolRenderItem
     : 'success';
   // A failed call's input is not shown as a change it made.
   const diff = status === 'error' ? '' : extractToolDiff(block);
-  const diffStats = countDiffStats(diff);
   return {
     id: String(block.id || `tool-${index}`),
     label: formatToolExecutionLabel(block.name, block.input),
@@ -153,9 +178,7 @@ function buildToolRenderItem(block: ContentBlock, index: number): ToolRenderItem
     status,
     output,
     outputLineCount: output.split('\n').filter((line) => line.trim().length > 0).length,
-    diff,
-    additions: diffStats.additions,
-    removals: diffStats.removals,
+    ...parseToolDiff(diff),
     previewUrl: extractPreviewUrl(block.name, block.input, output),
   };
 }
@@ -334,15 +357,13 @@ function ThinkingBlockView({ block, highlightQuery, activeHighlight, blockUnsafe
 }
 
 function createCombinedDiffItem(items: ToolRenderItem[]): ToolRenderItem | null {
-  const changedItems = items.filter((item) => item.diff.trim().length > 0);
+  const changedItems = items.filter((item) => item.diff.length > 0);
   if (changedItems.length === 0) return null;
 
   const additions = changedItems.reduce((sum, item) => sum + item.additions, 0);
   const removals = changedItems.reduce((sum, item) => sum + item.removals, 0);
-  const diff = changedItems
-    .map((item) => item.diff.trimEnd())
-    .filter(Boolean)
-    .join('\n\n');
+  const diff = changedItems.flatMap<DiffLine>((item, index) =>
+    index === 0 ? item.diff : [{ text: '', kind: 'diffContext' }, ...item.diff]);
 
   return {
     id: 'combined-diff',
@@ -453,18 +474,11 @@ function ToolModal({ item, onClose }: { item: ToolRenderItem; onClose: () => voi
         <div className={styles.toolModalBody}>
           {item.diff.length > 0 ? (
             <div className={styles.toolModalDiff}>
-              {item.diff.split('\n').map((line, index) => {
-                let cls = styles.diffContext;
-                if (line.startsWith('+') && !line.startsWith('+++')) cls = styles.diffAdded;
-                else if (line.startsWith('-') && !line.startsWith('---')) cls = styles.diffRemoved;
-                else if (line.startsWith('@@')) cls = styles.diffHunk;
-                else if (line.startsWith('+++') || line.startsWith('---')) cls = styles.diffFile;
-                return (
-                  <div key={`${index}-${line.slice(0, 12)}`} className={`${styles.diffLine} ${cls}`}>
-                    {line}
-                  </div>
-                );
-              })}
+              {item.diff.map(({ text, kind }, index) => (
+                <div key={`${index}-${text.slice(0, 12)}`} className={`${styles.diffLine} ${styles[kind]}`}>
+                  {text}
+                </div>
+              ))}
             </div>
           ) : outputText.trim().length > 0 ? (
             <pre className={`${styles.toolModalOutput}${item.status === 'error' ? ` ${styles.toolModalOutputError}` : ''}`}>
