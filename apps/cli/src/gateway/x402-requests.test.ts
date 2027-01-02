@@ -1009,6 +1009,8 @@ test('a gateway does not start to sell with a wrong file, or on an address where
       [{ token: 'USDC' }, /x402-requests\.json.*token/s],
       ...['facilitator.example.com', 'http://facilitator.example.com', 'http://localhost.example.com', 'http://127.0.0.1@example.com', 'ftp://localhost']
         .map((facilitator) => [{ facilitator }, /Not an https URL.*facilitator/s]),
+      ...['https://name:secret@facilitator.example.com', 'https://facilitator.example.com?key=secret', 'https://facilitator.example.com/#key']
+        .map((facilitator) => [{ facilitator }, /user name, a query or a fragment.*facilitator/s]),
       [{ payTo: 'operator' }, /party.*payTo/s],
       [{ payto: 'operator::1220aa' }, /payto/],
       [{ maxInputBytes: 0 }, /maxInputBytes/],

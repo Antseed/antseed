@@ -62,8 +62,9 @@ export const LOOPBACK_ADDRESSES: ReadonlyMap<string, string> = new Map([
 const ConfigSchema = z.strictObject({
   /** The API key sold requests run under: its spend limits and routing policy apply. */
   keyId: z.string(),
-  /** Gets signed payments: over HTTPS, or on this computer. */
-  facilitator: z.union([z.url({ protocol: /^https$/ }), z.url({ protocol: /^http$/, hostname: /^(localhost|127\.0\.0\.1|\[::1\])$/ })], 'Not an https URL'),
+  /** Gets signed payments: over HTTPS, or on this computer. The log shows it, and paths are added to it. */
+  facilitator: z.union([z.url({ protocol: /^https$/ }), z.url({ protocol: /^http$/, hostname: /^(localhost|127\.0\.0\.1|\[::1\])$/ })], 'Not an https URL')
+    .refine((url) => !/[?#@]/.test(url), 'A URL with a user name, a query or a fragment'),
   /** The Canton party that is paid. */
   payTo: z.string().regex(/^\S+::\S+$/, 'Not a Canton party ID'),
   /** US dollars per request, by model. */
