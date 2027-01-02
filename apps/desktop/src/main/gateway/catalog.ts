@@ -332,7 +332,6 @@ export function toChatModel(entry: GatewayModelEntry, options: CatalogOptions = 
     ...(maxOutputTokens && output.unannounced ? { outputLimitUnannounced: true } : {}),
     minImageUsd: imageRanges.length > 0 ? Math.min(...imageRanges.map((range) => range.min)) : null,
     ...(imageRanges.length > 0 ? { imageUsdBySeller: imagePrices } : {}),
-    ...(imageRanges.some((range) => range.min === 0 && range.max > 0) ? { imagePriceVaries: true } : {}),
     ...(videoPrice ? { videoPrice } : {}),
     ...entryOfferSummary(entry, peers, options),
     ...(entryReasonsEverywhere(entry, peers) ? { reasoningEverySeller: true } : {}),

@@ -29,12 +29,10 @@ export type ChatModel = {
   /** Some seller serves it for $0 to everyone (not only to stakers). */
   free: boolean;
   /**
-   * Lowest price per image any seller lists for an image model; null otherwise. $0 doesn't mean free (see `free`):
-   * the seller may charge for other images (`imagePriceVaries`).
+   * Lowest price per image any seller lists for an image model; null otherwise. Not always what an image costs: it
+   * can be one of several prices of a seller (`imageUsdBySeller`), and $0 doesn't mean free (see `free`).
    */
   minImageUsd: number | null;
-  /** Some seller lists $0 for some images and charges for others, so no "from" price tells what an image costs. */
-  imagePriceVaries?: boolean;
   /** An image model's prices per image, by seller (lowercase, no 0x): what the seller picker shows. */
   imageUsdBySeller?: Record<string, ImagePriceRange>;
   /**

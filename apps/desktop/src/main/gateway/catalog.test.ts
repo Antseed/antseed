@@ -104,12 +104,8 @@ test('an image seller with several prices is free only when all of them are $0',
   const alone = listed(mixed);
   assert.equal(alone.free, false);
   assert.equal(alone.freeSellerId, null);
-  // Its $0 is one of several prices: neither that nor its highest price is where it starts.
-  assert.equal(alone.imagePriceVaries, true);
-  assert.equal(listed(mixed, paid).imagePriceVaries, true);
-  assert.equal(listed(paid).imagePriceVaries, undefined);
+  assert.equal(listed(mixed, paid).free, false);
   assert.equal(listed(paid).minImageUsd, 0.02);
-  assert.equal(listed(free).imagePriceVaries, undefined);
 
   const withFree = listed(mixed, free);
   assert.equal(withFree.free, true);
@@ -127,7 +123,6 @@ test('a text model that shares its id with an image offer shows no price per ima
     ],
   } as unknown as GatewayModelEntry);
   assert.equal(model.type, 'text');
-  assert.equal(model.imagePriceVaries, undefined);
   assert.equal(model.minImageUsd, null);
   assert.equal(model.imageUsdBySeller, undefined);
 });

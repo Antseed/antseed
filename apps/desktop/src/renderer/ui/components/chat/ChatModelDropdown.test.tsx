@@ -94,11 +94,21 @@ test('a row shows input and output price chips side by side, the price per image
   // Image sellers list $0 token prices beside their price per image: still priced.
   const pricedImage = model({ id: 'flux-2-pro', label: 'Flux 2 Pro', type: 'image', minImageUsd: 0.0165, inputUsdPerMillion: 0, outputUsdPerMillion: 0 });
   assert.deepEqual(rowPriceChips(pricedImage), [{ label: 'from', price: '$0.0165/image' }]);
-  // A seller with $0 and paid prices: no "from" price, in either layout.
-  const variesImage = model({ id: 'qwen-image', label: 'Qwen Image', type: 'image', minImageUsd: 0, imagePriceVaries: true, inputUsdPerMillion: 0, outputUsdPerMillion: 0 });
-  assert.deepEqual(rowPriceChips(variesImage), [{ label: '', price: 'Price varies' }]);
-  assert.deepEqual(modelPrice(variesImage), { text: 'Price varies' });
-  assert.deepEqual(modelPrice(model({ ...variesImage, free: true })), { text: 'Free', tag: 'free' });
+  // The lowest price is one of a seller's several ($0 beside paid ones, or a $0.012 surcharge on a $0.05 base price):
+  // no "from" price, in either layout.
+  const several = (min: number, max: number, others: ChatModel['imageUsdBySeller'] = {}) => model({
+    id: 'qwen-image', label: 'Qwen Image', type: 'image', inputUsdPerMillion: 0, outputUsdPerMillion: 0,
+    minImageUsd: Math.min(min, ...Object.values(others).map((range) => range.min)), imageUsdBySeller: { ab12cd34: { min, max }, ...others },
+  });
+  for (const varies of [several(0, 0.08), several(0.012, 0.05), several(0.012, 0.05, { ef56ab78: { min: 0.04, max: 0.04 } })]) {
+    assert.deepEqual(rowPriceChips(varies), [{ label: '', price: 'Price varies' }]);
+    assert.deepEqual(modelPrice(varies), { text: 'Price varies' });
+  }
+  // Another seller charges the lowest price for every image: that is where it starts.
+  const settled = several(0.03, 0.05, { ef56ab78: { min: 0.02, max: 0.02 } });
+  assert.deepEqual(rowPriceChips(settled), [{ label: 'from', price: '$0.02/image' }]);
+  assert.deepEqual(modelPrice(settled), { text: 'from $0.02 per image' });
+  assert.deepEqual(modelPrice({ ...several(0, 0.08), free: true }), { text: 'Free', tag: 'free' });
   const video = model({ id: 'flux-3-image-to-video', label: 'Flux 3 Image To Video', type: 'video', videoPrice: { perSecondUsd: 0.10285, perVideoUsd: 0 }, inputUsdPerMillion: 0, outputUsdPerMillion: 0 });
   assert.deepEqual(rowPriceChips(video), [{ label: 'from', price: '$0.103/s' }]);
   const withFee = model({ id: 'example-video', label: 'Example Video', type: 'video', videoPrice: { perSecondUsd: 0.3, perVideoUsd: 0.05 } });

@@ -243,6 +243,15 @@ export function formatUsdPerImage(value: number): string {
 }
 
 /**
+ * Whether an image model has no starting price to quote: its lowest listed price is only one of a seller's several,
+ * so it can be a surcharge (or a $0 option) no image costs on its own. A seller with that single price settles it.
+ */
+export function imagePriceVaries(model: Pick<ChatModel, 'minImageUsd' | 'imageUsdBySeller'>): boolean {
+  const ranges = Object.values(model.imageUsdBySeller ?? {});
+  return ranges.length > 0 && !ranges.some(({ min, max }) => min === max && min === model.minImageUsd);
+}
+
+/**
  * A seller's price per image: "$0.04 per image", "Price varies" when it lists
  * several, "Free" when all are $0, or null when the listing has none for it.
  * Several prices give neither a starting price nor a limit: the lowest can be a
