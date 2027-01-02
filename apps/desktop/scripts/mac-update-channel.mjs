@@ -2,7 +2,8 @@ import { existsSync, readFileSync, readdirSync, renameSync, writeFileSync } from
 import path from 'node:path';
 import { Document, parse } from 'yaml';
 
-function isArm64(file) {
+/** Whether an artifact ({ url }) is for arm64, by its file name; the x64 ones carry no arch marker. */
+export function isArm64(file) {
   return /arm64/i.test(file.url);
 }
 

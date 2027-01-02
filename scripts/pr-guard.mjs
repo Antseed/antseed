@@ -14,6 +14,7 @@
 //     workspace file, pnpm lockfile, package.yaml/package.json5 or binding.gyp anywhere but the root workspace file
 //     and lockfile; the pnpm version or a runtime pnpm downloads changed, or unset by deleting or renaming away a
 //     package.json; a change to the lockfile's first document (the pnpm version and config dependencies it pins);
+//     a .gitattributes entry that hides the diff of a file that isn't binary (-diff, !diff, binary, diff=, filter=);
 //     and YAML that another parser could read differently (anchors, aliases, merge keys, tags, duplicate keys,
 //     directives, extra documents, line breaks other than a newline and control characters). Unreadable or ambiguous
 //     workspace YAML fails for outside authors and warns for team authors; unreadable or ambiguous root lockfile YAML
@@ -63,15 +64,20 @@ const REGISTRY_KEY = /^((?:@[a-z0-9][a-z0-9._~-]*\/)?[a-z0-9._~-][a-z0-9._~-]*)@
 // U+202A-U+202E and U+2066-U+2069 reorder text; U+200B-U+200D, U+2060 and U+FEFF are invisible.
 const HIDDEN_CHARS = /[\u202A-\u202E\u2066-\u2069\u200B-\u200D\u2060\uFEFF]/u;
 const ALLOWED_REGISTRY = 'https://registry.npmjs.org/';
-const BINARY_EXTENSIONS = /\.(png|jpe?g|gif|webp|ico|icns|pdf|woff2?|ttf|otf|mp4|mov|webm|wasm|zip|gz|tgz|node|dylib|so|dll|exe|bin)$/i;
+export const BINARY_EXTENSIONS = /\.(png|jpe?g|gif|webp|ico|icns|pdf|woff2?|ttf|otf|mp4|mov|webm|wasm|zip|gz|tgz|node|dylib|so|dll|exe|bin)$/i;
 
 const PACKAGE_JSON = /(^|\/)package\.json$/;
+// Any case: on a case-insensitive file system git reads .GitAttributes too.
+const GITATTRIBUTES = /(^|\/)\.gitattributes$/i;
+// Attributes that make git, and GitHub's review page, show no diff for a file, or show something other than its bytes.
+const DIFF_HIDING_ATTRIBUTE = /^(?:[-!]diff|diff=.*|binary|filter=.*)$/;
 
 const SENSITIVE = [
   [/^\.github\//, 'CI and repository settings'],
   [/(^|\/)(AGENTS|CLAUDE)\.md$/, 'agent instructions'],
   [/^\.(agents|claude|codex)\//, 'agent skills and settings'],
   [/(^|\/)CODEOWNERS$/, 'code owners'],
+  [GITATTRIBUTES, 'git attributes, which can hide a file from a diff'],
   [PACKAGE_JSON, 'package manifest'],
   [/^pnpm-lock\.yaml$|^pnpm-workspace\.yaml$|(^|\/)\.npmrc$|^patches\//, 'dependency resolution'],
   [/^scripts\/|(^|\/)Dockerfile[^/]*$|^flake\.(nix|lock)$|(^|\/)(vite|vitest|tsup|esbuild|electron-builder)\.config\.[cm]?[jt]s$/, 'build and release tooling'],
@@ -173,6 +179,29 @@ export function hiddenCharacters(file) {
   if (BINARY_EXTENSIONS.test(file.path)) return [];
   return file.added.filter(({ text, line }) => HIDDEN_CHARS.test(line === 1 ? text.replace(/^\uFEFF/, '') : text))
     .map(({ line }) => ({ path: file.path, line, message: 'adds a bidirectional or zero-width Unicode character' }));
+}
+
+/** Lines a .gitattributes change adds that hide the diff of files that aren't binary by their extension. `before` and
+ * `after` are its text at each end: a renamed file has no added lines in the diff. */
+export function diffHidingAttributes(path, before, after) {
+  const old = new Set((before ?? '').split('\n'));
+  const out = [];
+  for (const [index, text] of (after ?? '').split('\n').entries()) {
+    if (old.has(text) || text.trimStart().startsWith('#')) continue;
+    // A pattern with a space in it is quoted. The line may end with a carriage return.
+    const [, pattern, attributes] = text.match(/^\s*("(?:[^"\\]|\\.)*"|\S+)\s+([\s\S]*)$/) ?? [];
+    if (!pattern || BINARY_EXTENSIONS.test(pattern.replace(/"$/, ''))) continue;
+    const hiding = attributes.split(/\s+/).filter((attribute) => DIFF_HIDING_ATTRIBUTE.test(attribute));
+    if (hiding.length) out.push({ path, line: index + 1, message: `hides the diff of ${pattern} with ${hiding.join(', ')}` });
+  }
+  return out;
+}
+
+/** A NUL byte in a file that isn't binary by its extension: git and GitHub then show no diff for it. */
+function nulByte(file) {
+  if (BINARY_EXTENSIONS.test(file.path)) return [];
+  const first = file.added.find(({ text }) => text.includes('\0'));
+  return first ? [{ path: file.path, line: first.line, message: 'has a NUL byte, so git and GitHub show it as a binary file without a diff' }] : [];
 }
 
 /** A YAML file that can't be read or parsed: no documents, nothing in it to read differently. */
@@ -456,6 +485,11 @@ export function review({ files, read, yaml, base, head, external }) {
     }
     if (deleted) continue;
     failures.push(...hiddenCharacters(file));
+    warnings.push(...nulByte(file));
+    if (GITATTRIBUTES.test(file.path)) {
+      const before = file.status === 'added' || renamedFrom ? null : read(base, file.path);
+      installFindings.push(...diffHidingAttributes(file.path, before, read(head, file.path)));
+    }
     if (NPM_LOCKFILES.test(file.path)) failures.push(...npmLockfileEntries(file.path, readJson(head, file.path)));
     if (PACKAGE_JSON.test(file.path)) {
       const before = file.status === 'added' ? null : readJson(base, file.path);
@@ -518,8 +552,10 @@ export function guard({ base, head = 'HEAD', association = '', cwd, yaml = loadY
   const git = (...args) => execFileSync('git', args, { cwd, encoding: 'utf8', maxBuffer: 256 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'] });
   const external = !TEAM_ASSOCIATIONS.has(association.toUpperCase());
   const mergeBase = git('merge-base', base, head).trim();
-  const files = parseDiff(git('-c', 'core.quotePath=false', 'diff', '--unified=0', '--no-color', '--no-ext-diff', '--find-renames',
-    '--src-prefix=a/', '--dst-prefix=b/', mergeBase, head));
+  // --text and --no-textconv: a NUL byte, a .gitattributes entry or a textconv filter must not replace a file's lines
+  // with "Binary files differ" or other text.
+  const files = parseDiff(git('-c', 'core.quotePath=false', 'diff', '--unified=0', '--no-color', '--no-ext-diff', '--text', '--no-textconv',
+    '--find-renames', '--src-prefix=a/', '--dst-prefix=b/', mergeBase, head));
   const read = (ref, path) => { try { return git('show', `${ref}:${path}`); } catch { return null; } };
   return { external, ...review({ files, read, yaml, base: mergeBase, head, external }) };
 }

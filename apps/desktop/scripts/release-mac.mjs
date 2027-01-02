@@ -24,6 +24,7 @@ import { fileURLToPath } from 'node:url';
 import { readFileSync, renameSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import { prepareMacReleaseArtifacts } from './mac-update-channel.mjs';
+import { macReleasePlan, unpackedApps, verifyMacBuilds } from './mac-release-verify.mjs';
 
 config();
 
@@ -38,6 +39,8 @@ const electronBuilderBin = path.resolve(desktopDir, '../../node_modules/.bin/ele
 const packageJson = JSON.parse(readFileSync(path.join(desktopDir, 'package.json'), 'utf8'));
 
 const shouldPublish = !process.argv.includes('--no-publish');
+// Stops on missing credentials now, not after the build: electron-builder would only log a warning.
+const { mustSign, notarized } = macReleasePlan(process.env, { publish: shouldPublish });
 
 rmSync(releaseDir, { recursive: true, force: true });
 rmSync(bridgeDir, { recursive: true, force: true });
@@ -68,6 +71,11 @@ execFileSync(electronBuilderBin, [
 });
 const bridge = prepareMacReleaseArtifacts(bridgeDir, path.join(bridgeDir, 'latest-mac.yml'), { dmg: false });
 console.log(`[release-mac] validated latest-mac.yml (bridge): ${bridge.channel.files.map((file) => file.url).join(', ')}`);
+
+verifyMacBuilds([
+  { apps: unpackedApps(releaseDir), artifacts },
+  { apps: unpackedApps(bridgeDir), artifacts: bridge.artifacts },
+], { mustSign, notarized, teamId: process.env.APPLE_TEAM_ID });
 artifacts.push(...bridge.artifacts);
 
 if (shouldPublish) {

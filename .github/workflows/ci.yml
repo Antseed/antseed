@@ -6,6 +6,10 @@ on:
   pull_request:
     branches: [main]
 
+# The token can only read the repository. A job that needs more asks for it itself.
+permissions:
+  contents: read
+
 env:
   pnpm_config_pm_on_fail: error
 
@@ -19,21 +23,57 @@ concurrency:
 # with `*name`. Every job runs on its own runner, so jobs wait for nothing but their own steps:
 # the slowest job sets the time a run takes. Keep slow suites in separate jobs, not in one.
 jobs:
-  test:
-    name: Test (packages)
+  # Checks that need no workspace install, build or Foundry, so a PR with a mechanical problem fails in
+  # seconds. No pnpm cache on purpose: this job downloads no packages, and setup-node would save its
+  # empty store under the key the other jobs restore.
+  fast-checks:
+    name: Fast checks
     runs-on: ubuntu-latest
+    timeout-minutes: 5
 
     steps:
-      - &checkout
-        uses: actions/checkout@v4
+      # The full history, for the merge base and the PR's commit messages.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
 
       - &setup-pnpm
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: 12.26.0
 
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: '.nvmrc'
+
+      - name: Test the PR checks, the workflows and the release scripts
+        run: pnpm test:scripts
+
+      # On a pull request HEAD is its merge into the base branch, so the merge base leaves only the
+      # PR's own changes.
+      - name: Check for conflict markers and trailing whitespace
+        if: github.event_name == 'pull_request'
+        run: git diff --check "$(git merge-base "origin/$GITHUB_BASE_REF" HEAD)..HEAD"
+
+      - name: Check for leaked secrets, local paths and AI attribution
+        if: github.event_name == 'pull_request'
+        run: node scripts/pr-hygiene.mjs --base "origin/$GITHUB_BASE_REF"
+
+  test:
+    name: Test (packages)
+    runs-on: ubuntu-latest
+
+    steps:
+      - &checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - *setup-pnpm
+
       - &setup-node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version-file: '.nvmrc'
           cache: 'pnpm'
@@ -142,10 +182,12 @@ jobs:
         name: Install Forge dependencies
         run: cd packages/contracts && forge install foundry-rs/forge-std
 
-      # Shared by every job that deploys: contracts compile once per change to them.
+      # Shared by every job that deploys: main compiles contracts once per change to them. Jobs only
+      # read it; the one step that writes it is at the end of this job.
       - &contracts-cache
         name: Restore compiled contracts
-        uses: actions/cache@v4
+        id: contracts-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             packages/contracts/out
@@ -159,6 +201,16 @@ jobs:
       - name: Run E2E payment flow
         run: node e2e/scripts/full-payment-flow.mjs
         timeout-minutes: 15
+
+      # Only a push to main writes the cache, so nothing a pull request builds is kept.
+      - name: Save compiled contracts
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.contracts-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            packages/contracts/out
+            packages/contracts/cache_forge
+          key: ${{ steps.contracts-cache.outputs.cache-primary-key }}
 
   # The scenarios are split over the shards, two at a time on each runner as before. Every
   # scenario runs in exactly one shard (see --shard in e2e/stress/ci.mjs). `shards` is the number
@@ -198,7 +250,7 @@ jobs:
 
       - name: Upload stress logs
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: payment-stress-logs-${{ matrix.shard }}
           path: |
@@ -229,9 +281,6 @@ jobs:
       - name: Test the testbench
         run: pnpm test:testbench
 
-      - name: Test the PR guard and the release scripts
-        run: pnpm test:scripts
-
       # One seed per commit, so a failure replays with the rerun line it prints. Set here because
       # the runner context is not available in a job-level env.
       - name: Choose the seed and state directory
@@ -256,7 +305,7 @@ jobs:
 
       - name: Upload testbench reports
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: testbench-reports
           path: |

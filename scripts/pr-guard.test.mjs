@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import {
-  annotation, dependencyChanges, gitPath, guard, hiddenCharacters, installScriptChanges, loadYaml, lockfileEntries, markdownText,
+  annotation, dependencyChanges, diffHidingAttributes, gitPath, guard, hiddenCharacters, installScriptChanges, loadYaml, lockfileEntries, markdownText,
   npmLockfileEntries, packageManagerChanges, parseDiff, readYaml, review, sensitiveArea, summary, suspiciousLines,
 } from './pr-guard.mjs';
 
@@ -129,6 +129,7 @@ test('sensitive paths', () => {
   assert.equal(sensitiveArea('packages/node/AGENTS.md'), 'agent instructions');
   assert.equal(sensitiveArea('.agents/skills/publish/SKILL.md'), 'agent skills and settings');
   assert.equal(sensitiveArea('apps/cli/package.json'), 'package manifest');
+  assert.equal(sensitiveArea('apps/cli/.gitattributes'), 'git attributes, which can hide a file from a diff');
   assert.equal(sensitiveArea('apps/cli/src/index.ts'), null);
 });
 
@@ -568,4 +569,50 @@ test('guard checks a package.json in a directory with a space', (t) => {
   assert.deepEqual(team.failures, []);
   assert.ok(team.warnings.some((w) => w.path === finding.path && w.message === finding.message));
   assert.ok(team.warnings.some((w) => w.path === finding.path && w.message === 'changes package manifest'));
+});
+
+const BIDI = '// \u202E hidden \u2066\n';
+
+test('guard reads the lines of a file that a NUL byte makes binary for git', (t) => {
+  const { dir, commit } = gitFixture(t);
+  const base = commit({ 'src/a.ts': 'export {};\n' });
+  const head = commit({ 'src/a.ts': `export {};\n// \0\n${BIDI}eval(code);\n` });
+  const { failures, warnings } = guard({ base, head, association: 'MEMBER', cwd: dir });
+  assert.deepEqual(failures, [{ path: 'src/a.ts', line: 3, message: 'adds a bidirectional or zero-width Unicode character' }]);
+  assert.deepEqual(warnings, [
+    { path: 'src/a.ts', line: 2, message: 'has a NUL byte, so git and GitHub show it as a binary file without a diff' },
+    { path: 'src/a.ts', line: 4, message: 'evaluates a string as code' },
+  ]);
+});
+
+test('a .gitattributes that hides a diff does not hide it from the guard, and fails for outside authors', (t) => {
+  const { dir, commit } = gitFixture(t);
+  const base = commit({ 'src/a.ts': 'export {};\n', '.gitattributes': 'src/old.ts -diff\n' });
+  // The attributes are in the work tree too, where git diff reads them.
+  const head = commit({ 'src/a.ts': `export {};\n${BIDI}`, '.gitattributes': 'src/old.ts -diff\n*.ts -diff\n*.png binary\n' });
+  const hidden = { path: 'src/a.ts', line: 2, message: 'adds a bidirectional or zero-width Unicode character' };
+  const attribute = { path: '.gitattributes', line: 2, message: 'hides the diff of *.ts with -diff' };
+  assert.deepEqual(guard({ base, head, association: 'NONE', cwd: dir }).failures, [attribute, hidden]);
+  const team = guard({ base, head, association: 'MEMBER', cwd: dir });
+  assert.deepEqual(team.failures, [hidden]);
+  assert.deepEqual(team.warnings, [attribute, { path: '.gitattributes', message: 'changes git attributes, which can hide a file from a diff' }]);
+});
+
+test('a file renamed to .gitattributes is read whole', (t) => {
+  const { dir, commit } = gitFixture(t);
+  const base = commit({ 'notes.txt': '*.ts -diff\n' });
+  rmSync(join(dir, 'notes.txt'));
+  const head = commit({ 'src/.gitattributes': '*.ts -diff\n' });
+  assert.deepEqual(guard({ base, head, association: 'NONE', cwd: dir }).failures,
+    [{ path: 'src/.gitattributes', line: 1, message: 'hides the diff of *.ts with -diff' }]);
+});
+
+test('only attributes that hide a diff are reported, and not for binary files', () => {
+  const hides = (line) => diffHidingAttributes('.gitattributes', '', line).length === 1;
+  for (const line of ['*.ts -diff', '*.ts !diff', '* binary', 'src/** text diff=none', '*.js\tfilter=x', '"a b.ts" -diff', '[attr]quiet -diff', '  a.ts -diff\r']) {
+    assert.equal(hides(line), true, line);
+  }
+  for (const line of ['', '# *.ts -diff', '*.ts', '*.ts text diff', '*.sh text eol=lf', '*.png binary', '"a b.png" -diff', '*.mp4 filter=lfs diff=lfs -text']) {
+    assert.equal(hides(line), false, line);
+  }
 });
