@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict'
+import { randomBytes } from 'node:crypto'
 import test from 'node:test'
 import {
+  deriveSession,
   hasEarlierTurns,
   extractConversationIdentity,
   isCompletionRequestPath,
   isTitleGenerationRequest,
   withUpstreamSessionHeader,
+  type SessionHashScope,
 } from './conversation-identity.js'
 
 const CURSOR_ENVIRONMENT = `<user_info>
@@ -41,6 +44,7 @@ test('claude code identity comes from x-claude-code-session-id', () => {
     tool: 'claude-code',
     sessionKey: '43ddc5e7-0b8e-491f-a5d1-f2a6854f689d',
     parentSessionKey: null,
+    namedByClient: true,
     isUserThread: true,
   })
 })
@@ -55,6 +59,7 @@ test('system proxy source profile wins over SDK client identity for intercepted 
     tool: 'custom-api-anthropic-com',
     sessionKey: '43ddc5e7-0b8e-491f-a5d1-f2a6854f689d',
     parentSessionKey: null,
+    namedByClient: true,
     isUserThread: true,
   })
 })
@@ -115,7 +120,7 @@ test('opencode identity uses x-session-id and carries the parent session', () =>
     'x-session-affinity': 'ses_abc',
     'x-parent-session-id': 'ses_parent',
   }, null)
-  assert.deepEqual(identity, { tool: 'opencode', sessionKey: 'ses_abc', parentSessionKey: 'ses_parent', isUserThread: true })
+  assert.deepEqual(identity, { tool: 'opencode', sessionKey: 'ses_abc', namedByClient: true, parentSessionKey: 'ses_parent', isUserThread: true })
 })
 
 test('any x-<tool>-session-id header identifies the tool generically', () => {
@@ -123,7 +128,7 @@ test('any x-<tool>-session-id header identifies the tool generically', () => {
     'user-agent': 'SomeNewTool/0.1',
     'x-cursor-session-id': 'sess-42',
   }, null)
-  assert.deepEqual(identity, { tool: 'cursor', sessionKey: 'sess-42', parentSessionKey: null, isUserThread: true })
+  assert.deepEqual(identity, { tool: 'cursor', sessionKey: 'sess-42', namedByClient: true, parentSessionKey: null, isUserThread: true })
 })
 
 test('x-parent-session-id is never mistaken for a tool session header', () => {
@@ -132,7 +137,7 @@ test('x-parent-session-id is never mistaken for a tool session header', () => {
     'x-session-id': 'ses_child',
     'x-parent-session-id': 'ses_parent',
   }, null)
-  assert.deepEqual(identity, { tool: 'opencode', sessionKey: 'ses_child', parentSessionKey: 'ses_parent', isUserThread: true })
+  assert.deepEqual(identity, { tool: 'opencode', sessionKey: 'ses_child', namedByClient: true, parentSessionKey: 'ses_parent', isUserThread: true })
 })
 
 test('requests without any identity return null', () => {
@@ -161,6 +166,16 @@ test('identified clients without a session id get a stable synthetic conversatio
   assert.equal(first?.tool, 'hermes')
   assert.match(first?.sessionKey ?? '', /^synthetic-[0-9a-f]{32}$/)
   assert.equal(later?.sessionKey, first?.sessionKey)
+})
+
+test('whether the client named its session is told by where the key came from, not by how it looks', () => {
+  const body = { messages: [{ role: 'user', content: 'Refactor the payment service.' }] }
+  const named = (headers: Record<string, string>, extra: Record<string, unknown> = {}) => extractConversationIdentity({ originator: 'some-tool', ...headers }, { ...body, ...extra })?.namedByClient
+  assert.equal(named({}), false)
+  for (const headers of [{ 'x-session-id': 'synthetic-job-1' }, { 'x-tool-session-id': 'synthetic-job-1' }, { session_id: 'synthetic-job-1' }] as Array<Record<string, string>>) {
+    assert.equal(named(headers), true, JSON.stringify(headers))
+  }
+  assert.equal(named({}, { prompt_cache_key: 'synthetic-job-1' }), true)
 })
 
 test('cursor synthetic conversation keys use the prompt after the environment preamble', () => {
@@ -208,6 +223,35 @@ test('Cursor User-Agent creates identity without a tunnel source header', () => 
 
   assert.equal(identity?.tool, 'cursor')
   assert.match(identity?.sessionKey ?? '', /^synthetic-[0-9a-f]{32}$/)
+})
+
+test('a gateway\'s mark for a client it can\'t name does not make a plain SDK call a chat', () => {
+  const body = { messages: [{ role: 'user', content: 'Refactor the payment service.' }] }
+  const gateway = { 'user-agent': 'OpenAI/Python 1.99.0', 'x-antseed-system-proxy-source': 'public-tunnel' }
+  assert.equal(extractConversationIdentity(gateway, body), null)
+  // A session the client names, and an app the system proxy names, still make one.
+  assert.equal(extractConversationIdentity({ ...gateway, 'x-session-id': 'chat-1' }, body)?.sessionKey, 'chat-1')
+  assert.equal(extractConversationIdentity(gateway, { ...body, prompt_cache_key: 'chat-2' })?.sessionKey, 'chat-2')
+  assert.match(extractConversationIdentity({ ...gateway, 'x-antseed-system-proxy-source': 'hermes' }, body)?.sessionKey ?? '', /^synthetic-/)
+})
+
+test('a literal session_id header names the session when nothing else does', () => {
+  const body = { messages: [{ role: 'user', content: 'Refactor the payment service.' }] }
+  const key = (headers: Record<string, string>, extra: Record<string, unknown> = {}) => extractConversationIdentity(headers, { ...body, ...extra })?.sessionKey
+  const gateway = { 'user-agent': 'OpenAI/Python 1.99.0', 'x-antseed-system-proxy-source': 'public-tunnel', session_id: 'chat-1' }
+  assert.equal(key(gateway), 'chat-1')
+  assert.equal(key({ ...gateway, session_id: 'chat-2' }), 'chat-2')
+  assert.equal(key({ 'user-agent': 'OpenAI/Python 1.99.0', session_id: ' chat-1 ' }), 'chat-1')
+  // The names read before keep their keys.
+  assert.equal(key({ ...gateway, 'session-id': 'dashed' }), 'dashed')
+  assert.equal(key(gateway, { prompt_cache_key: 'cache-key' }), 'cache-key')
+  for (const client of [{ 'user-agent': 'Cursor/1.0' }, { originator: 'hermes' }] as Array<Record<string, string>>) {
+    const { session_id: _, ...unnamed }: Record<string, string> = { ...gateway, ...client }
+    assert.match(key(unnamed) ?? '', /^synthetic-/)
+    assert.equal(key({ ...unnamed, session_id: ' ' }), key(unnamed))
+    // Two chats of a named client that open alike are told apart by it.
+    assert.deepEqual([key({ ...gateway, ...client }), key({ ...gateway, ...client, session_id: 'chat-2' })], ['chat-1', 'chat-2'])
+  }
 })
 
 test('synthetic conversation keys ignore title-only housekeeping requests', () => {
@@ -310,7 +354,7 @@ test('upstream session header: the conversation key under session_id, whatever t
   const sessionOf = (headers: Record<string, string>, body: Record<string, unknown> | null) => {
     const identity = extractConversationIdentity(headers, body)
     assert.ok(identity)
-    return withUpstreamSessionHeader(headers, identity)['session_id']
+    return withUpstreamSessionHeader(headers, identity.sessionKey)['session_id']
   }
   // A dash header, as Codex sends it and as a reverse proxy keeps it.
   assert.equal(sessionOf({ 'session-id': 'codex-1' }, null), 'codex-1')
@@ -324,7 +368,7 @@ test('upstream session header: a client session_id is kept as sent', () => {
   const headers = { Session_id: 'client', 'x-session-id': 'other' }
   const identity = extractConversationIdentity(headers, null)
   assert.ok(identity)
-  assert.equal(withUpstreamSessionHeader(headers, identity), headers)
+  assert.equal(withUpstreamSessionHeader(headers, identity.sessionKey), headers)
 })
 
 test('a request carries earlier turns when it has an answered assistant message, a tool call or a previous response', () => {
@@ -338,4 +382,78 @@ test('a request carries earlier turns when it has an answered assistant message,
   assert.equal(hasEarlierTurns({ messages: [{ role: 'user', content: 'list three colors' }, { role: 'assistant', content: '1.' }] }), false)
   assert.equal(hasEarlierTurns({ input: [{ role: 'user', content: 'list three colors' }, { role: 'assistant', content: '1.' }] }), false)
   assert.equal(hasEarlierTurns({ input: [{ role: 'user', content: 'and?' }], previous_response_id: 'resp_1' }), true)
+})
+
+test('a request with no identity gets a session id derived from its opening, bound to the buyer', () => {
+  const scope: SessionHashScope = { secret: randomBytes(32), buyerIdentity: null, keyScope: null }
+  const id = (body: Record<string, unknown>, s = scope) => deriveSession(body, s)?.id ?? null
+  const opening = [{ role: 'system', content: 'You are terse.' }, { role: 'user', content: 'What is 2+2?' }]
+
+  const first = id({ model: 'model-a', messages: opening })
+  assert.match(first ?? '', /^synthetic-[0-9a-f]{32}$/)
+  // The same as the conversation grows, changes model or gains tools.
+  assert.equal(id({ model: 'model-b', tools: [{ type: 'function' }], messages: [...opening, { role: 'assistant', content: '4' }, { role: 'user', content: 'And 3+3?' }] }), first)
+  assert.notEqual(id({ messages: [opening[0], { role: 'user', content: 'What is 5+5?' }] }), first)
+
+  // Responses: a string input is one user message; instructions and system are part of the opening.
+  const responses = id({ instructions: 'You are terse.', input: 'What is 2+2?' })
+  assert.equal(id({ instructions: 'You are terse.', input: [{ role: 'user', content: 'What is 2+2?' }, { role: 'assistant', content: '4' }, { role: 'user', content: 'And 3+3?' }] }), responses)
+  assert.notEqual(id({ instructions: 'You are verbose.', input: 'What is 2+2?' }), responses)
+  assert.notEqual(id({ system: 'A', messages: [opening[1]] }), id({ system: 'B', messages: [opening[1]] }))
+
+  // Another buyer or wallet never derives the same id.
+  assert.notEqual(id({ messages: opening }, { secret: randomBytes(32), buyerIdentity: null, keyScope: null }), first)
+  assert.notEqual(id({ messages: opening }, { ...scope, buyerIdentity: 'team-a' }), first)
+  // Nor do two API keys of one gateway, or one of them and a direct call.
+  const ofKeys = ['key-1', 'key-2'].map((keyScope) => id({ messages: opening }, { ...scope, keyScope }))
+  assert.equal(new Set([first, ...ofKeys]).size, 3)
+
+  // Nothing to derive from: a stored Responses conversation, no user message.
+  assert.equal(id({ previous_response_id: 'resp_1', input: 'And 3+3?' }), null)
+  assert.equal(id({ conversation: 'conv_1', input: 'And 3+3?' }), null)
+  assert.equal(id({ messages: [opening[0]] }), null)
+  assert.equal(id({ model: 'x' }), null)
+})
+
+test('a derived session id is the same for one opening in any shape: a string, a text part, a typed message, a moved cache marker', () => {
+  const scope: SessionHashScope = { secret: randomBytes(32), buyerIdentity: null, keyScope: null }
+  const id = (body: Record<string, unknown>) => deriveSession(body, scope)?.id
+
+  // Responses: a string input, then the same turn replayed as a message in the forms an SDK sends.
+  const responses = id({ instructions: 'be concise', input: 'Say hello' })
+  assert.match(responses ?? '', /^synthetic-[0-9a-f]{32}$/)
+  for (const replayed of [
+    { content: 'Say hello', role: 'user' },
+    { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Say hello' }] },
+  ]) {
+    assert.equal(id({ instructions: 'be concise', input: [replayed, { role: 'assistant', content: 'Hello!' }, { role: 'user', content: 'Again' }] }), responses)
+  }
+
+  // Messages: the cache marker moves off the first user message on turn 2, and a string is also a text block.
+  const marker = { cache_control: { type: 'ephemeral' } }
+  const messages = id({ system: 'You are terse.', messages: [{ role: 'user', content: [{ type: 'text', text: 'Refactor the payment service.', ...marker }] }] })
+  assert.equal(id({
+    system: [{ type: 'text', text: 'You are terse.', ...marker }],
+    messages: [
+      { role: 'user', content: 'Refactor the payment service.' },
+      { role: 'assistant', content: 'On it.' },
+      { role: 'user', content: [{ type: 'text', text: 'Now the tests.', ...marker }] },
+    ],
+  }), messages)
+
+  // A part that is not text counts by its content.
+  const image = { type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA', detail: 'low' } }
+  const withImage = id({ messages: [{ role: 'user', content: [image] }] })
+  assert.equal(id({ messages: [{ content: [{ ...image, ...marker }], role: 'user' }] }), withImage)
+  assert.notEqual(id({ messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: 'data:image/png;base64,BBBB', detail: 'low' } }] }] }), withImage)
+
+  // Still apart: a text that spells the part, another role, another participant name.
+  assert.notEqual(id({ messages: [{ role: 'user', content: [{ type: 'text', text: JSON.stringify(image) }] }] }), withImage)
+  assert.notEqual(id({ messages: [{ role: 'developer', content: 'x' }, { role: 'user', content: 'y' }] }), id({ messages: [{ role: 'system', content: 'x' }, { role: 'user', content: 'y' }] }))
+  assert.notEqual(id({ messages: [{ role: 'user', name: 'alice', content: 'Start' }] }), id({ messages: [{ role: 'user', name: 'bob', content: 'Start' }] }))
+})
+
+test('a derived session id reads the input when the messages list holds no user message', () => {
+  const scope: SessionHashScope = { secret: randomBytes(32), buyerIdentity: null, keyScope: null }
+  assert.deepEqual(deriveSession({ messages: [], input: 'hello' }, scope), deriveSession({ input: 'hello' }, scope))
 })

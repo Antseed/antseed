@@ -6,7 +6,7 @@ import * as http from 'node:http'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { DEFAULT_BUYER_IDENTITY } from '@antseed/node'
-import { FREE_ONLY_ROUTING_CAPABILITY } from '../proxy/spend-attribution.js'
+import { FREE_ONLY_ROUTING_CAPABILITY, GATEWAY_KEY_SCOPE_CAPABILITY } from '../proxy/spend-attribution.js'
 import { FREE_ONLY_PRICE_CAPS } from '../routing-policy/policy.js'
 import { GatewayAccounting } from './accounting.js'
 import { tempDataDir } from './console-api/test-support.js'
@@ -52,7 +52,7 @@ async function streamingBuyer(intervalMs = 10) {
         oldestSeq: 1,
         cursor: 0,
         events: [],
-        capabilities: [FREE_ONLY_ROUTING_CAPABILITY],
+        capabilities: [FREE_ONLY_ROUTING_CAPABILITY, GATEWAY_KEY_SCOPE_CAPABILITY],
       }))
       return
     }
@@ -261,6 +261,50 @@ test('a retry with a different routing requirement is not handed a dropped strea
     assert.equal(tee.body, FULL_ANSWER)
     assert.equal(buyer.requests, 2)
     assert.equal(logs.some((line) => line.includes('resumed a dropped stream')), false)
+  })
+})
+
+test('a dropped stream is handed back only to the chat it was for', async () => {
+  for (const header of ['session_id', 'thread-id', 'x-session-id', 'x-claude-code-session-id', 'originator']) {
+    await withGateway({}, async ({ port, secret, buyer, logs }) => {
+      await chat(port, secret, { dropAfterBytes: 1_000, headers: { [header]: 'chat-1' } })
+      await waitFor(() => logs.some((line) => line.includes('kept for its retry')))
+      // The same body and key: each chat has its own route.
+      assert.equal((await chat(port, secret, { headers: { [header]: 'chat-2' } })).body, FULL_ANSWER)
+      assert.equal(buyer.requests, 2, header)
+      assert.equal(logs.some((line) => line.includes('resumed a dropped stream')), false)
+      assert.equal((await chat(port, secret, { headers: { [header]: 'chat-1', 'x-stainless-retry-count': '1' } })).body, FULL_ANSWER)
+      assert.equal(buyer.requests, 2, header)
+      assert.equal(logs.some((line) => line.includes('resumed a dropped stream')), true)
+    })
+  }
+})
+
+test('of two session headers the one that names the chat decides whose dropped stream a retry gets', async () => {
+  await withGateway({}, async ({ port, secret, buyer, logs }) => {
+    const [client, editor] = [{ 'x-client-session-id': 'one' }, { 'x-editor-session-id': 'two' }]
+    await chat(port, secret, { dropAfterBytes: 1_000, headers: { ...client, ...editor } })
+    await waitFor(() => logs.some((line) => line.includes('kept for its retry')))
+    // The first one sent names the chat, so in the other order this is another chat.
+    assert.equal((await chat(port, secret, { headers: { ...editor, ...client } })).body, FULL_ANSWER)
+    assert.equal(buyer.requests, 2)
+    assert.equal((await chat(port, secret, { headers: { ...client, ...editor, 'x-request-id': 'retry' } })).body, FULL_ANSWER)
+    assert.equal(buyer.requests, 2)
+  })
+})
+
+test('a retry sent as another media type, which the buyer reads otherwise, gets its own answer', async () => {
+  await withGateway({}, async ({ port, secret, buyer, logs }) => {
+    // Read as JSON the body names the chat; the buyer reads no other type, and takes the header's.
+    const body = JSON.stringify({ ...JSON.parse(BODY), prompt_cache_key: 'one' })
+    const as = (type: string) => ({ body, headers: { session_id: 'two', 'content-type': type } })
+    await chat(port, secret, { ...as('application/json'), dropAfterBytes: 1_000 })
+    await waitFor(() => logs.some((line) => line.includes('kept for its retry')))
+    assert.equal((await chat(port, secret, as('application/vnd.test+json'))).body, FULL_ANSWER)
+    assert.equal(buyer.requests, 2)
+    // The same type, written otherwise.
+    assert.equal((await chat(port, secret, as('Application/JSON; charset=utf-8'))).body, FULL_ANSWER)
+    assert.equal(buyer.requests, 2)
   })
 })
 

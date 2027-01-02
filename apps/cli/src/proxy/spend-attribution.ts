@@ -1,7 +1,6 @@
 import { randomUUID } from 'node:crypto'
-import { mkdirSync } from 'node:fs'
-import { dirname } from 'node:path'
-import Database from 'better-sqlite3'
+import type Database from 'better-sqlite3'
+import { openSqliteFile } from './sqlite-file.js'
 
 /**
  * Opaque tag a trusted local front end (the API-key gateway) attaches to a
@@ -70,6 +69,13 @@ export const VIDEO_BUDGET_CAPABILITY = 'video-budget'
  */
 export const FREE_ONLY_ROUTING_CAPABILITY = 'free-only-routing'
 
+/**
+ * The buyer keeps the chats and stored responses of a gateway's API keys apart
+ * (`GATEWAY_KEY_SCOPE_HEADER`), and strips the header. Announced only to a
+ * caller that proved the control secret, which the header is signed with.
+ */
+export const GATEWAY_KEY_SCOPE_CAPABILITY = 'gateway-key-scope'
+
 export interface AttributedSpendPage {
   /**
    * Identifies the event sequence. A feed backed by a file keeps it (and its
@@ -130,7 +136,7 @@ export class SpendAttributionFeed {
   private _lastPruneAt: number | null = null
 
   constructor(private readonly _now: () => number = () => Date.now(), options: SpendAttributionFeedOptions = {}) {
-    this._db = openFeedDatabase(options)
+    this._db = openSqliteFile(options.path, (reason) => options.onLog?.(`spend attribution: cannot open ${options.path} (${reason}); spend events will not survive a restart`))
     this._db.exec(`
       CREATE TABLE IF NOT EXISTS request_tags (request_id TEXT PRIMARY KEY, tag TEXT NOT NULL, tracked_at INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS request_tags_time ON request_tags(tracked_at);
@@ -253,9 +259,9 @@ export class SpendAttributionFeed {
     )
   }
 
-  /** Buyer capabilities advertised on the spend feed and capability probes. */
-  capabilities(): readonly string[] {
-    return [VIDEO_BUDGET_CAPABILITY, FREE_ONLY_ROUTING_CAPABILITY]
+  /** Buyer capabilities advertised on the spend feed and capability probes. `authenticated`: to a gateway with this buyer's control secret. */
+  capabilities(authenticated = false): readonly string[] {
+    return [VIDEO_BUDGET_CAPABILITY, FREE_ONLY_ROUTING_CAPABILITY, ...(authenticated ? [GATEWAY_KEY_SCOPE_CAPABILITY] : [])]
   }
 
   /**
@@ -265,7 +271,7 @@ export class SpendAttributionFeed {
    */
   page(after: number, options: { ack?: boolean } = {}): AttributedSpendPage {
     const cursorIn = Number.isSafeInteger(after) ? Math.max(after, 0) : 0
-    const capabilities = [...this.capabilities()]
+    const capabilities = [...this.capabilities(options.ack)]
     if (!this._db.open) return { bootId: this.bootId, oldestSeq: cursorIn + 1, cursor: cursorIn, events: [], capabilities }
     if (options.ack && cursorIn > 0) this._ack.run(cursorIn, cursorIn)
     const rows = this._select.all(cursorIn, MAX_EVENTS_PER_PAGE) as SpendEventRow[]
@@ -361,21 +367,4 @@ function addColumnIfMissing(db: Database.Database, table: string, column: string
   const name = column.split(' ')[0]
   const columns = db.prepare(`SELECT name FROM pragma_table_info(?)`).all(table) as Array<{ name: string }>
   if (!columns.some((existing) => existing.name === name)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column}`)
-}
-
-/** The feed's database file, or a temporary one when it has none or the file cannot be opened. */
-function openFeedDatabase(options: SpendAttributionFeedOptions): Database.Database {
-  if (options.path) {
-    try {
-      mkdirSync(dirname(options.path), { recursive: true })
-      const db = new Database(options.path)
-      db.pragma('journal_mode = WAL')
-      db.pragma('synchronous = NORMAL')
-      db.pragma('busy_timeout = 2000')
-      return db
-    } catch (error) {
-      options.onLog?.(`spend attribution: cannot open ${options.path} (${error instanceof Error ? error.message : String(error)}); spend events will not survive a restart`)
-    }
-  }
-  return new Database('')
 }

@@ -13,7 +13,7 @@ import {
   STREAM_ERROR_MESSAGE_TRAILER,
   STREAM_ERROR_TRAILER_HEADER,
 } from '../http/stream-interruption.js'
-import test, { type TestContext } from 'node:test'
+import test, { after, type TestContext } from 'node:test'
 import localPlugin from '@antseed/router-local'
 import type { ModelRoutingClientApi } from '@antseed/router-core'
 import { ResourceRoutes } from './resource-routes.js'
@@ -49,6 +49,8 @@ import { TeeVerification } from './tee-verification.js'
 import { ConversationStore, conversationId } from './conversation-store.js'
 import { isCoolingDown } from './peer-health.js'
 import { SseStreamTracker, type SseStreamSummary } from './response-quality.js'
+import { ROUTE_SELECTION_HEADER } from './route-selection.js'
+import { ROUTER_RANK_HEADER } from './telemetry.js'
 import { findFailingServiceOffers, resolvePeerRoutePlan } from './routing.js'
 import {
   BuyerProxy,
@@ -71,6 +73,12 @@ import {
   overrideRoutedModelInBody,
   SYSTEM_ROUTED_MODEL_HEADER,
 } from './request-utils.js'
+
+const DATA_DIRS = mkdtempSync(join(tmpdir(), 'antseed-buyer-proxy-'))
+after(() => rmSync(DATA_DIRS, { recursive: true, force: true }))
+/** A data dir of its own for each proxy: what one buyer keeps on disk is not another's. */
+const ownDataDir = (): string => mkdtempSync(join(DATA_DIRS, 'buyer-'))
+
 
 /** The proxy's conversation store, typed, without widening the proxy's API. */
 function conversationStoreForTest(proxy: BuyerProxy): ConversationStore {
@@ -543,8 +551,8 @@ function makeRoutingPeer(seed: string): PeerInfo {
   return peer
 }
 
-function makePinnedRouterFixture() {
-  const fixture = makeRankedRoutingFixture([200, 200, 200])
+function makePinnedRouterFixture(statuses = [200, 200, 200], recommendations?: RouteRecommendation[]) {
+  const fixture = makeRankedRoutingFixture(statuses, recommendations)
   const routingPeer = makeRoutingPeer('d')
   const peers = [...fixture.peers, routingPeer]
   ;(fixture.proxy as any)._getPeers = async () => peers
@@ -589,6 +597,30 @@ test('the body routing object sets the tradeoff for a pinned router and never re
   const pinned = JSON.parse(Buffer.from(calls.requests.at(-1)!.request.body).toString())
   assert.equal(pinned.model, 'model-b')
   assert.equal('routing' in pinned, false)
+})
+
+test('a routed request that pins a seller reaches only that one, also when the router names just a model or another seller', async () => {
+  const ask = (proxy: BuyerProxy, model: string, pinned: PeerInfo) => invokeProxy(proxy, makeProxyRequest({
+    headers: { 'x-antseed-pin-peer': pinned.peerId }, body: { model, messages: [{ role: 'user', content: 'Hello' }] },
+  }))
+  // Three sellers offer both models through the same provider.
+  for (const seller of [0, 1, 2]) {
+    const { proxy, peers, calls, model } = makePinnedRouterFixture([503, 200], [{ serviceId: 'model-a' }, { serviceId: 'model-b', provider: 'openai' }])
+    const pinned = peers[seller]!
+    const response = await ask(proxy, model, pinned)
+    assert.equal(response.statusCode, 200, response.body)
+    // Its refusal moves on to the next recommended model, not to another seller.
+    assert.deepEqual(routedAttempts(calls.requests), [[pinned.peerId, 'model-a'], [pinned.peerId, 'model-b']])
+  }
+
+  const { proxy, peers, calls, client, model } = makePinnedRouterFixture()
+  client.selectRoute = async (_request, _peers, context) => {
+    const routes = [{ serviceId: 'model-a', peerId: peers[0]!.peerId }]
+    assert.equal(context.acceptRecommendations(routes), false)
+    return routes
+  }
+  const refused = await ask(proxy, model, peers[1]!)
+  assert.deepEqual([refused.statusCode, JSON.parse(refused.body).error.type, calls.requests.length], [502, 'routing_error', 0])
 })
 
 test('the body routing tradeoff overrides the buyer default router tradeoff', async () => {
@@ -879,7 +911,7 @@ test('gateway routing policy limits which sellers and models the router may reco
     body: Buffer.from(JSON.stringify({ model: 'antseed', messages: [{ role: 'user', content: 'Hello' }] })) }
   const dispatch = (requestPolicy: unknown) => (proxy as any)._dispatchViaModelRouter(makeProxyResponse(), {
     request, requiredParameters: [], requestPolicy, signal: new AbortController().signal,
-    conversationIdentity: null, storedConversation: null, routingConversationKey: null,
+    conversationIdentity: null, storedConversation: null, routingConversationKey: null, storedField: null, storedOwners: [],
   }, chatRouterSelection('a', 5), peers)
   await dispatch(null)
   await dispatch({ allowedPeerIds: [peers[1]!.peerId], allowedModels: ['model-b'] })
@@ -2084,11 +2116,11 @@ function makeBuyerProxyWithPeers(
   now?: () => number,
   routingPreferences?: ModelRoutingPreferences,
   modelRoutingClient?: ModelRoutingClientApi,
-  options: Pick<BuyerProxyConfig, 'referencePrices' | 'maxVideoDownloadBytes' | 'telemetry'> = {},
+  options: Pick<BuyerProxyConfig, 'adaptiveRouting' | 'referencePrices' | 'maxVideoDownloadBytes' | 'telemetry'> = {},
 ): BuyerProxy {
   const proxy = new BuyerProxy({ adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 },
     port: 0,
-    dataDir: '/tmp/antseed-test',
+    dataDir: ownDataDir(),
     modelRoutingClient,
     node: {
       router,
@@ -2164,7 +2196,7 @@ function spyOnDispatch(t: TestContext, proxy: BuyerProxy): unknown[] {
 test('BuyerProxy defaults to the configured 5 min background refresh interval', () => {
   const proxy = new BuyerProxy({ adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 },
     port: 0,
-    dataDir: '/tmp/antseed-test',
+    dataDir: ownDataDir(),
     node: { router: null } as any,
   })
 
@@ -2174,7 +2206,7 @@ test('BuyerProxy defaults to the configured 5 min background refresh interval', 
 test('BuyerProxy accepts a custom background refresh interval', () => {
   const proxy = new BuyerProxy({ adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 },
     port: 0,
-    dataDir: '/tmp/antseed-test',
+    dataDir: ownDataDir(),
     node: { router: null } as any,
     backgroundRefreshIntervalMs: 15_000,
   })
@@ -2185,7 +2217,7 @@ test('BuyerProxy accepts a custom background refresh interval', () => {
 test('BuyerProxy rewrites upstream 413 responses into a clear request size error', () => {
   const proxy = new BuyerProxy({ adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 },
     port: 0,
-    dataDir: '/tmp/antseed-test',
+    dataDir: ownDataDir(),
     node: { router: null } as any,
   })
   const upstream = {
@@ -2361,7 +2393,7 @@ test('sweep control endpoint validates and dispatches sequentially via the runni
   const listeners = new Map<string, (event: unknown) => void>()
   const proxy = new BuyerProxy({ adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 },
     port: 0,
-    dataDir: '/tmp/antseed-test',
+    dataDir: ownDataDir(),
     node: {
       router: null,
       on: (event: string, listener: (event: unknown) => void) => listeners.set(event, listener),
@@ -6559,7 +6591,7 @@ test('route control endpoint sets, persists, and returns the default routed mode
 test('buyer-usage endpoint reports lastActivityAt, null until a request is dispatched', async () => {
   const proxy = new BuyerProxy({ adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 },
     port: 0,
-    dataDir: '/tmp/antseed-test',
+    dataDir: ownDataDir(),
     node: { router: null, getBuyerUsageTotals: () => ({ totalRequests: 0 }) } as any,
   })
 
@@ -7151,7 +7183,7 @@ test('sweepStaleStateTmpFiles: tolerates a missing directory', async () => {
 test('deposits/status reports no watcher until one is attached', async () => {
   const proxy = new BuyerProxy({ adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 },
     port: 0,
-    dataDir: '/tmp/antseed-test',
+    dataDir: ownDataDir(),
     node: { router: null } as any,
   })
 
@@ -7341,7 +7373,7 @@ test('deposits/status reports the recorded watcher-absence reason and payments h
   }
   const proxy = new BuyerProxy({ adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 },
     port: 0,
-    dataDir: '/tmp/antseed-test',
+    dataDir: ownDataDir(),
     node: { router: null, getPaymentsStatus: () => paymentsStatus } as any,
   })
   proxy.setDepositWatcher(null, 'payments-disabled')
@@ -7364,7 +7396,7 @@ test('deposits/status reports the recorded watcher-absence reason and payments h
 test('deposits/watch returns 503 when no watcher is attached', async () => {
   const proxy = new BuyerProxy({ adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 },
     port: 0,
-    dataDir: '/tmp/antseed-test',
+    dataDir: ownDataDir(),
     node: { router: null } as any,
   })
 
@@ -7376,7 +7408,7 @@ test('deposits/watch returns 503 when no watcher is attached', async () => {
 test('deposits/watch promotes and demotes an attached watcher and returns its status', async () => {
   const proxy = new BuyerProxy({ adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 },
     port: 0,
-    dataDir: '/tmp/antseed-test',
+    dataDir: ownDataDir(),
     node: { router: null } as any,
   })
   const calls: string[] = []
@@ -7412,7 +7444,7 @@ test('deposits/watch promotes and demotes an attached watcher and returns its st
 test('getSweepReceipt returns cached relayer receipts case-insensitively', () => {
   const proxy = new BuyerProxy({ adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 },
     port: 0,
-    dataDir: '/tmp/antseed-test',
+    dataDir: ownDataDir(),
     node: { router: null } as any,
   })
   const nonce = '0x' + 'AB'.repeat(32)
@@ -7990,7 +8022,7 @@ test('a seller whose signed response fails verification falls behind; buyer-side
   const clock = makeTestClock()
   const { cheap, pricier } = makeModelSellers()
   const node = Object.assign(new EventEmitter(), { router: permissiveRouter() })
-  const proxy = new BuyerProxy({ adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 }, port: 0, dataDir: '/tmp/antseed-test', node: node as any, now: clock.now, routingPreferences: priceAndTrustPreferences })
+  const proxy = new BuyerProxy({ adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 }, port: 0, dataDir: ownDataDir(), node: node as any, now: clock.now, routingPreferences: priceAndTrustPreferences })
   ;(proxy as any)._getPeers = async () => [cheap, pricier]
   ;(proxy as any)._cacheLastUpdatedAtMs = Date.now()
   const attempts: string[] = []
@@ -9229,7 +9261,7 @@ test('traffic is spread across sellers close in cost, not sent to one', async ()
   let draw = 0
   const proxy = new BuyerProxy({
     adaptiveRouting: { random: () => { draw = (draw + 0.37) % 1; return draw }, explorationRate: 0 },
-    port: 0, dataDir: '/tmp/antseed-test', node: { router: permissiveRouter() } as any, now: clock.now, routingPreferences: priceAndTrustPreferences,
+    port: 0, dataDir: ownDataDir(), node: { router: permissiveRouter() } as any, now: clock.now, routingPreferences: priceAndTrustPreferences,
   })
   ;(proxy as any)._getPeers = async () => peers
   ;(proxy as any)._cacheLastUpdatedAtMs = Date.now()
@@ -9477,7 +9509,7 @@ test('requests of one identified conversation stay on one seller; others spread'
   const { cheap, pricier } = makeModelSellers()
   const proxy = new BuyerProxy({
     adaptiveRouting: { random: Math.random, explorationRate: 0 },
-    port: 0, dataDir: '/tmp/antseed-test', node: { router: permissiveRouter() } as any, now: clock.now, routingPreferences: priceAndTrustPreferences,
+    port: 0, dataDir: ownDataDir(), node: { router: permissiveRouter() } as any, now: clock.now, routingPreferences: priceAndTrustPreferences,
   })
   ;(proxy as any)._getPeers = async () => [cheap, pricier]
   ;(proxy as any)._cacheLastUpdatedAtMs = Date.now()
@@ -9498,12 +9530,828 @@ test('requests of one identified conversation stay on one seller; others spread'
   assert.equal(new Set(served).size, 2, 'different conversations still spread')
 })
 
+const DERIVED_SESSION = /^synthetic-[0-9a-f]{32}$/
+/** A plain SDK client: it names itself by User-Agent only, and no session. */
+const SDK_HEADERS = { 'user-agent': 'OpenAI/Python 1.99.0' }
+
+/** Replaces the seller with one that records the headers each request reaches it with, and answers as `laterTurn` replays it for `conversation.name`. */
+function captureForwardedHeaders(proxy: BuyerProxy, conversation = { name: '' }): Array<{ peerId: string; headers: Record<string, string> }> {
+  const forwarded: Array<{ peerId: string; headers: Record<string, string> }> = []
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+    forwarded.push({ peerId: peer.peerId, headers: { ...request.headers } })
+    const { messages = [] } = JSON.parse(Buffer.from(request.body).toString()) as { messages?: Array<{ role: string }> }
+    return jsonResponse(request.requestId, 200, answer(`${conversation.name} answer ${messages.filter(({ role }) => role === 'assistant').length}`))
+  }
+  return forwarded
+}
+
+test('a conversation from a client that sends no session id reaches the seller under one derived session_id', async () => {
+  const peer = makePeer('c', ['openai'])
+  peer.providerServiceApiProtocols = { openai: { services: { 'kimi-k3': ['openai-chat-completions'] } } }
+  const proxy = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter())
+  const forwarded = captureForwardedHeaders(proxy)
+  const send = async (body: Record<string, unknown>) => {
+    const response = await invokeProxy(proxy, makeProxyRequest({ headers: SDK_HEADERS, body: { model: 'kimi-k3', ...body } }))
+    assert.equal(response.statusCode, 200, response.body)
+    return forwarded.at(-1)?.headers['session_id']
+  }
+  const opening = [{ role: 'system', content: 'You are terse.' }, { role: 'user', content: 'What is 2+2?' }]
+
+  const first = await send({ messages: opening })
+  assert.match(first ?? '', DERIVED_SESSION)
+  assert.equal(await send({ messages: [...opening, { role: 'assistant', content: '4' }, { role: 'user', content: 'And 3+3?' }] }), first)
+  const other = await send({ messages: [{ role: 'system', content: 'You are terse.' }, { role: 'user', content: 'What is 5+5?' }] })
+  assert.match(other ?? '', DERIVED_SESSION)
+  assert.notEqual(other, first)
+  // A client's own key still wins.
+  assert.equal(await send({ messages: opening, prompt_cache_key: 'my-key' }), 'my-key')
+
+  const chats = (proxy as any)._conversations.list() as Array<{ sessionKey: string }>
+  assert.deepEqual(chats.map(chat => chat.sessionKey), ['my-key'], 'conversations without a session id are not tracked chats')
+})
+
+test('a translated request carries the same derived session_id as a native one', async () => {
+  const messagesPeer = makePeer('a', ['anthropic'])
+  messagesPeer.providerServiceApiProtocols = { anthropic: { services: { 'example-model': ['anthropic-messages'] } } }
+  const responsesPeer = makePeer('b', ['openai-responses'])
+  responsesPeer.providerServiceApiProtocols = { 'openai-responses': { services: { 'example-model': ['openai-responses'] } } }
+  const proxy = makeBuyerProxyWithPeers([messagesPeer, responsesPeer], [messagesPeer, responsesPeer], permissiveRouter())
+  const forwarded = captureForwardedHeaders(proxy)
+  const body = { model: 'example-model', max_tokens: 128, system: 'You are terse.', messages: [{ role: 'user', content: 'What is 2+2?' }] }
+  for (const peer of [messagesPeer, responsesPeer]) {
+    await invokeProxy(proxy, makeProxyRequest({ path: '/v1/messages', headers: { ...SDK_HEADERS, 'x-antseed-pin-peer': peer.peerId }, body }))
+  }
+  const native = forwarded.find(entry => entry.peerId === messagesPeer.peerId)?.headers['session_id']
+  const translated = forwarded.find(entry => entry.peerId === responsesPeer.peerId)?.headers['session_id']
+  assert.match(native ?? '', DERIVED_SESSION)
+  assert.equal(translated, native)
+})
+
+test('two buyers never derive the same session_id for one conversation', async () => {
+  const peer = makePeer('c', ['openai'])
+  peer.providerServiceApiProtocols = { openai: { services: { 'kimi-k3': ['openai-chat-completions'] } } }
+  const body = { model: 'kimi-k3', messages: [{ role: 'user', content: 'Refactor the payment service.' }] }
+  const sessionOf = async (proxy: BuyerProxy, headers: Record<string, string>) => {
+    const forwarded = captureForwardedHeaders(proxy)
+    await invokeProxy(proxy, makeProxyRequest({ headers, body }))
+    return forwarded.at(-1)?.headers['session_id']
+  }
+  const one = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter())
+  const two = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter())
+
+  const derivedOne = await sessionOf(one, SDK_HEADERS)
+  const derivedTwo = await sessionOf(two, SDK_HEADERS)
+  assert.match(derivedOne ?? '', DERIVED_SESSION)
+  assert.match(derivedTwo ?? '', DERIVED_SESSION)
+  assert.notEqual(derivedOne, derivedTwo)
+})
+
+test('requests of one conversation with no session id stay on one seller; other conversations spread', async () => {
+  const { proxy, forwarded, send } = makeSpreadingProxy({ random: evenDraws(), explorationRate: 0 })
+  const sellers = () => new Set(forwarded.map(entry => entry.peerId)).size
+  for (let turns = 0; turns < 8; turns += 1) await send({ messages: laterTurn(OPENING, turns) })
+  assert.equal(sellers(), 1, 'every turn on the seller holding the cache')
+
+  forwarded.length = 0
+  for (let n = 0; n < 30; n += 1) await send({ messages: [{ role: 'user', content: `conversation ${n}` }] })
+  assert.equal(sellers(), 2, 'different conversations still spread')
+  assert.deepEqual((proxy as any)._conversations.list(), [])
+})
+
+test('a routed conversation with no session id gets a derived session but gives the router no conversation key', async () => {
+  const { proxy } = makeRankedRoutingFixture([200, 200])
+  const client = (proxy as any)._modelRoutingClient as ModelRoutingClientApi
+  const conversationKeys: Array<string | null> = []
+  const askedWith: Array<string | undefined> = []
+  const select = client.selectRoute!
+  client.selectRoute = (request, available, context) => {
+    conversationKeys.push(context.conversationKey)
+    askedWith.push(request.headers['session_id'])
+    return select(request, available, context)
+  }
+  const forwarded = captureForwardedHeaders(proxy)
+  const opening = [{ role: 'user', content: 'Refactor the payment service.' }]
+  for (const messages of [opening, [...opening, { role: 'assistant', content: 'Done.' }, { role: 'user', content: 'Now the tests.' }]]) {
+    const response = await invokeProxy(proxy, makeProxyRequest({ headers: SDK_HEADERS, body: { model: 'antseed', messages } }))
+    assert.equal(response.statusCode, 200, response.body)
+  }
+  assert.match(forwarded[0]?.headers['session_id'] ?? '', DERIVED_SESSION)
+  assert.equal(forwarded[1]?.headers['session_id'], forwarded[0]?.headers['session_id'])
+  // It is not a chat: unrelated calls with one opening share the key, so it never reuses a router's ranking.
+  assert.deepEqual(conversationKeys, [null, null])
+  assert.deepEqual(askedWith, [undefined, undefined], 'the ranking is asked for without the derived session')
+})
+
+/** Two sellers within the sharing pool, and one far pricier outside it that the buyer has no data on. */
+function makeSpreadingProxy(adaptiveRouting: { random: () => number; explorationRate: number }, sellers?: PeerInfo[]) {
+  const clock = makeTestClock()
+  const { cheap, pricier, extra } = makeModelSellers()
+  const proxy = makeBuyerProxyWithPeers(sellers ?? [cheap, pricier], undefined, permissiveRouter(), clock.now, priceAndTrustPreferences, undefined, { adaptiveRouting })
+  /** Whose answers the sellers give (see `laterTurn`). */
+  const conversation = { name: '' }
+  const forwarded = captureForwardedHeaders(proxy, conversation)
+  const send = (body: Record<string, unknown>, headers: Record<string, string> = SDK_HEADERS) =>
+    invokeProxy(proxy, makeProxyRequest({ headers, body: { model: 'gpt-5', ...body } }))
+  return { proxy, forwarded, send, conversation, clock, cheap, pricier, extra }
+}
+
+test('a chained Responses request or one with its own session_id gets no derived session', async () => {
+  const { forwarded, send } = makeSpreadingProxy({ random: () => 0, explorationRate: 0 })
+  await send({ instructions: 'be brief', input: 'What is 2+2?' })
+  await send({ instructions: 'be brief', previous_response_id: 'resp_1', input: 'And 3+3?' })
+  await send({ input: 'What is 2+2?' }, { ...SDK_HEADERS, session_id: 'client-session' })
+  const [first, chained, named] = forwarded.map(entry => entry.headers['session_id'])
+  assert.match(first ?? '', DERIVED_SESSION)
+  assert.equal(chained, undefined, 'its body holds only the new turn')
+  assert.equal(named, 'client-session', 'a client session_id is kept as sent')
+})
+
+test('a conversation that opens with a title-like prompt or an image keeps one derived session', async () => {
+  const { forwarded, send } = makeSpreadingProxy({ random: () => 0, explorationRate: 0 })
+  const image = { role: 'user', content: [{ type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA' } }] }
+  for (const opening of [{ role: 'user', content: 'Write a short title for my book' }, image]) {
+    forwarded.length = 0
+    await send({ messages: [opening] })
+    await send({ messages: laterTurn([opening]) })
+    assert.match(forwarded[0]?.headers['session_id'] ?? '', DERIVED_SESSION)
+    assert.equal(forwarded[1]?.headers['session_id'], forwarded[0]?.headers['session_id'])
+  }
+})
+
+const OPENING = [{ role: 'user', content: 'Refactor the payment service.' }]
+/** The conversation that opened with `opening`, `turns` answers later. Its `name` tells its answers from another one's. */
+const laterTurn = (opening: unknown[], turns = 1, name = ''): unknown[] => [
+  ...opening,
+  ...Array.from({ length: turns }, (_, n) => [{ role: 'assistant', content: `${name} answer ${n}` }, { role: 'user', content: `turn ${n + 2}` }]).flat(),
+]
+
+test('a conversation with no session id stays on the seller that answered its first turn, also one the buyer probed', async () => {
+  const { cheap, extra } = makeModelSellers()
+  const { forwarded, send } = makeSpreadingProxy({ random: () => 0, explorationRate: 1 }, [cheap, extra])
+  await send({ messages: OPENING })
+  await send({ messages: laterTurn(OPENING, 1) })
+  await send({ messages: laterTurn(OPENING, 2) })
+  assert.deepEqual(forwarded.map(entry => entry.peerId), [extra.peerId, extra.peerId, extra.peerId], 'the probed seller holds the cache')
+  await send({ messages: laterTurn(OPENING, 3) }, { ...SDK_HEADERS, 'x-antseed-prefer-peer': cheap.peerId })
+  assert.equal(forwarded.at(-1)?.peerId, cheap.peerId, 'the client\'s own preference wins')
+})
+
+test('a conversation with no session id stays on its seller through a loop of tool calls alone', async () => {
+  const prompt = { role: 'user', content: 'Fix the failing test.' }
+  const usage = { prompt_tokens: 5, completion_tokens: 1 }
+  const chatCall = (n: number) => ({ role: 'assistant', content: null, tool_calls: [{ id: `call_${n}`, type: 'function', function: { name: 'run', arguments: '{}' } }] })
+  const toolUse = (n: number) => ({ type: 'tool_use', id: `call_${n}`, name: 'run', input: {} })
+  const responses = (type: string, answer: string) => ({
+    path: '/v1/responses', protocol: 'openai-responses' as const,
+    body: (steps: number) => ({ store: false, input: [prompt, ...Array.from({ length: steps }, (_, n) => [{ type, call_id: `call_${n}` }, { type: answer, call_id: `call_${n}`, output: 'ok' }]).flat()] }),
+    answer: (n: number) => ({ id: 'resp_1', object: 'response', status: 'completed', output: [{ type, call_id: `call_${n}` }], usage: { input_tokens: 5, output_tokens: 1, total_tokens: 6 } }),
+  })
+  const loops = {
+    'Chat Completions': {
+      path: '/v1/chat/completions', protocol: 'openai-chat-completions' as const,
+      body: (steps: number) => ({ messages: [prompt, ...Array.from({ length: steps }, (_, n) => [
+        chatCall(n),
+        { role: 'tool', tool_call_id: `call_${n}`, content: 'ok' },
+      ]).flat()] }),
+      answer: (n: number) => ({ choices: [{ message: chatCall(n), finish_reason: 'tool_calls' }], usage }),
+    },
+    'Anthropic Messages': {
+      path: '/v1/messages', protocol: 'anthropic-messages' as const,
+      body: (steps: number) => ({ max_tokens: 100, messages: [prompt, ...Array.from({ length: steps }, (_, n) => [
+        { role: 'assistant', content: [toolUse(n)] },
+        { role: 'user', content: [{ type: 'tool_result', tool_use_id: `call_${n}`, content: 'ok' }] },
+      ]).flat()] }),
+      answer: (n: number) => ({ type: 'message', role: 'assistant', content: [toolUse(n)], stop_reason: 'tool_use', usage: { input_tokens: 5, output_tokens: 1 } }),
+    },
+    function_call: responses('function_call', 'function_call_output'),
+    custom_tool_call: responses('custom_tool_call', 'custom_tool_call_output'),
+    local_shell_call: responses('local_shell_call', 'local_shell_call_output'),
+    computer_call: responses('computer_call', 'computer_call_output'),
+    mcp_approval_request: responses('mcp_approval_request', 'mcp_approval_response'),
+  }
+  for (const [name, { path, protocol, body, answer }] of Object.entries(loops)) {
+    const { cheap, pricier } = makeModelSellers()
+    for (const peer of [cheap, pricier]) peer.providerServiceApiProtocols = { openai: { services: { 'gpt-5': [protocol] } } }
+    // Every draw after the first would pick the other seller.
+    const draws = [0]
+    const { proxy } = makeSpreadingProxy({ random: () => draws.shift() ?? 0.99, explorationRate: 0 }, [cheap, pricier])
+    const served: string[] = []
+    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
+      served.push(peer.peerId)
+      return jsonResponse(request.requestId, 200, answer(served.length - 1))
+    }
+    for (let steps = 0; steps < 4; steps += 1) await invokeProxy(proxy, makeProxyRequest({ path, headers: SDK_HEADERS, body: { model: 'gpt-5', ...body(steps) } }))
+    assert.deepEqual(served, Array(4).fill(cheap.peerId), name)
+  }
+})
+
+test('two conversations with one opening each stay on their own seller, however long the other one grows', async () => {
+  let draw = 0
+  const { forwarded, send, conversation, cheap, pricier } = makeSpreadingProxy({ random: () => draw, explorationRate: 0 })
+  const servedBy = async (name: string, turns: number): Promise<string | undefined> => {
+    conversation.name = name
+    await send({ messages: laterTurn(OPENING, turns, name) })
+    return forwarded.at(-1)?.peerId
+  }
+  assert.equal(await servedBy('a', 0), cheap.peerId)
+  assert.equal(await servedBy('a', 1), cheap.peerId)
+  draw = 0.99
+  assert.equal(await servedBy('b', 0), pricier.peerId)
+  assert.equal(await servedBy('b', 1), pricier.peerId)
+  draw = 0
+  assert.equal(await servedBy('c', 1), cheap.peerId, 'one whose answer nobody gave is routed freely')
+  // From here a turn routed freely goes to the other conversation's seller.
+  const turnOf = async (name: 'a' | 'b', turns: number): Promise<void> => {
+    draw = name === 'a' ? 0.99 : 0
+    assert.equal(await servedBy(name, turns), (name === 'a' ? cheap : pricier).peerId, `${name}, turn ${turns}`)
+  }
+  for (let turns = 2; turns <= 11; turns += 1) {
+    await turnOf('a', turns)
+    await turnOf('b', turns)
+  }
+  for (let turns = 12; turns <= 31; turns += 1) await turnOf('a', turns)
+  await turnOf('b', 12)
+})
+
+const sseEvents = (...events: Array<Record<string, unknown>>): string =>
+  events.map(event => `${typeof event['type'] === 'string' ? `event: ${event['type']}\n` : ''}data: ${JSON.stringify(event)}\n\n`).join('')
+
+/** How each protocol answers with one text, whole and streamed, and the messages list a client sends it back in. */
+const TEXT_ANSWERS: Record<string, {
+  path: string
+  protocol: ServiceApiProtocol
+  json: (text: string) => Record<string, unknown>
+  stream: (text: string) => string
+  turns: (text: string | null) => Record<string, unknown>
+}> = {
+  'Chat Completions': {
+    path: '/v1/chat/completions', protocol: 'openai-chat-completions',
+    json: text => ({ choices: [{ index: 0, message: { role: 'assistant', content: text }, finish_reason: 'stop' }] }),
+    stream: text => `${sseEvents(
+      { choices: [{ index: 0, delta: { role: 'assistant', content: text.slice(0, 4) } }] },
+      { choices: [{ index: 0, delta: { content: text.slice(4) }, finish_reason: 'stop' }] },
+    )}data: [DONE]\n\n`,
+    turns: text => ({ messages: [...OPENING, ...(text === null ? [] : [{ role: 'assistant', content: text }, { role: 'user', content: 'Go on.' }])] }),
+  },
+  'Anthropic Messages': {
+    path: '/v1/messages', protocol: 'anthropic-messages',
+    json: text => ({ type: 'message', role: 'assistant', content: [{ type: 'thinking', thinking: 'Hm.', signature: 's' }, { type: 'text', text }], stop_reason: 'end_turn', usage: { input_tokens: 5, output_tokens: 1 } }),
+    stream: text => sseEvents(
+      { type: 'message_start', message: { type: 'message', role: 'assistant', content: [], usage: { input_tokens: 5, output_tokens: 1 } } },
+      { type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: '' } },
+      { type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: 'Hm.' } },
+      { type: 'content_block_stop', index: 0 },
+      { type: 'content_block_start', index: 1, content_block: { type: 'text', text: '' } },
+      { type: 'content_block_delta', index: 1, delta: { type: 'text_delta', text: text.slice(0, 4) } },
+      { type: 'content_block_delta', index: 1, delta: { type: 'text_delta', text: text.slice(4) } },
+      { type: 'content_block_stop', index: 1 },
+      { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 1 } },
+      { type: 'message_stop' },
+    ),
+    turns: text => ({ max_tokens: 100, messages: [...OPENING, ...(text === null ? [] : [{ role: 'assistant', content: [{ type: 'text', text }] }, { role: 'user', content: 'Go on.' }])] }),
+  },
+  Responses: {
+    path: '/v1/responses', protocol: 'openai-responses',
+    json: text => responsesAnswer('resp_1', text),
+    stream: text => responsesStream('resp_1', text),
+    turns: text => ({ store: false, input: [...OPENING, ...(text === null ? [] : [{ type: 'reasoning', id: 'rs_1', summary: [] }, { role: 'assistant', content: text }, { role: 'user', content: 'Go on.' }])] }),
+  },
+}
+
+function responsesAnswer(id: string, text: string): Record<string, unknown> {
+  return {
+    id, object: 'response', status: 'completed', usage: { input_tokens: 5, output_tokens: 1, total_tokens: 6 },
+    output: [{ type: 'reasoning', id: 'rs_1', summary: [] }, { type: 'message', id: 'msg_1', role: 'assistant', content: [{ type: 'output_text', text, annotations: [] }] }],
+  }
+}
+
+function responsesStream(id: string, text: string): string {
+  const response = responsesAnswer(id, text)
+  const output = response['output'] as unknown[]
+  return sseEvents(
+    { type: 'response.created', response: { ...response, status: 'in_progress', output: [] } },
+    { type: 'response.output_text.delta', output_index: 1, delta: text },
+    ...output.map((item, index) => ({ type: 'response.output_item.done', output_index: index, item })),
+    { type: 'response.completed', response },
+  )
+}
+
+/** Makes the sellers answer with what `reply` gives for each, streamed when the request asks for a stream; returns who served. */
+function answerWith(proxy: BuyerProxy, reply: (peer: PeerInfo, request: SerializedHttpRequest) => { json: Record<string, unknown>; stream: string }): string[] {
+  const served: string[] = []
+  const node = (proxy as any)._node
+  node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+    served.push(peer.peerId)
+    return jsonResponse(request.requestId, 200, reply(peer, request).json)
+  }
+  node.sendRequestStream = async (peer: PeerInfo, request: SerializedHttpRequest, callbacks: RequestStreamCallbacks) => {
+    served.push(peer.peerId)
+    const start = { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: new Uint8Array() }
+    const body = Buffer.from(reply(peer, request).stream)
+    callbacks.onResponseStart?.(start, { streaming: true })
+    // Split inside an event, as the network may.
+    for (const data of [body.subarray(0, 50), body.subarray(50)]) await callbacks.onResponseChunk?.({ requestId: request.requestId, data, done: false })
+    return { ...start, body }
+  }
+  return served
+}
+
+test('two calls with one prompt and different answers each go back to the seller whose answer they send back', async () => {
+  for (const [client, seller] of [...Object.keys(TEXT_ANSWERS).map(name => [name, name]), ['Chat Completions', 'Anthropic Messages']] as Array<[string, string]>) {
+    for (const stream of [false, true]) {
+      const { cheap, pricier } = makeModelSellers(TEXT_ANSWERS[seller]!.protocol)
+      let draw = 0
+      const { proxy } = makeSpreadingProxy({ random: () => draw, explorationRate: 0 }, [cheap, pricier])
+      const textOf = (peerId: string) => peerId === cheap.peerId ? 'It splits the charge.' : 'It retries the charge.'
+      const served = answerWith(proxy, peer => ({ json: TEXT_ANSWERS[seller]!.json(textOf(peer.peerId)), stream: TEXT_ANSWERS[seller]!.stream(textOf(peer.peerId)) }))
+      const { path, turns } = TEXT_ANSWERS[client]!
+      const send = async (text: string | null) => {
+        const response = await invokeProxy(proxy, makeProxyRequest({ path, headers: SDK_HEADERS, body: { model: 'gpt-5', ...(stream ? { stream } : {}), ...turns(text) } }))
+        assert.equal(response.statusCode, 200, response.body)
+      }
+      await send(null)
+      draw = 0.99
+      await send(null)
+      // Each draw would pick the other call's seller.
+      await send(textOf(cheap.peerId))
+      draw = 0
+      await send(textOf(pricier.peerId))
+      // An answer nobody gave is routed freely.
+      await send('Neither of them said this.')
+      const [a, b] = [cheap.peerId, pricier.peerId]
+      assert.deepEqual(served, [a, b, a, b, a], `${client} from a ${seller} seller, ${stream ? 'streamed' : 'whole'}`)
+    }
+  }
+})
+
+test('plain SDK calls through a gateway are derived sessions: no tracked chat, a secret id, and calls that share an opening spread', async () => {
+  const gateway = { ...SDK_HEADERS, 'x-antseed-system-proxy-source': 'public-tunnel' }
+  let draw = 0
+  const { proxy, forwarded, send, conversation, cheap, pricier } = makeSpreadingProxy({ random: () => draw, explorationRate: 0 })
+  await send({ messages: OPENING }, gateway)
+  draw = 0.99
+  conversation.name = 'Another'
+  await send({ messages: OPENING }, gateway)
+  await send({ messages: [...OPENING, { role: 'user', content: 'And be brief.' }] }, gateway)
+  draw = 0
+  await send({ messages: laterTurn(OPENING, 1, 'Another') }, gateway)
+  const [a, b] = [cheap.peerId, pricier.peerId]
+  assert.deepEqual(forwarded.map(entry => entry.peerId), [a, b, b, b], 'the same prompt again is no conversation; a turn that continues one is')
+  assert.deepEqual((proxy as any)._conversations.list(), [])
+  const sessions = new Set(forwarded.map(entry => entry.headers['session_id']))
+  assert.equal(sessions.size, 1)
+  const other = makeSpreadingProxy({ random: () => 0, explorationRate: 0 })
+  await other.send({ messages: OPENING }, gateway)
+  assert.match(other.forwarded[0]?.headers['session_id'] ?? '', DERIVED_SESSION)
+  assert.equal(sessions.has(other.forwarded[0]?.headers['session_id'] ?? ''), false, 'another buyer derives another id')
+
+  // A chat that names its session through the gateway is still a chat.
+  await send({ messages: OPENING }, { ...gateway, 'x-session-id': 'chat-1' })
+  assert.equal(forwarded.at(-1)?.headers['session_id'], 'chat-1')
+  assert.deepEqual(((proxy as any)._conversations.list() as Array<{ sessionKey: string }>).map(chat => chat.sessionKey), ['chat-1'])
+})
+
+test('gateway calls that name their session only by a session_id header each stay a chat on their own seller', async () => {
+  const gateway = (id: string) => ({ ...SDK_HEADERS, 'x-antseed-system-proxy-source': 'public-tunnel', session_id: id })
+  let draw = 0
+  const { proxy, forwarded, send, cheap, pricier } = makeSpreadingProxy({ random: () => draw, explorationRate: 0 })
+  await send({ messages: OPENING }, gateway('chat-x'))
+  const first = forwarded[0]?.peerId
+  await send({ messages: OPENING }, { ...gateway('chat-y'), 'x-antseed-pin-peer': first === cheap.peerId ? pricier.peerId : cheap.peerId })
+  // Both got the same answer; only the name tells them apart.
+  for (draw of [0, 0.99]) {
+    await send({ messages: laterTurn(OPENING) }, gateway('chat-x'))
+    assert.equal(forwarded.at(-1)?.peerId, first)
+  }
+  assert.deepEqual(((proxy as any)._conversations.list() as Array<{ sessionKey: string }>).map(chat => chat.sessionKey).sort(), ['chat-x', 'chat-y'])
+  assert.deepEqual(forwarded.map(entry => entry.headers['session_id']), ['chat-x', 'chat-y', 'chat-x', 'chat-x'])
+})
+
+test('a router is not asked to rank a request that no seller can continue from its stored response', async () => {
+  const { proxy, calls } = makeRankedRoutingFixture([200])
+  const response = await invokeProxy(proxy, makeProxyRequest({ path: '/v1/responses', headers: SDK_HEADERS, body: { model: 'antseed', input: 'Go on.', previous_response_id: 'resp_1' } }))
+  assert.equal(response.statusCode, 400, response.body)
+  assert.equal(JSON.parse(response.body).error.param, 'previous_response_id')
+  assert.deepEqual([calls.routing, calls.requests.length], [0, 0])
+})
+
+test('a stored response no allowed model can continue is refused alike, whichever of the router\'s lists leaves none', async () => {
+  for (const [name, options] of Object.entries({
+    'the allowed models': { allowedModels: [{ provider: 'openai', serviceId: 'model-a' }] },
+    'the models the router lists': { listed: ['model-a'] },
+  }) as Array<[string, { allowedModels?: Array<{ provider: string; serviceId: string }>; listed?: string[] }]>) {
+    for (const [field, value] of [['previous_response_id', 'resp_1'], ['conversation', { id: 'conv_1' }]] as const) {
+      for (const headers of [SDK_HEADERS, { ...SDK_HEADERS, session_id: 'chat-1' }]) {
+        const { proxy, peers, calls, client } = makeRankedRoutingFixture([200])
+        // Only model-b is served through the Responses API.
+        for (const peer of peers) peer.providerServiceApiProtocols!['openai']!.services['model-b'] = ['openai-responses']
+        if (options.listed) client.listModels = async () => options.listed!.map(id => ({ id }))
+        setRouter(proxy, { ...(proxy as any)._defaultRouter, ...(options.allowedModels ? { allowedModels: options.allowedModels } : {}) })
+        const response = await invokeProxy(proxy, makeProxyRequest({ path: '/v1/responses', headers, body: { model: 'antseed', input: 'Go on.', [field]: value } }))
+        const { error } = JSON.parse(response.body)
+        assert.deepEqual([response.statusCode, error.code, error.param], [400, 'unsupported_parameter', field], name)
+        assert.deepEqual([calls.routing, calls.requests.length], [0, 0])
+        // A request that carries its whole conversation keeps the router's own answer.
+        const whole = await invokeProxy(proxy, makeProxyRequest({ path: '/v1/responses', headers, body: { model: 'antseed', input: 'Go on.' } }))
+        assert.equal(whole.statusCode, 200, whole.body)
+      }
+    }
+  }
+})
+
+test('a router ranks only the seller that stored the response a request names, and nothing when that one is gone', async () => {
+  type Send = (body: Record<string, unknown>, headers?: Record<string, string>) => Promise<unknown>
+  const cases: Array<[string, (peers: PeerInfo[], node: { findPeer?: () => Promise<PeerInfo | undefined> }, send: Send) => unknown, number]> = [
+    ['one of two that gave that id', (peers, _node, send) => send({ model: 'model-a', input: 'Hi' }, { 'x-antseed-pin-peer': peers[1]!.peerId }), 400],
+    ['there', () => {}, 200],
+    ['offline', peers => { peers.splice(0, 1) }, 400],
+    ['missed by the peer list', (peers, node) => { const [seller] = peers.splice(0, 1); node.findPeer = async () => seller }, 200],
+    ['without its provider', peers => {
+      const seller = peers[0]!
+      seller.providers = ['other']
+      seller.providerPricing = { other: seller.providerPricing!['openai']! }
+      seller.providerServiceApiProtocols = { other: seller.providerServiceApiProtocols!['openai']! }
+    }, 400],
+  ]
+  for (const [name, change, status] of cases) {
+    const { proxy, peers, calls, client } = makeRankedRoutingFixture([])
+    const [owner, other] = peers as [PeerInfo, PeerInfo]
+    for (const peer of peers) for (const model of ['model-a', 'model-b']) peer.providerServiceApiProtocols!['openai']!.services[model] = ['openai-responses']
+    const ranked: string[][] = []
+    client.selectRoute = async (_request, _peers, context) => {
+      calls.routing += 1
+      ranked.push([...new Set(context.candidates!.map(candidate => candidate.peerId!))])
+      const routes = [{ serviceId: 'model-b', peerId: other.peerId }, { serviceId: 'model-a' }]
+      return context.acceptRecommendations(routes) ? routes : null
+    }
+    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+      calls.requests.push({ peer, request })
+      return jsonResponse(request.requestId, 200, responsesAnswer('resp_1', 'Done.'))
+    }
+    const send = (body: Record<string, unknown>, headers: Record<string, string> = {}) =>
+      invokeProxy(proxy, makeProxyRequest({ path: '/v1/responses', headers: { ...SDK_HEADERS, ...headers }, body }))
+    assert.equal((await send({ model: 'model-a', input: 'Hi' }, { 'x-antseed-pin-peer': owner.peerId })).statusCode, 200)
+    await change(peers, (proxy as any)._node, send)
+    const before = calls.requests.length
+    const response = await send({ model: 'antseed', input: 'Go on.', previous_response_id: 'resp_1' })
+    assert.equal(response.statusCode, status, `${name}: ${response.body}`)
+    if (status === 200) {
+      assert.deepEqual([ranked, calls.requests.map(call => call.peer.peerId)], [[[owner.peerId]], [owner.peerId, owner.peerId]])
+    } else {
+      assert.equal(JSON.parse(response.body).error.code, 'previous_response_not_found')
+      assert.deepEqual([calls.routing, calls.requests.length], [0, before], name)
+    }
+  }
+})
+
+test('a router whose pick stored the response but dropped the model tries its next pick, then the whole conversation is asked for', async () => {
+  const owner = 'a'.repeat(40)
+  const router = makeRoutingPeer('d')
+  const named = `${router.peerId}@alpha-route`
+  const pin = { 'x-antseed-pin-peer': owner }
+  const [exactA, exactB, anyA, anyB] = [{ serviceId: 'model-a', peerId: owner }, { serviceId: 'model-b', peerId: owner }, { serviceId: 'model-a' }, { serviceId: 'model-b' }]
+  const lost = [404, 'model_not_found'] as const
+  const down = [500, 'server_error'] as const
+  const wholeAsked = [400, 'previous_response_not_found']
+  const cases: Array<{ name: string; picks: RouteRecommendation[]; fails: Record<string, readonly [number, string]>; answer: unknown[]; asked: string[]; model?: string; headers?: Record<string, string>; setting?: string }> = [
+    { name: 'its seller named', picks: [exactA], fails: { 'model-a': lost }, answer: wholeAsked, asked: ['model-a'] },
+    { name: 'refused by the seller itself', picks: [exactA], fails: { 'model-a': [400, 'model_not_found'] }, answer: wholeAsked, asked: ['model-a'] },
+    { name: 'only the model named', picks: [anyA], fails: { 'model-a': lost }, answer: wholeAsked, asked: ['model-a'] },
+    { name: 'the router named', model: named, picks: [exactA], fails: { 'model-a': lost }, answer: wholeAsked, asked: ['model-a'] },
+    { name: 'the next pick', picks: [exactA, exactB], fails: { 'model-a': lost }, answer: [200, undefined], asked: ['model-a', 'model-b'] },
+    { name: 'the next pick, only models named', picks: [anyA, anyB], fails: { 'model-a': lost }, answer: [200, undefined], asked: ['model-a', 'model-b'] },
+    { name: 'no pick left', picks: [exactA, anyB], fails: { 'model-a': lost, 'model-b': lost }, answer: wholeAsked, asked: ['model-a', 'model-b'] },
+    // Any other failure is the seller's own answer, and a refusal of the request ends it as before.
+    { name: 'the next pick fails', picks: [exactA, exactB], fails: { 'model-a': lost, 'model-b': down }, answer: [...down], asked: ['model-a', 'model-b'] },
+    { name: 'another refusal', picks: [exactA, exactB], fails: { 'model-a': [400, 'invalid_request'] }, answer: [400, 'invalid_request'], asked: ['model-a'] },
+    // So is the answer of a seller the client or the buyer's settings pin.
+    { name: 'pinned', model: named, headers: pin, picks: [exactA, exactB], fails: { 'model-a': lost }, answer: [...lost], asked: ['model-a'] },
+    { name: 'pinned, only the model named', model: named, headers: pin, picks: [anyA, anyB], fails: { 'model-a': lost }, answer: [...lost], asked: ['model-a'] },
+    { name: 'pinned by the buyer', model: named, setting: owner, picks: [exactA, exactB], fails: { 'model-a': lost }, answer: [...lost], asked: ['model-a'] },
+  ]
+  for (const { name, picks, fails, answer, asked, model = 'antseed', headers = {}, setting } of cases) {
+    const { proxy, peers, client } = makeRankedRoutingFixture([])
+    for (const peer of peers) for (const service of ['model-a', 'model-b']) peer.providerServiceApiProtocols!['openai']!.services[service] = ['openai-responses']
+    peers.push(router)
+    client.selectRoute = async (_request, _peers, context) => context.acceptRecommendations(picks) ? picks : null
+    const sent: Array<[peerId: string, model: string]> = []
+    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+      const body = JSON.parse(Buffer.from(request.body).toString()) as { model: string; previous_response_id?: string }
+      if (!body.previous_response_id) return jsonResponse(request.requestId, 200, responsesAnswer('resp_1', 'Done.'))
+      sent.push([peer.peerId, body.model])
+      const failure = fails[body.model]
+      return failure
+        ? jsonResponse(request.requestId, failure[0], { error: { type: 'invalid_request_error', code: failure[1], message: 'no' } })
+        : jsonResponse(request.requestId, 200, responsesAnswer('resp_2', 'Done.'))
+    }
+    const send = (body: Record<string, unknown>, more: Record<string, string>) =>
+      invokeProxy(proxy, makeProxyRequest({ path: '/v1/responses', headers: { ...SDK_HEADERS, ...more }, body }))
+    assert.equal((await send({ model: 'model-a', input: 'Hi' }, pin)).statusCode, 200)
+    if (setting) (proxy as any)._pinnedPeer = setting
+    const response = await send({ model, input: 'Go on.', previous_response_id: 'resp_1' }, headers)
+    assert.deepEqual([response.statusCode, JSON.parse(response.body).error?.code], answer, `${name}: ${response.body}`)
+    assert.deepEqual(sent, asked.map((service) => [owner, service]), name)
+    if (answer === wholeAsked) assert.doesNotMatch(response.body, /pinned/i, name)
+  }
+})
+
+test('a router\'s later pick that dropped the model hides no other failure of the seller that stored the response', async () => {
+  const owner = 'a'.repeat(40)
+  const router = makeRoutingPeer('d')
+  const busy = { statusCode: 429, code: 'rate_limit_exceeded', headers: { 'retry-after': '120' } }
+  const down = { statusCode: 500, code: 'server_error', headers: {} }
+  const lost = { statusCode: 404, code: 'model_not_found', headers: {} }
+  for (const model of ['antseed', `${router.peerId}@alpha-route`]) {
+    // Whether each pick names the seller.
+    for (const named of [[true, true], [false, false], [true, false], [false, true]]) {
+      for (const [failures, kept] of [[[down, lost], 0], [[busy, lost], 0], [[lost, down], 1], [[lost, busy], 1]] as const) {
+        const { proxy, peers, client } = makeRankedRoutingFixture([])
+        for (const peer of peers) for (const service of ['model-a', 'model-b']) peer.providerServiceApiProtocols!['openai']!.services[service] = ['openai-responses']
+        peers.push(router)
+        const picks = ['model-a', 'model-b'].map((serviceId, index) => ({ serviceId, ...(named[index] ? { peerId: owner } : {}) }))
+        client.selectRoute = async (_request, _peers, context) => context.acceptRecommendations(picks) ? picks : null
+        const sent: string[] = []
+        ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: SerializedHttpRequest) => {
+          const body = JSON.parse(Buffer.from(request.body).toString()) as { model: string; previous_response_id?: string }
+          if (!body.previous_response_id) return jsonResponse(request.requestId, 200, responsesAnswer('resp_1', 'Done.'))
+          sent.push(body.model)
+          const { statusCode, code, headers } = failures[body.model === 'model-a' ? 0 : 1]
+          const failed = jsonResponse(request.requestId, statusCode, { error: { type: 'invalid_request_error', code, message: 'no' } })
+          return { ...failed, headers: { ...failed.headers, ...headers } }
+        }
+        const send = (body: Record<string, unknown>, headers: Record<string, string>) =>
+          invokeProxy(proxy, makeProxyRequest({ path: '/v1/responses', headers: { ...SDK_HEADERS, ...headers }, body }))
+        assert.equal((await send({ model: 'model-a', input: 'Hi' }, { 'x-antseed-pin-peer': owner })).statusCode, 200)
+        const response = await send({ model, input: 'Go on.', previous_response_id: 'resp_1' }, {})
+        const label = `${model === 'antseed' ? 'default' : 'named'} router, sellers named ${named}, ${failures.map(({ statusCode }) => statusCode)}`
+        const { statusCode, code, headers } = failures[kept]
+        assert.deepEqual([response.statusCode, JSON.parse(response.body).error.code, response.headers['retry-after'], sent], [statusCode, code, (headers as Record<string, string>)['retry-after'], ['model-a', 'model-b']], label)
+        // The pick it came from, and how its seller was chosen when the pick left that to the buyer.
+        assert.deepEqual([response.headers[ROUTER_RANK_HEADER], response.headers[ROUTE_SELECTION_HEADER] !== undefined], [`${kept + 1}`, !named[kept]], label)
+      }
+    }
+  }
+})
+
+test('a choice index that is no number leaves the seller\'s answer as it is', async () => {
+  const index = { toString: null, valueOf: null }
+  const { cheap, pricier } = makeModelSellers('openai-chat-completions')
+  const { proxy } = makeSpreadingProxy({ random: () => 0, explorationRate: 0 }, [cheap, pricier])
+  const json = { choices: [{ index, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }] }
+  const chunks = `${sseEvents({ choices: [{ index, delta: { content: 'ok' }, finish_reason: 'stop' }] })}data: [DONE]\n\n`
+  const served = answerWith(proxy, () => ({ json, stream: chunks }))
+  for (const pin of [{}, { 'x-antseed-pin-peer': cheap.peerId }] as Array<Record<string, string>>) {
+    for (const stream of [false, true]) {
+      const response = await invokeProxy(proxy, makeProxyRequest({ headers: { ...SDK_HEADERS, ...pin }, body: { model: 'gpt-5', messages: OPENING, ...(stream ? { stream } : {}) } }))
+      assert.equal(response.statusCode, 200, response.body)
+      if (stream) assert.equal(response.body, chunks)
+      else assert.deepEqual(JSON.parse(response.body), json)
+    }
+  }
+  assert.deepEqual(served, Array(4).fill(cheap.peerId))
+})
+
+test('a chained Responses request goes back to the seller that stored the response it names', async () => {
+  for (const stream of [false, true]) {
+    const { cheap, pricier } = makeModelSellers('openai-responses')
+    let draw = 0
+    let id = ''
+    const { proxy } = makeSpreadingProxy({ random: () => draw, explorationRate: 0 }, [cheap, pricier])
+    ;(proxy as any)._mayUseBuyerIdentity = () => true
+    ;(proxy as any)._resolveBuyerIdentity = async (name: string | undefined) => name ?? null
+    const served = answerWith(proxy, () => ({ json: responsesAnswer(id, 'Done.'), stream: responsesStream(id, 'Done.') }))
+    /** Sends a turn that `drawn` would get if it were routed freely, and says who served it. */
+    const send = async (drawn: PeerInfo, next: string, body: Record<string, unknown>, headers: Record<string, string> = {}) => {
+      draw = drawn === cheap ? 0 : 0.99
+      id = next
+      const response = await invokeProxy(proxy, makeProxyRequest({ path: '/v1/responses', headers: { ...SDK_HEADERS, ...headers }, body: { model: 'gpt-5', ...(stream ? { stream } : {}), ...body } }))
+      assert.equal(response.statusCode, 200, response.body)
+      return served.at(-1) === cheap.peerId ? 'cheap' : 'pricier'
+    }
+    assert.equal(await send(cheap, 'resp_a1', { input: 'Refactor the payment service.' }), 'cheap')
+    assert.equal(await send(pricier, 'resp_b1', { input: 'Refactor the payment service.' }), 'pricier')
+    assert.equal(await send(pricier, 'resp_a2', { input: 'Go on.', previous_response_id: 'resp_a1' }), 'cheap')
+    assert.equal(await send(cheap, 'resp_b2', { input: 'Go on.', previous_response_id: 'resp_b1' }), 'pricier')
+    assert.equal(await send(pricier, 'resp_a3', { input: 'Go on.', previous_response_id: 'resp_a2' }), 'cheap', 'the chain goes on')
+    assert.equal(await send(pricier, 'resp_a4', { input: [{ type: 'function_call_output', call_id: 'call_1', output: 'ok' }], previous_response_id: 'resp_a1' }), 'cheap', 'an earlier response, with no user message')
+    assert.equal(await send(pricier, 'resp_x', { input: 'Go on.', previous_response_id: 'resp_unknown' }), 'pricier', 'an unknown response is routed freely')
+    assert.equal(await send(pricier, 'resp_x', { input: 'Go on.', previous_response_id: 'resp_a1' }, { 'x-antseed-buyer-identity': 'team-a' }), 'pricier', 'another wallet\'s response is not its own')
+    await send(cheap, 'resp_unstored', { input: 'Say hello', store: false })
+    assert.equal(await send(pricier, 'resp_x', { input: 'Go on.', previous_response_id: 'resp_unstored' }), 'pricier', 'a response nobody stored is routed freely')
+  }
+})
+
+test('a turn that sends back an answer two sellers gave to the same request is routed freely', async () => {
+  for (const [next, name] of [[0, 'a draw for the first'], [0.99, 'a draw for the second']] as const) {
+    let draw = 0
+    const { forwarded, send, cheap, pricier } = makeSpreadingProxy({ random: () => draw, explorationRate: 0 })
+    await send({ messages: OPENING })
+    draw = 0.99
+    await send({ messages: OPENING })
+    draw = next
+    await send({ messages: laterTurn(OPENING) })
+    assert.deepEqual(forwarded.map(entry => entry.peerId), [cheap.peerId, pricier.peerId, next ? pricier.peerId : cheap.peerId], name)
+  }
+})
+
+test('a turn sent again, or with only user messages added, is routed freely, not to the seller of the shared opening', async () => {
+  for (const again of [[], [{ role: 'user', content: 'And be brief.' }]]) {
+    let draw = 0
+    const { forwarded, send, conversation, cheap, pricier } = makeSpreadingProxy({ random: () => draw, explorationRate: 0 })
+    await send({ messages: OPENING })
+    await send({ messages: laterTurn(OPENING, 1) })
+    // A free draw goes to the other seller, and the next turn stays there.
+    draw = 0.99
+    conversation.name = 'Another'
+    const retry = [...laterTurn(OPENING, 1), ...again]
+    await send({ messages: retry })
+    draw = 0
+    await send({ messages: [...retry, { role: 'assistant', content: 'Another answer 1' }, { role: 'user', content: 'turn 3' }] })
+    const [a, b] = [cheap.peerId, pricier.peerId]
+    assert.deepEqual(forwarded.map(entry => entry.peerId), [a, a, b, b], again.length ? 'one more user message' : 'the same turn')
+  }
+})
+
+test('a turn sent again after a failover does not go back to the seller of the opening', async () => {
+  let draw = 0
+  const { proxy, forwarded, send, clock, cheap, pricier } = makeSpreadingProxy({ random: () => draw, explorationRate: 0 })
+  const answerFrom = (proxy as any)._node.sendRequest
+  let cheapFails = false
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
+    const ok = await answerFrom(peer, request)
+    return cheapFails && peer.peerId === cheap.peerId ? jsonResponse(request.requestId, 503, { error: { message: 'down' } }) : ok
+  }
+  await send({ messages: OPENING })
+  cheapFails = true
+  await send({ messages: laterTurn(OPENING) })
+  cheapFails = false
+  clock.advance(60 * 60_000)
+  draw = 0.99
+  await send({ messages: laterTurn(OPENING) })
+  draw = 0
+  await send({ messages: laterTurn(OPENING, 2) })
+  const [a, b] = [cheap.peerId, pricier.peerId]
+  assert.deepEqual(forwarded.map(entry => entry.peerId), [a, a, b, b, b])
+})
+
+/** Draws that go round evenly, the same on every run. */
+function evenDraws(): () => number {
+  let draw = 0
+  return () => { draw = (draw + 0.37) % 1; return draw }
+}
+
+/** The 30 calls `run` sends are shared between two sellers, not kept on one. */
+async function assertSpreads(name: string, run: (send: (messages: unknown[]) => Promise<unknown>) => Promise<unknown>): Promise<void> {
+  const { forwarded, send, cheap } = makeSpreadingProxy({ random: evenDraws(), explorationRate: 0 })
+  await run(messages => send({ messages }))
+  const onCheap = forwarded.filter(entry => entry.peerId === cheap.peerId).length
+  assert.equal(forwarded.length, 30, name)
+  assert.ok(onCheap >= 8 && onCheap <= 22, `${name}: ${onCheap} of ${forwarded.length} on one seller`)
+}
+
+test('calls that only add user messages to an answered prompt keep spreading over sellers', async () => {
+  const user = (content: string) => ({ role: 'user', content })
+  await assertSpreads('the prompt alone, then one document each at once', async (send) => {
+    await send(OPENING)
+    await Promise.all(Array.from({ length: 29 }, (_, n) => send([...OPENING, user(`document ${n}`)])))
+  })
+  await assertSpreads('one more document each time', async (send) => {
+    for (let n = 0; n < 30; n += 1) await send([...OPENING, ...Array.from({ length: n }, (_, k) => user(`document ${k}`))])
+  })
+})
+
+test('a conversation with no session id is routed freely once it changes model or provider: its seller has no cache there', async () => {
+  const seller = (seed: string, prices: Record<string, Record<string, number>>): PeerInfo => {
+    const peer = makePeer(seed, Object.keys(prices))
+    peer.reputationScore = 80
+    const services = (models: Record<string, number>) => Object.fromEntries(Object.entries(models).map(([model, usd]) => [model, { inputUsdPerMillion: usd, outputUsdPerMillion: usd }]))
+    peer.providerPricing = Object.fromEntries(Object.entries(prices).map(([provider, models]) => [provider, { defaults: { inputUsdPerMillion: 20, outputUsdPerMillion: 20 }, services: services(models) }]))
+    peer.providerServiceApiProtocols = Object.fromEntries(Object.entries(prices).map(([provider, models]) => [provider, {
+      services: Object.fromEntries(Object.keys(models).map(model => [model, ['openai-chat-completions' as const]])),
+    }]))
+    return peer
+  }
+  // The first is cheaper on gpt-5 through openai, the second on everything else.
+  const first = seller('a', { openai: { 'gpt-5': 1, 'kimi-k3': 10 }, other: { 'gpt-5': 10 } })
+  const second = seller('b', { openai: { 'gpt-5': 10, 'kimi-k3': 1 }, other: { 'gpt-5': 1 } })
+  for (const [name, body, headers, expected] of [
+    ['the same model and provider', {}, {}, first],
+    ['another model', { model: 'kimi-k3' }, {}, second],
+    ['another provider', {}, { 'x-antseed-provider': 'other' }, second],
+  ] as const) {
+    const { forwarded, send } = makeSpreadingProxy({ random: () => 0, explorationRate: 0 }, [first, second])
+    await send({ messages: OPENING }, { ...SDK_HEADERS, 'x-antseed-provider': 'openai' })
+    await send({ messages: laterTurn(OPENING), ...body }, { ...SDK_HEADERS, 'x-antseed-provider': 'openai', ...headers })
+    assert.deepEqual(forwarded.map(entry => entry.peerId), [first.peerId, expected.peerId], name)
+  }
+})
+
+test('separate calls that share an opening keep spreading over sellers', async () => {
+  const instruction = { role: 'user', content: 'Summarize the document.' }
+  const batches: Record<string, (n: number) => unknown[]> = {
+    'the same prompt': () => [instruction],
+    'one instruction, then a document': n => [instruction, { role: 'user', content: `document ${n}` }],
+    'the same examples, then a document': n => [instruction, { role: 'assistant', content: 'An example.' }, { role: 'user', content: `document ${n}` }],
+    'one more example each time, then a document': n => [
+      ...Array.from({ length: n + 1 }, (_, k) => [k === 0 ? instruction : { role: 'user', content: `example ${k}` }, { role: 'assistant', content: `label ${k}` }]).flat(),
+      { role: 'user', content: `document ${n}` },
+    ],
+  }
+  for (const [name, messages] of Object.entries(batches)) {
+    await assertSpreads(name, async (send) => {
+      for (let n = 0; n < 30; n += 1) await send(messages(n))
+    })
+  }
+})
+
+test('a conversation with no session id follows a failover, but not a seller that answered with an error', async () => {
+  const { proxy, forwarded, send, clock, cheap, pricier } = makeSpreadingProxy({ random: () => 0, explorationRate: 0 })
+  const answerFrom = (proxy as any)._node.sendRequest
+  const statuses = new Map<string, number>()
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string; headers: Record<string, string> }) => {
+    const ok = await answerFrom(peer, request)
+    const status = statuses.get(peer.peerId)
+    return status ? jsonResponse(request.requestId, status, { error: { type: 'invalid_request_error', message: 'refused' } }) : ok
+  }
+
+  statuses.set(cheap.peerId, 503)
+  assert.equal((await send({ messages: OPENING })).statusCode, 200)
+  statuses.clear()
+  await send({ messages: laterTurn(OPENING, 1) })
+  assert.deepEqual(forwarded.map(entry => entry.peerId), [cheap.peerId, pricier.peerId, pricier.peerId])
+
+  statuses.set(pricier.peerId, 503)
+  statuses.set(cheap.peerId, 400)
+  assert.equal((await send({ messages: laterTurn(OPENING, 2) })).statusCode, 400)
+  assert.equal(forwarded.at(-1)?.peerId, cheap.peerId)
+  statuses.clear()
+  clock.advance(60 * 60_000)
+  await send({ messages: laterTurn(OPENING, 2) })
+  assert.equal(forwarded.at(-1)?.peerId, pricier.peerId)
+})
+
+test('a conversation with no session id leaves its seller while that seller is at its concurrency limit; named chats and a client preference do not', async () => {
+  const { cheap, pricier } = makeModelSellers()
+  cheap.maxConcurrency = 1
+  const { proxy, forwarded, send } = makeSpreadingProxy({ random: () => 0, explorationRate: 0 }, [cheap, pricier])
+  const chat = { ...SDK_HEADERS, 'x-session-id': 'chat-1' }
+  await send({ messages: OPENING })
+  await send({ messages: OPENING }, chat)
+  assert.deepEqual(forwarded.map(entry => entry.peerId), [cheap.peerId, cheap.peerId])
+
+  // Another request holds the seller's only slot.
+  const answerFrom = (proxy as any)._node.sendRequest
+  let freeSlot = () => {}
+  const slotFreed = new Promise<void>(resolve => { freeSlot = resolve })
+  let taken = () => {}
+  const slotTaken = new Promise<void>(resolve => { taken = resolve })
+  ;(proxy as any)._node.sendRequest = async (...args: unknown[]) => {
+    ;(proxy as any)._node.sendRequest = answerFrom
+    taken()
+    await slotFreed
+    return answerFrom(...args)
+  }
+  const other = send({ messages: [{ role: 'user', content: 'Another call.' }] }, { ...SDK_HEADERS, 'x-antseed-pin-peer': cheap.peerId })
+  await slotTaken
+  forwarded.length = 0
+  await send({ messages: laterTurn(OPENING) }, chat)
+  await send({ messages: laterTurn(OPENING) }, { ...SDK_HEADERS, 'x-antseed-prefer-peer': cheap.peerId })
+  await send({ messages: laterTurn(OPENING, 2) })
+  assert.deepEqual(forwarded.map(entry => entry.peerId), [cheap.peerId, cheap.peerId, pricier.peerId])
+  freeSlot()
+  await other
+})
+
+test('a conversation with no session id stays on the seller a pinned turn went to', async () => {
+  const { forwarded, send, cheap, pricier } = makeSpreadingProxy({ random: () => 0, explorationRate: 0 })
+  await send({ messages: OPENING })
+  await send({ messages: laterTurn(OPENING, 1) }, { ...SDK_HEADERS, 'x-antseed-pin-peer': pricier.peerId })
+  await send({ messages: laterTurn(OPENING, 2) })
+  assert.deepEqual(forwarded.map(entry => entry.peerId), [cheap.peerId, pricier.peerId, pricier.peerId])
+})
+
+test('a request nested too deep to derive a session from is still sent, without one', async () => {
+  const { proxy } = makeSpreadingProxy({ random: () => 0, explorationRate: 0 })
+  const sessions: Array<string | undefined> = []
+  ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: { requestId: string; headers: Record<string, string> }) => {
+    sessions.push(request.headers['session_id'])
+    return jsonResponse(request.requestId, 200, { ...answer(), usage: { prompt_tokens: 5, completion_tokens: 1, total_tokens: 6 } })
+  }
+  const depth = 20_000
+  const part = `{"type":"custom","value":${'['.repeat(depth)}${']'.repeat(depth)}}`
+  const response = await invokeProxy(proxy, makeProxyRequest({
+    headers: SDK_HEADERS, rawBody: `{"model":"gpt-5","messages":[{"role":"user","content":[${part}]}]}`,
+  }))
+  assert.equal(response.statusCode, 200, response.body)
+  assert.deepEqual(sessions, [undefined])
+})
+
 test('spreading stays on sellers with an open channel instead of reserving on new ones', async () => {
   const clock = makeTestClock()
   const { cheap, pricier } = makeModelSellers()
   const proxy = new BuyerProxy({
     adaptiveRouting: { random: Math.random },
-    port: 0, dataDir: '/tmp/antseed-test',
+    port: 0, dataDir: ownDataDir(),
     node: { router: permissiveRouter(), getActiveBuyerChannels: () => [{ peerId: pricier.peerId }] } as any,
     now: clock.now, routingPreferences: priceAndTrustPreferences,
   })
@@ -9528,7 +10376,7 @@ test('listing models reads the open channels once, not once per model', async ()
   }
   let reads = 0
   const proxy = new BuyerProxy({
-    port: 0, dataDir: '/tmp/antseed-test',
+    port: 0, dataDir: ownDataDir(),
     node: { router: permissiveRouter(), getActiveBuyerChannels: () => { reads += 1; return [{ peerId: pricier.peerId }] } } as any,
     routingPreferences: priceAndTrustPreferences,
   })
@@ -9725,7 +10573,7 @@ test('a seller drawn to share traffic but asked to retry later leaves the draw t
   const proxy = new BuyerProxy({
     // The draw always takes the pool's first seller: the best one with an open channel.
     adaptiveRouting: { random: () => 0, explorationRate: 0, spreadTolerance: 100 },
-    port: 0, dataDir: '/tmp/antseed-test',
+    port: 0, dataDir: ownDataDir(),
     node: { router: permissiveRouter(), getActiveBuyerChannels: () => [{ peerId: middle.peerId }, { peerId: pricier.peerId }] } as any,
     now: clock.now, routingPreferences: priceAndTrustPreferences,
   })

@@ -1,15 +1,15 @@
 import { timingSafeEqual } from 'node:crypto'
 import * as http from 'node:http'
 import type { AddressInfo } from 'node:net'
-import { nativeVideoAcceptance, nativeVideoRoute, type NativeVideoRoute } from '@antseed/api-adapter'
+import { nativeVideoAcceptance, nativeVideoRoute, parseJsonObject, type NativeVideoRoute } from '@antseed/api-adapter'
 import { ANTSEED_BUYER_FAULT_ERROR_CODE, ANTSEED_REQUIRE_TEE_HEADER, ANTSEED_SPENDING_AUTH_HEADER, DEFAULT_BUYER_IDENTITY, VIDEO_JOB_HOLD_CODES, VIDEO_JOB_RETIRED_HEADER, VIDEO_PRICE_HEADER } from '@antseed/node'
-import { FREE_ONLY_ROUTING_CAPABILITY, SPEND_ATTRIBUTION_HEADER, VIDEO_BUDGET_CAPABILITY } from '../proxy/spend-attribution.js'
+import { FREE_ONLY_ROUTING_CAPABILITY, GATEWAY_KEY_SCOPE_CAPABILITY, SPEND_ATTRIBUTION_HEADER, VIDEO_BUDGET_CAPABILITY } from '../proxy/spend-attribution.js'
 import { decodeServedSelection, ROUTE_SELECTION_HEADER, type ServedSelection } from '../proxy/route-selection.js'
 import { coveredByFreeAllowance, ROUTER_PEER_ID_HEADER, ROUTER_RANK_HEADER, ROUTER_SERVICE_HEADER } from '../proxy/telemetry.js'
-import { BUYER_IDENTITY_HEADER, MAX_VIDEO_COST_HEADER } from '../proxy/request-utils.js'
+import { BUYER_IDENTITY_HEADER, MAX_VIDEO_COST_HEADER, SYSTEM_PROXY_SOURCE_HEADER, UNNAMED_CLIENT_SOURCE } from '../proxy/request-utils.js'
 import { EXCLUDE_VIDEO_MODELS_HEADER, FREE_ONLY_PRICE_CAPS, GATEWAY_CONTROL_HEADER, ROUTING_POLICY_HEADER, encodePolicyHeader, isFreeOnlyPolicy, meaningfulPolicy, narrowPolicy, policyAllowsModel, requestedPolicy, withoutPriceCaps, type RoutingPolicy } from '../routing-policy/policy.js'
 import { effectiveKeyLimits, newRequestTag, videoJobKey, type AdmitOptions, type GatewayAccounting, type KeyContext } from './accounting.js'
-import { probeBuyerCapability } from './buyer-capability-probe.js'
+import { probeBuyerCapabilities, type BoundBuyer } from './buyer-capability-probe.js'
 import { withDeadlineFallback } from '../deadline.js'
 import { errorMessage } from './errors.js'
 import { isClientCredentialHeader } from '../proxy/credential-headers.js'
@@ -43,6 +43,9 @@ import { TOPUP_RETRY_AFTER_SECS, type TopupSettler } from './topup-settlement.js
 import type { ApiKeyRecord, GatewayStore, PresetRecord, RequestError, RequestRouter } from './store.js'
 import { GATEWAY_SHUTDOWN_DRAIN_MS } from '../shutdown-timeouts.js'
 import { observeResponseInterruption, readStreamErrorTrailer } from '../http/stream-interruption.js'
+import { extractConversationIdentity, isCompletionRequestPath, isJsonRequest, isSessionHeader, type ConversationIdentity } from '../proxy/conversation-identity.js'
+import { storedReference } from '../proxy/stored-reference.js'
+import { encodeKeyScope, GATEWAY_KEY_SCOPE_HEADER } from '../routing-policy/key-scope.js'
 import { streamFingerprint, type ResumableStream, type StreamResumeStore } from './stream-resume.js'
 import type { RetailPriceMap } from '@antseed/node/retail-prices'
 
@@ -113,6 +116,7 @@ const TOPUP_PATH = '/v1/key/topup'
 const KEY_REWARDS_PATH = '/v1/key/rewards'
 const KEY_SAVINGS_PATH = '/v1/key/savings'
 const MODELS_PATH = '/v1/models'
+const RESPONSES_PATH = '/v1/responses'
 /** `GET /v1/models/<id>`: one model of the catalog, logged and policed as `/v1/models`. */
 const MODEL_DETAIL_PREFIX = `${MODELS_PATH}/`
 
@@ -129,7 +133,7 @@ const ALLOWED_ROUTES: ReadonlyArray<{ method: string; prefix: string; paid: bool
   { method: 'POST', prefix: '/v1/messages', paid: true },
   { method: 'POST', prefix: '/v1/messages/count_tokens', paid: false },
   { method: 'POST', prefix: '/v1/chat/completions', paid: true },
-  { method: 'POST', prefix: '/v1/responses', paid: true },
+  { method: 'POST', prefix: RESPONSES_PATH, paid: true },
   { method: 'POST', prefix: '/v1/images/generations', paid: true },
   { method: 'POST', prefix: '/v1/images/edits', paid: true },
   // Decision models (SystemOne): JSON with a `model`, answered like any model request.
@@ -182,6 +186,8 @@ interface ForwardedRequest {
   remainingUsdc: number | null
   /** Single-socket keep-alive agent already verified to belong to a capable buyer for this request. */
   buyerAgent?: http.Agent
+  /** Tells the buyer which key the request came with (`GATEWAY_KEY_SCOPE_HEADER`); null for a buyer that didn't confirm it takes it. */
+  keyScope: string | null
   /** Identifies a retry of this request (`streamFingerprint`); null when its stream is not kept for one. */
   resumeKey: string | null
 }
@@ -507,9 +513,14 @@ export class GatewayServer {
     // A client that lost its connection mid-stream sends the same request again: replay the
     // retained answer before probing the buyer or running admission, since replay starts no new work.
     const streamResume = this._options.streamResume ?? null
-    const resumeKey = streamResume && route.paid && !video && method === 'POST'
-      ? streamFingerprint(key.id, method, route.path, generationRequirements(req.headers, policy.headers), body)
-      : null
+    const conversation = route.paid && isCompletionRequestPath(route.prefix)
+    let resumeKey: string | null = null
+    if (streamResume && route.paid && !video && method === 'POST') {
+      const headers = forwardedHeaderText(req.headers)
+      const source = tunnelRequestSource(req.headers)
+      const chat = conversation ? requestChat(headers, source, parsed) : null
+      resumeKey = streamFingerprint(key.id, method, route.path, generationRequirements(headers, source, policy.headers, chat), body)
+    }
     const resumed = resumeKey ? streamResume!.claim(resumeKey) : null
     if (resumed) {
       this._log(`gateway resumed a dropped stream for its retry: key=${key.id} tag=${resumed.tag}`)
@@ -523,23 +534,26 @@ export class GatewayServer {
       && !committedVideoRetrieve
       && isFreeOnlyPolicy(policy.policy)
       && ROUTING_POLICY_HEADER in policy.headers
-    let buyerAgent: http.Agent | null = null
+    let bound: BoundBuyer | null = null
     if (needsFreeOnlyBuyer) {
-      const bound = await this._bindCapableBuyerForResponse(res, FREE_ONLY_ROUTING_CAPABILITY)
-      if (bound === 'client-closed') return
-      buyerAgent = bound
-      if (!buyerAgent && (policy.explicitFreeOnly || !route.paid)) {
+      const buyer = this._options.buyerHasCapability ? await this._bindBuyer(res) : null
+      if (buyer === 'client-closed') return
+      if (buyer && buyer !== 'unreachable') {
+        if (buyer.capabilities.includes(FREE_ONLY_ROUTING_CAPABILITY)) bound = buyer
+        else buyer.agent.destroy()
+      }
+      if (!bound && (policy.explicitFreeOnly || !route.paid)) {
         this._sendFreeOnlyUpgradeRequired(res)
         return
       }
     }
     let handedOff = false
     try {
-      const skipBudgetAdmission = route.paid && !video && buyerAgent !== null
+      const skipBudgetAdmission = route.paid && !video && bound !== null
       const needsBudgetAdmission = route.paid && !skipBudgetAdmission
       const admission = await this._admit(res, needsBudgetAdmission, key, context, { videoCreate: video?.action === 'create', ...(videoJob ? { videoJob } : {}) })
       if (!admission) return
-      if (needsFreeOnlyBuyer && !buyerAgent) {
+      if (needsFreeOnlyBuyer && !bound) {
         // A $0 spend limit was raised while probing an unverified buyer; refuse rather than
         // forwarding stale free-only headers to a buyer that has not proven it enforces them.
         this._options.accounting.cancelAdmission(admission.tag)
@@ -547,6 +561,27 @@ export class GatewayServer {
         return
       }
       const { tag } = admission
+      const { controlSecret } = this._options
+      let keyScope: string | null = null
+      // Clients pick their session ids, and upstreams their response ids: two keys can have the same one.
+      // An older buyer makes a chat even of a call that names none, by its first messages. And an
+      // upstream uses anything it stored, whichever key of the gateway names it.
+      if (conversation && (controlSecret || (route.prefix === RESPONSES_PATH && storedReference(parsed)))) {
+        const buyer = bound ?? await this._bindBuyerOnceBack(res)
+        if (buyer === 'client-closed' || buyer === 'unreachable') {
+          this._options.accounting.cancelAdmission(tag)
+          if (buyer === 'unreachable') sendError(res, 502, 'api_error', 'buyer_unavailable', 'Antseed buyer proxy is unavailable')
+          return
+        }
+        bound = buyer
+        if (controlSecret && buyer?.capabilities.includes(GATEWAY_KEY_SCOPE_CAPABILITY)) keyScope = encodeKeyScope(controlSecret, key.id)
+        else {
+          this._options.accounting.cancelAdmission(tag)
+          sendError(res, 503, 'api_error', 'chat_isolation_unavailable',
+            "The buyer did not confirm that it keeps the chats and stored responses of this gateway's API keys apart; upgrade it to the gateway's version, and run both with the same data dir so they share the control secret")
+          return
+        }
+      }
 
       const request: ForwardedRequest = {
         tag,
@@ -564,7 +599,8 @@ export class GatewayServer {
         hideVideoModels: route.prefix === MODELS_PATH && policy.hasZeroBudget,
         video,
         remainingUsdc: admission.remainingUsdc,
-        ...(buyerAgent ? { buyerAgent } : {}),
+        ...(bound ? { buyerAgent: bound.agent } : {}),
+        keyScope,
         resumeKey,
       }
       try {
@@ -590,7 +626,7 @@ export class GatewayServer {
       handedOff = true
       this._forward(req, res, request)
     } finally {
-      if (!handedOff) buyerAgent?.destroy()
+      if (!handedOff) bound?.agent.destroy()
     }
   }
 
@@ -769,31 +805,39 @@ export class GatewayServer {
     return this._options.buyerHasCapability(capability)
   }
 
-  /** Binds one live keep-alive connection to a buyer advertising `capability`, tied to `res`'s lifecycle. */
-  private async _bindCapableBuyerForResponse(res: http.ServerResponse, capability: string): Promise<http.Agent | null | 'client-closed'> {
+  /** Binds one live keep-alive connection to the buyer and what it announces, tied to `res`'s lifecycle; null when it announces nothing. */
+  private async _bindBuyer(res: http.ServerResponse): Promise<BoundBuyer | null | 'unreachable' | 'client-closed'> {
     if (res.destroyed || res.writableEnded) return 'client-closed'
-    if (!this._options.buyerHasCapability) return null
     const probeAbort = new AbortController()
     const onClientClose = (): void => {
       if (!res.writableFinished) probeAbort.abort()
     }
     res.once('close', onClientClose)
-    let agent: http.Agent | null = null
+    let buyer: BoundBuyer | null | 'unreachable' = null
     try {
-      agent = await probeBuyerCapability({
+      buyer = await probeBuyerCapabilities({
         port: this._options.buyerPort,
         controlSecret: this._options.controlSecret,
-        capability,
         signal: probeAbort.signal,
       })
     } finally {
       res.removeListener('close', onClientClose)
     }
     if (probeAbort.signal.aborted || res.destroyed || res.writableEnded) {
-      agent?.destroy()
+      if (buyer && buyer !== 'unreachable') buyer.agent.destroy()
       return 'client-closed'
     }
-    return agent
+    return buyer
+  }
+
+  /** `_bindBuyer`, waiting for a buyer that is restarting as a forwarded request does. */
+  private async _bindBuyerOnceBack(res: http.ServerResponse): Promise<BoundBuyer | null | 'unreachable' | 'client-closed'> {
+    const since = Date.now()
+    for (;;) {
+      const buyer = await this._bindBuyer(res)
+      if (buyer !== 'unreachable' || !this._holdForBuyer(since)) return buyer
+      await new Promise((resolve) => setTimeout(resolve, BUYER_RETRY_INTERVAL_MS))
+    }
   }
 
   private _sendFreeOnlyUpgradeRequired(res: http.ServerResponse): void {
@@ -1008,8 +1052,9 @@ export class GatewayServer {
       headers.host = `127.0.0.1:${buyerPort}`
       headers.connection = 'close'
       headers['content-length'] = String(body.length)
-      headers['x-antseed-system-proxy-source'] = tunnelRequestSource(req.headers)
+      headers[SYSTEM_PROXY_SOURCE_HEADER] = tunnelRequestSource(req.headers)
       headers[SPEND_ATTRIBUTION_HEADER] = tag
+      if (request.keyScope) headers[GATEWAY_KEY_SCOPE_HEADER] = request.keyScope
       // The buyer prices the video and refuses one that costs more than the key has left.
       if (request.video?.action === 'create' && request.remainingUsdc !== null) {
         headers[MAX_VIDEO_COST_HEADER] = String(Math.max(0, Math.floor(request.remainingUsdc)))
@@ -1598,15 +1643,11 @@ function sendBodyTooLarge(res: http.ServerResponse): void {
   sendError(res, 413, 'invalid_request_error', 'request_too_large', `Request bodies are limited to ${MAX_BODY_BYTES / 1024 / 1024} MiB`)
 }
 
-/** A JSON object body, or null (empty, not JSON, not an object). */
+/** A JSON object body, read with the buyer's own parser, or null (empty, not JSON, not an object). */
 function parseJsonBody(body: Buffer, contentType: string | undefined): Record<string, unknown> | null {
   if (body.length === 0) return null
-  if (contentType && !contentType.includes('json')) return null
-  try {
-    return jsonObject(JSON.parse(body.toString('utf8')))
-  } catch {
-    return null
-  }
+  if (contentType && !contentType.toLowerCase().includes('json')) return null
+  return parseJsonObject(body)
 }
 
 /** What a gateway key holder is told when the workspace wallet cannot pay a seller. */
@@ -1762,6 +1803,7 @@ const STRIPPED_HEADERS = new Set([
   ROUTING_POLICY_HEADER,
   EXCLUDE_VIDEO_MODELS_HEADER,
   GATEWAY_CONTROL_HEADER,
+  GATEWAY_KEY_SCOPE_HEADER,
   GATEWAY_INTERNAL_KEY_HEADER,
   END_USER_HEADER,
   ANTSEED_REQUIRE_TEE_HEADER,
@@ -1788,24 +1830,40 @@ function forwardedHeaders(incoming: http.IncomingHttpHeaders): http.OutgoingHttp
   return headers
 }
 
+/** `forwardedHeaders` as text; a header sent several times is one list. */
+function forwardedHeaderText(incoming: http.IncomingHttpHeaders): Record<string, string> {
+  const headers: Record<string, string> = {}
+  for (const [name, value] of Object.entries(forwardedHeaders(incoming))) {
+    if (value !== undefined) headers[name.toLowerCase()] = Array.isArray(value) ? value.join(', ') : String(value)
+  }
+  return headers
+}
+
 /**
  * What decides which seller generates a request and how, besides its body: the
- * effective routing policy sent to the buyer, and the forwarded headers that
- * pick a seller or shape the answer (`x-antseed-*`, such as a pinned peer or a
- * TEE requirement, and `anthropic-*`). A retry only takes over a dropped stream
- * generated under the same ones. Headers a client changes between attempts
- * (ids, retry counts) are not among them.
+ * effective routing policy sent to the buyer, the forwarded headers that pick
+ * a seller or shape the answer (`x-antseed-*`, such as a pinned peer or a TEE
+ * requirement, and `anthropic-*`), the media type its body is read as, the
+ * client's session headers, and the `chat` they make, whose route the buyer
+ * follows. A retry only takes over a dropped stream generated under the same
+ * ones. Headers a client changes between attempts (request ids, retry counts)
+ * are not among them.
  */
-function generationRequirements(incoming: http.IncomingHttpHeaders, policyHeaders: Record<string, string>): string[] {
-  const requirements: string[] = []
+function generationRequirements(headers: Record<string, string>, source: string, policyHeaders: Record<string, string>, chat: ConversationIdentity | null): string[] {
+  // Of several session headers the first one counts, and the list below is matched in any order.
+  const mediaType = (headers['content-type'] ?? '').split(';')[0]!.trim().toLowerCase()
+  const requirements = [`source:${source}`, `type:${mediaType}`, `chat:${JSON.stringify(chat && [chat.tool, chat.sessionKey, chat.parentSessionKey])}`]
   const policy = policyHeaders[ROUTING_POLICY_HEADER]
   if (policy) requirements.push(`policy:${policy}`)
-  for (const [name, value] of Object.entries(forwardedHeaders(incoming))) {
-    const normalized = name.toLowerCase()
-    if (value === undefined || (!normalized.startsWith('x-antseed-') && !normalized.startsWith('anthropic-'))) continue
-    requirements.push(`${normalized}:${Array.isArray(value) ? value.join(',') : String(value)}`)
+  for (const [name, value] of Object.entries(headers)) {
+    if (name.startsWith('x-antseed-') || name.startsWith('anthropic-') || isSessionHeader(name)) requirements.push(`${name}:${value}`)
   }
   return requirements
+}
+
+/** The chat the buyer will take a request with these forwarded headers for, read as it reads it; null when it names none. */
+function requestChat(headers: Record<string, string>, source: string, parsed: Record<string, unknown> | null): ConversationIdentity | null {
+  return extractConversationIdentity({ ...headers, [SYSTEM_PROXY_SOURCE_HEADER]: source }, isJsonRequest(headers) ? parsed : null)
 }
 
 function truncateContent(body: Buffer): string {
@@ -1827,7 +1885,7 @@ function tunnelRequestSource(headers: http.IncomingHttpHeaders): string {
 
   const userAgent = firstHeader(headers['user-agent']).trim()
   const product = normalizeSource(userAgent.split(/[/\s]/, 1)[0] ?? '')
-  return product.startsWith('cursor') ? 'cursor' : 'public-tunnel'
+  return product.startsWith('cursor') ? 'cursor' : UNNAMED_CLIENT_SOURCE
 }
 
 function isLoopback(address: string | undefined): boolean {

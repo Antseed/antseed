@@ -11,11 +11,12 @@
  */
 import { chatResponseFailure, isStreamError, isStreamErrorType, parseJsonObject, SseLineScanner } from '@antseed/api-adapter'
 import type { FinishReason } from '../telemetry/buyer.js'
+import { LongReplyReader, topLevelResponse } from './top-level-json.js'
 
 type Json = Record<string, unknown>
 
 /** Non-streamed bodies longer than this are not read: they count as answers. A stream is read whatever its length. */
-const MAX_INSPECTED_ANSWER_BYTES = 4 * 1024 * 1024
+export const MAX_INSPECTED_ANSWER_BYTES = 4 * 1024 * 1024
 
 /** The most characters one SSE event's data is buffered to; longer single events fail open (or use their `event:` name). */
 const MAX_SSE_EVENT_CHARS = 4 * 1024 * 1024
@@ -39,7 +40,7 @@ const CLIENT_TOOL_CALL_TYPES = new Set([
   'apply_patch_call',
 ])
 
-function asObject(value: unknown): Json | null {
+export function asObject(value: unknown): Json | null {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Json : null
 }
 
@@ -288,7 +289,7 @@ function finishReasonOfEvent(event: Json): FinishReason | null {
   return null
 }
 
-function isSseContentType(contentType: string | undefined): boolean {
+export function isSseContentType(contentType: string | undefined): boolean {
   return (contentType ?? '').toLowerCase().includes('text/event-stream')
 }
 
@@ -438,14 +439,22 @@ export class SseStreamTracker {
   private dataLineCount = 0
   /** Their text, joined. */
   private readonly data = new BoundedText()
+  /** Reads that text once it is too long to buffer. */
+  private longData: LongReplyReader | null = null
   /** The current `data:` line after the first, while it is read on its own. */
   private readonly line = new BoundedText()
   private readingLine = false
   /** Set once the event has a second line. */
   private lines: LineReading | null = null
 
-  constructor(contentType: string | undefined) {
+  /** `onEvent` gets each complete event it could parse, with its type. Of one too long to buffer it gets what `LongReplyReader` keeps, or the type its `event:` line gives it, if any. */
+  constructor(contentType: string | undefined, private readonly onEvent?: AnswerListener['readEvent']) {
     this.sse = isSseContentType(contentType)
+  }
+
+  /** Whether the stream has reported a failure so far. */
+  get reportedError(): boolean {
+    return this.hasError
   }
 
   feed(chunk: Uint8Array): void {
@@ -466,6 +475,7 @@ export class SseStreamTracker {
     this.finishCurrentDataLine(false)
     this.consumePendingEvent(name, false)
     this.data.reset()
+    this.longData = null
     this.line.reset()
     this.lines = null
     const all = new AnswerContent()
@@ -528,10 +538,21 @@ export class SseStreamTracker {
         if (room > 0 && i < end) this.eventName += detachSlice(text, i, Math.min(end, i + room))
         return
       }
-      this.data.append(text, i, end)
+      this.appendData(text, i, end)
       if (this.readingLine) this.line.append(text, i, end)
       return
     }
+  }
+
+  private appendData(source: string, start = 0, end = source.length): void {
+    const { text, overflowed } = this.data
+    this.data.append(source, start, end)
+    if (!this.data.overflowed) return
+    if (!overflowed) {
+      this.longData = new LongReplyReader()
+      this.longData.push(text)
+    }
+    this.longData?.push(source.slice(start, end))
   }
 
   private startField(): void {
@@ -552,7 +573,7 @@ export class SseStreamTracker {
         }
         this.readFirstLine(this.data)
       }
-      if (this.dataLineCount > 0) this.data.append('\n')
+      if (this.dataLineCount > 0) this.appendData('\n')
       this.dataLineCount += 1
       this.readingLine = this.lines !== null
     } else if (this.fieldName === 'event') {
@@ -592,6 +613,7 @@ export class SseStreamTracker {
     this.readingLine = false
     this.lines = null
     this.data.reset()
+    this.longData = null
     this.line.reset()
   }
 
@@ -629,7 +651,9 @@ export class SseStreamTracker {
       return
     }
     if (pending?.kind === 'overflow') {
-      if (closed) this.dispatchOverflow(name)
+      const event = typedEvent(this.longData?.finish() ?? {}, name)
+      if (isStreamError(event)) this.hasError = true
+      if (closed) this.dispatchOverflow(event, name)
       else this.loose.answered = true
     }
   }
@@ -705,6 +729,7 @@ export class SseStreamTracker {
   /** One parsed event of the stream. */
   private feedEvent(data: Json, eventName: string): void {
     const event = typedEvent(data, eventName)
+    this.onEvent?.(event)
     this.sawEvent = true
     if (typeof event['type'] === 'string' && ANTHROPIC_STREAM_EVENTS.has(event['type'])) this.anthropicStream = true
     this.content.feed(event)
@@ -719,15 +744,18 @@ export class SseStreamTracker {
   }
 
   /**
-   * A complete single event larger than `MAX_SSE_EVENT_CHARS`: judged by its
-   * SSE `event:` name when known, otherwise fails open so an unreadable event
-   * never falsely blames its seller.
+   * A complete single event larger than `MAX_SSE_EVENT_CHARS`, of which `event`
+   * holds what `LongReplyReader` keeps: a failure by its type or its name.
+   * Otherwise judged by its SSE `event:` name when known, or else it fails open
+   * so an unreadable event never falsely blames its seller.
    */
-  private dispatchOverflow(eventName: string): void {
-    if (isStreamErrorType(eventName)) {
+  private dispatchOverflow(event: Json, eventName: string): void {
+    this.onEvent?.(event, true)
+    const failure = [event['type'], eventName].find(isStreamErrorType)
+    if (failure) {
       this.hasError = true
       this.sawEvent = true
-      if (eventName === 'response.failed') {
+      if (failure === 'response.failed') {
         this.content.recognised = true
         this.ended = true
       }
@@ -774,23 +802,40 @@ function typedEvent(data: Json, eventName: string): Json {
   return type === null ? data : { ...data, type }
 }
 
+/** Is given what a whole body holds as it is read, so nothing has to read it again. */
+export interface AnswerListener {
+  /** One event of a body that is a stream (`SseStreamTracker`'s `onEvent`); `tooLong` when only what `LongReplyReader` keeps of it was read, if that. */
+  readEvent(event: Json, tooLong?: boolean): void
+  /** A body that is one JSON object. Of one longer than is read, only a Responses reply is given, without its answer (`topLevelResponse`). */
+  readJson(body: Json): void
+}
+
+/** How much of a buffered stream is decoded at a time. */
+const STREAM_SLICE_BYTES = 64 * 1024
+
 /** One whole body read as a stream. */
-export function summarizeStreamBody(contentType: string | undefined, body: Uint8Array): SseStreamSummary {
-  const tracker = new SseStreamTracker(contentType)
-  tracker.feed(body)
+export function summarizeStreamBody(contentType: string | undefined, body: Uint8Array, listener?: AnswerListener | null): SseStreamSummary {
+  const tracker = new SseStreamTracker(contentType, listener?.readEvent)
+  for (let at = 0; at < body.length; at += STREAM_SLICE_BYTES) tracker.feed(body.subarray(at, at + STREAM_SLICE_BYTES))
   return tracker.finish()
 }
 
-/** Whether an answer is empty (`SseStreamSummary.isEmpty`), whether it positively answered, and why it ended. */
-type AnswerReading = Pick<SseStreamSummary, 'isEmpty' | 'hasAnswer' | 'finishReason'> & { chatFailed?: boolean }
+/** Whether an answer is empty (`SseStreamSummary.isEmpty`), whether it positively answered, why it ended, and whether it is a stream that reports an error. */
+type AnswerReading = Pick<SseStreamSummary, 'hasError' | 'isEmpty' | 'hasAnswer' | 'finishReason'> & { chatFailed?: boolean }
+
+const UNREAD: AnswerReading = { hasError: false, isEmpty: false, hasAnswer: false, finishReason: 'unknown' }
 
 /** One whole JSON body. One that is not a JSON object, or is longer than is read, counts as an answer that does not say why it ended. */
-function readJsonBody(body: Uint8Array, checkChat = false): AnswerReading {
-  const parsed = body.length > MAX_INSPECTED_ANSWER_BYTES ? null : parseJsonObject(body)
-  if (!parsed) return { isEmpty: false, hasAnswer: false, finishReason: 'unknown' }
+function readJsonBody(body: Uint8Array, listener?: AnswerListener | null, checkChat = false): AnswerReading {
+  const tooLong = body.length > MAX_INSPECTED_ANSWER_BYTES
+  if (tooLong && !listener) return UNREAD
+  const parsed = tooLong ? topLevelResponse(body) : parseJsonObject(body)
+  if (parsed) listener?.readJson(parsed)
+  if (tooLong || !parsed) return UNREAD
   const content = new AnswerContent()
   content.feed(parsed)
   return {
+    hasError: false,
     isEmpty: content.empty,
     hasAnswer: content.answered,
     finishReason: finishReasonOfEvent(parsed) ?? 'unknown',
@@ -798,18 +843,14 @@ function readJsonBody(body: Uint8Array, checkChat = false): AnswerReading {
   }
 }
 
-/** One whole body: a stream is read as one whatever its length, any other body as JSON. */
-export function readAnswerBody(contentType: string | undefined, body: Uint8Array, checkChat = false): AnswerReading {
-  return isSseContentType(contentType) ? summarizeStreamBody(contentType, body) : readJsonBody(body, checkChat)
-}
-
 /**
- * True when a 2xx inference response carried no text, no refusal and no tool call. A
- * response cut off at the output cap is not judged: the request's own
- * max_tokens may have caused it.
+ * One whole body: a stream is read as one whatever its length, any other body
+ * as JSON. A 2xx inference response is empty when it carried no text, no
+ * refusal and no tool call. One cut off at the output cap is not judged: the
+ * request's own max_tokens may have caused it.
  */
-export function isEmptyAnswer(contentType: string | undefined, body: Uint8Array): boolean {
-  return readAnswerBody(contentType, body).isEmpty
+export function readAnswerBody(contentType: string | undefined, body: Uint8Array, listener?: AnswerListener | null, checkChat = false): AnswerReading {
+  return isSseContentType(contentType) ? summarizeStreamBody(contentType, body, listener) : readJsonBody(body, listener, checkChat)
 }
 
 /**
@@ -817,18 +858,18 @@ export function isEmptyAnswer(contentType: string | undefined, body: Uint8Array)
  * `contentType`. One that was no SSE stream (sent as another type, or with no
  * content type and no SSE event in it) may be one whole JSON body, which an
  * upstream sends when it does not stream: whether it is empty and why it
- * ended are then read from `body` as from any JSON body.
+ * ended are then read from `body` as from any JSON body, and `listener` is
+ * given it. A stream's events it got as they came.
  */
 export function summarizeStreamedReply(
   contentType: string | undefined,
   summary: SseStreamSummary,
   body: { byteLength: number; read: () => Uint8Array },
+  listener?: AnswerListener | null,
 ): SseStreamSummary {
   const stream = contentType ? isSseContentType(contentType) : summary.streamState !== 'no_events'
   if (stream) return summary
-  const whole = body.byteLength > MAX_INSPECTED_ANSWER_BYTES
-    ? { isEmpty: false, hasAnswer: false, finishReason: 'unknown' as const }
-    : readJsonBody(body.read())
+  const whole = body.byteLength > MAX_INSPECTED_ANSWER_BYTES && !listener ? UNREAD : readJsonBody(body.read(), listener)
   return {
     ...summary,
     isEmpty: summary.isEmpty || whole.isEmpty,

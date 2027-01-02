@@ -320,6 +320,8 @@ export const SYSTEM_ROUTED_MODEL_HEADER = 'x-antseed-system-routed'
     traffic is attributed to the Connected App profile that captured it,
     rather than to a generic SDK User-Agent. Stripped before dispatch. */
 export const SYSTEM_PROXY_SOURCE_HEADER = 'x-antseed-system-proxy-source'
+/** The source a gateway sends for a call whose client it can't name. */
+export const UNNAMED_CLIENT_SOURCE = 'public-tunnel'
 
 /** Names the stored buyer identity (wallet) that pays for a request; absent
     means the default identity. Local to the buyer — stripped before dispatch. */

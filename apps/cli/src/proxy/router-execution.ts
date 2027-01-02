@@ -65,7 +65,7 @@ export function eligibleRouterCandidates(
   requiredParameters: readonly string[],
   preferences: ModelRoutingPreferences | null,
   allowsPeer: (request: SerializedHttpRequest, peer: PeerInfo) => boolean,
-  options: { preferFreeRoutes?: boolean } = {},
+  options: { preferFreeRoutes?: boolean; nativeOnly?: boolean } = {},
 ): ExecutionCandidate[] {
   const protocol = detectRequestServiceApiProtocol(request)
   const explicitProvider = getExplicitProviderOverride(request)
@@ -91,7 +91,7 @@ export function eligibleRouterCandidates(
     const peer = peerById.get(offer.peerId)
     if (!peer || offer.type !== 'text' || (explicitProvider && offer.provider !== explicitProvider)) continue
     if (offer.inputUsdPerMillion === undefined || offer.outputUsdPerMillion === undefined) continue
-    const plan = resolvePeerRoutePlan(peer, protocol, offer.serviceId, offer.provider, { preferFreeRoutes, requiredParameters })
+    const plan = resolvePeerRoutePlan(peer, protocol, offer.serviceId, offer.provider, { preferFreeRoutes, requiredParameters, nativeOnly: options.nativeOnly })
     if (!plan?.serviceId || findMissingRouteParameters(peer, plan, plan.serviceId, requiredParameters).length) continue
     const selectedRaw = plan.serviceId === offer.serviceId
       ? offer
@@ -158,19 +158,22 @@ export function resolveRouterRecommendations(routes: readonly RouteRecommendatio
 }
 
 /**
- * Turn one recommendation into an ordinary inference request: set the model, and pin
- * the seller/provider when the router chose them. The normal dispatch path does the rest.
+ * Turn `request` into the ordinary inference request of one recommendation: set the model, and pin
+ * the seller/provider when the router chose them. `pinnedPeerId`, the seller the caller pinned, stays
+ * pinned when the router chose none, and no other is ever asked. The normal dispatch path does the rest.
  */
-export function requestForRecommendation(request: SerializedHttpRequest, route: RouteRecommendation, requestId: string): SerializedHttpRequest {
+export function requestForRecommendation(request: SerializedHttpRequest, route: RouteRecommendation, pinnedPeerId: string | null): SerializedHttpRequest {
+  if (pinnedPeerId && route.peerId && route.peerId !== pinnedPeerId) throw new Error('The router recommended another seller than the pinned one')
   const rewritten = overrideRoutedModelInBody(request.body, request.headers, route.serviceId)
   if (!rewritten.overridden) throw new Error('Could not apply router recommendation')
   const headers = { ...rewritten.headers }
   delete headers['x-antseed-pin-peer']
   delete headers['x-antseed-prefer-peer']
-  if (route.peerId) headers['x-antseed-pin-peer'] = route.peerId
+  const peerId = route.peerId ?? pinnedPeerId
+  if (peerId) headers['x-antseed-pin-peer'] = peerId
   // Keep the caller's provider restriction unless the router named an exact provider.
   if (route.provider) headers['x-antseed-provider'] = route.provider
-  return { ...request, requestId, body: rewritten.body, headers }
+  return { ...request, body: rewritten.body, headers }
 }
 
 /**

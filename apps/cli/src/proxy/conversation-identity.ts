@@ -1,6 +1,9 @@
 import { parseJsonObject } from '@antseed/api-adapter'
-import { createHash } from 'node:crypto'
-import { SYSTEM_PROXY_SOURCE_HEADER } from './request-utils.js'
+import { canonicalJsonStringify } from '@antseed/fingerprints'
+import { createHash, createHmac } from 'node:crypto'
+import { Answer } from './model-answer.js'
+import { SYSTEM_PROXY_SOURCE_HEADER, UNNAMED_CLIENT_SOURCE } from './request-utils.js'
+import { storedContinuation } from './stored-reference.js'
 
 /**
  * Per-chat identity extraction for the buyer proxy.
@@ -15,6 +18,8 @@ import { SYSTEM_PROXY_SOURCE_HEADER } from './request-utils.js'
  *                   is stable across resume/fork, so it wins.
  *   - OpenCode      headers `x-session-id` / `x-session-affinity`, and
  *                   `x-parent-session-id` on subagent sessions.
+ *   - Any client    header `session_id`, read only when nothing above names
+ *                   the session.
  *
  * Not every thread a tool opens is a chat — housekeeping (titling,
  * summarizing) runs in threads of its own. Those declare themselves; see
@@ -34,6 +39,8 @@ export type ConversationIdentity = {
   tool: string
   /** Stable per-conversation key as sent by the tool. */
   sessionKey: string
+  /** False when the tool named no session, and the key is made from the conversation's opening messages. */
+  namedByClient: boolean
   /** Parent session for subagent traffic (OpenCode), when advertised. */
   parentSessionKey: string | null
   /** False when the tool declares this thread as its own housekeeping rather
@@ -105,6 +112,8 @@ export function isCompletionRequestPath(path: string): boolean {
     || clean.endsWith('/responses')
 }
 
+const TOOL_SESSION_HEADER = /^x-(.+)-session-id$/
+
 /**
  * Tools that stamp `x-<tool>-session-id` (e.g. Claude Code's
  * `x-claude-code-session-id`) are identified generically from the header
@@ -113,7 +122,7 @@ export function isCompletionRequestPath(path: string): boolean {
  */
 function toolSessionHeader(headers: Record<string, string>): { tool: string; sessionKey: string } | null {
   for (const name of Object.keys(headers)) {
-    const match = /^x-(.+)-session-id$/.exec(name.toLowerCase())
+    const match = TOOL_SESSION_HEADER.exec(name.toLowerCase())
     const tool = match?.[1] ?? ''
     if (!tool || tool === 'parent') continue
     const value = headers[name]
@@ -160,8 +169,7 @@ function systemProxySource(headers: Record<string, string>): string {
   return slugifyTool(getHeader(headers, SYSTEM_PROXY_SOURCE_HEADER))
 }
 
-function detectTool(headers: Record<string, string>): string {
-  const originator = slugifyTool(getHeader(headers, 'originator'))
+function detectTool(headers: Record<string, string>, originator: string): string {
   if (originator) return originator
   const userAgent = getHeader(headers, 'user-agent').trim()
   const product = userAgent.split(/[/\s]/, 1)[0] ?? ''
@@ -219,14 +227,53 @@ function syntheticSessionKeyFromBody(body: Record<string, unknown> | null): stri
   return ''
 }
 
+/** The client tool a request's headers tell of, and the session in the tool's own header when it sent one. */
+function resolveClientTool(headers: Record<string, string>): { tool: string; namesClient: boolean; sessionKey: string | undefined } {
+  const named = toolSessionHeader(headers)
+  const source = systemProxySource(headers)
+  const originator = slugifyTool(getHeader(headers, 'originator'))
+  const detectedTool = named?.tool || detectTool(headers, originator)
+  // Older tunnel gateways stamped every request as `public-tunnel`. Cursor's
+  // User-Agent is the only client identity it sends, so let that refine the
+  // generic tunnel source while preserving named System Proxy profiles.
+  const isCursor = detectedTool === 'cursor'
+  const namedSource = source !== UNNAMED_CLIENT_SOURCE && source.length > 0
+  return {
+    tool: isCursor && !namedSource ? 'cursor' : source || detectedTool,
+    // That source says a gateway forwarded the call, not which client made it: a
+    // plain SDK call through a gateway is no chat, as when it comes directly.
+    namesClient: namedSource || isCursor || originator.length > 0,
+    sessionKey: named?.sessionKey,
+  }
+}
+
 /**
  * The client tool's slug, from the same headers conversation identity reads,
  * even when the request carries no session to key on.
  */
 export function requestClientTool(headers: Record<string, string>): string {
-  const source = systemProxySource(headers)
-  const detectedTool = toolSessionHeader(headers)?.tool || detectTool(headers)
-  return source === 'public-tunnel' && detectedTool === 'cursor' ? 'cursor' : source || detectedTool
+  return resolveClientTool(headers).tool
+}
+
+/** Header some upstreams route a conversation to its prompt cache by (the Codex backend among them). */
+export const UPSTREAM_SESSION_HEADER = 'session_id'
+
+/** Headers that name a session whatever the tool, the first one sent first. */
+const SESSION_HEADERS = ['thread-id', 'session-id', 'x-session-id', 'x-session-affinity']
+
+function firstSessionHeader(headers: Record<string, string>): string {
+  for (const name of SESSION_HEADERS) {
+    const value = getHeader(headers, name)
+    if (value) return value
+  }
+  return ''
+}
+
+/** Whether a header can say which session a request belongs to: any that `extractConversationIdentity` reads it from. */
+export function isSessionHeader(name: string): boolean {
+  const lower = name.toLowerCase()
+  // `x-parent-session-id` has the shape of a tool's own header.
+  return lower === UPSTREAM_SESSION_HEADER || SESSION_HEADERS.includes(lower) || TOOL_SESSION_HEADER.test(lower)
 }
 
 /**
@@ -238,49 +285,138 @@ export function extractConversationIdentity(
   headers: Record<string, string>,
   parsedBody: Record<string, unknown> | null,
 ): ConversationIdentity | null {
-  const named = toolSessionHeader(headers)
-  const source = systemProxySource(headers)
-  const originator = slugifyTool(getHeader(headers, 'originator'))
-  const detectedTool = named?.tool || detectTool(headers)
-  // Older tunnel gateways stamped every request as `public-tunnel`. Cursor's
-  // User-Agent is the only client identity it sends, so let that refine the
-  // generic tunnel source while preserving named System Proxy profiles.
-  const tool = source === 'public-tunnel' && detectedTool === 'cursor'
-    ? 'cursor'
-    : source || detectedTool
-  const sessionKey = named?.sessionKey
-    || getHeader(headers, 'thread-id')
-    || getHeader(headers, 'session-id')
-    || getHeader(headers, 'x-session-id')
-    || getHeader(headers, 'x-session-affinity')
+  const { tool, namesClient, sessionKey: toolSessionKey } = resolveClientTool(headers)
+  const namedKey = toolSessionKey
+    || firstSessionHeader(headers)
     || sessionKeyFromBody(parsedBody)
-    || ((source || originator || detectedTool === 'cursor') ? syntheticSessionKeyFromBody(parsedBody) : '')
-  const trimmed = sessionKey.trim()
+    || getHeader(headers, UPSTREAM_SESSION_HEADER).trim()
+  const trimmed = (namedKey || (namesClient ? syntheticSessionKeyFromBody(parsedBody) : '')).trim()
   if (!trimmed) return null
   const parent = getHeader(headers, 'x-parent-session-id').trim()
   return {
     tool,
     sessionKey: trimmed,
+    namedByClient: Boolean(namedKey),
     parentSessionKey: parent.length > 0 ? parent : null,
     isUserThread: isUserThread(headers),
   }
 }
 
-/** Header some upstreams route a conversation to its prompt cache by (the Codex backend among them). */
-export const UPSTREAM_SESSION_HEADER = 'session_id'
+/** What a derived session id is bound to, so no two buyers, or two API keys of a gateway, derive the same one. */
+export type SessionHashScope = {
+  /** Random bytes the buyer makes at start. In memory only: never stored, logged or sent. */
+  secret: Uint8Array
+  /** The buyer identity (wallet) the request pays from; null for the default one. */
+  buyerIdentity: string | null
+  /** The gateway API key the request came with; null for a direct call. */
+  keyScope: string | null
+}
+
+const TEXT_PART_TYPES = new Set(['text', 'input_text', 'output_text'])
+
+/** Content as tagged parts: a string and a text part hash the same, any other part as it is, a cache marker not at all. */
+function messageContent(content: unknown): Array<[string, unknown]> {
+  if (content === undefined || content === null) return []
+  return (Array.isArray(content) ? content : [content]).map((part): [string, unknown] => {
+    if (typeof part === 'string') return ['text', part]
+    if (!part || typeof part !== 'object') return ['part', part]
+    const { cache_control: _, ...rest } = part as Record<string, unknown>
+    const { text, type } = rest
+    return typeof text === 'string' && (type === undefined || TEXT_PART_TYPES.has(type as string)) ? ['text', text] : ['part', rest]
+  })
+}
 
 /**
- * The request's headers with the conversation's key as `session_id`, unless
- * the client sent one. Clients name their session id differently (see the top
- * of this file), and a reverse proxy in front of a gateway may drop header
- * names with underscores (Caddy does by default), so the buyer sets it itself.
+ * What the model produced as the answer a client sends back (`Answer`), so an
+ * older tool call written otherwise is still the same history. A message as its
+ * role, content, participant name and tool calls; any other item as it is.
+ */
+function messageItem(item: unknown): unknown {
+  if (isModelItem(item)) {
+    const answer = new Answer()
+    answer.add(item)
+    const digest = answer.digest()
+    if (digest !== null) return { answer: digest }
+  }
+  const message = item && typeof item === 'object' ? item as Record<string, unknown> : null
+  return typeof message?.['role'] === 'string'
+    ? [message['role'], messageContent(message['content']), message['name'] ?? null, message['tool_calls'] ?? null]
+    : { item }
+}
+
+/** The session the buyer derives for a request that names none. */
+export type DerivedSession = {
+  /** The upstream `session_id`. */
+  id: string
+  /** A running digest of the request's messages, one entry after each from the opening (the first user message) on. */
+  history: string[]
+  /** Those messages, one for each `history` entry. */
+  items: unknown[]
+}
+
+const isUserMessage = (item: unknown): boolean => (item as Record<string, unknown> | null)?.['role'] === 'user'
+
+/** Whether the model produced an item. A Responses item with no role did, unless it is an input: that way a new kind of tool call counts too. */
+export function isModelItem(item: unknown): boolean {
+  const { role, type } = (item ?? {}) as Record<string, unknown>
+  if (typeof role === 'string') return role === 'assistant'
+  return typeof type === 'string' && type !== 'message' && type !== 'mcp_approval_response' && !type.endsWith('_output')
+}
+
+/**
+ * The upstream session of a request that has no conversation identity (a plain
+ * SDK call), or null. Such a request is never a tracked chat, and separate
+ * calls can share one opening, so the id says nothing about who continues whom.
+ *
+ * The id is an HMAC, under the buyer's secret, of the conversation's opening:
+ * `instructions`, `system`, and the messages through the first user message
+ * (a string `input` is one user message). The opening stays the same as the
+ * conversation grows, and a message is read by content, not by shape: a client
+ * may send its first turn back as a text part or without the cache marker it
+ * had. The model and the tools are left out, so a conversation keeps its
+ * session when they change. None for a stored Responses conversation
+ * (`previous_response_id`, `conversation`), whose body holds only the new
+ * turn, and none when a message can't be serialized (nested too deep): the
+ * request goes out without one.
+ */
+export function deriveSession(body: Record<string, unknown>, scope: SessionHashScope): DerivedSession | null {
+  if (storedContinuation(body)) return null
+  const input = body['input']
+  const messages = [body['messages'], typeof input === 'string' ? [{ role: 'user', content: input }] : input]
+    .find((list): list is unknown[] => Array.isArray(list) && list.some(isUserMessage))
+  if (!messages) return null
+  try {
+    const start = messages.findIndex(isUserMessage)
+    const history: string[] = []
+    let digest = ''
+    for (const [index, item] of messages.entries()) {
+      digest = createHash('sha256').update(digest).update(canonicalJsonStringify(messageItem(item))).digest('base64')
+      if (index >= start) history.push(digest)
+    }
+    const opening = canonicalJsonStringify([scope.buyerIdentity ?? '', scope.keyScope, body['instructions'] ?? null, messageContent(body['system']), history[0]])
+    return {
+      id: `synthetic-${createHmac('sha256', scope.secret).update(opening).digest('hex').slice(0, 32)}`,
+      history,
+      items: messages.slice(start),
+    }
+  } catch {
+    return null
+  }
+}
+
+/**
+ * The request's headers with `sessionKey` (the conversation's own key, or a
+ * derived one) as `session_id`, unless the client sent one. Clients name their
+ * session id differently (see the top of this file), and a reverse proxy in
+ * front of a gateway may drop header names with underscores (Caddy does by
+ * default), so the buyer sets it itself.
  */
 export function withUpstreamSessionHeader(
   headers: Record<string, string>,
-  identity: ConversationIdentity,
+  sessionKey: string,
 ): Record<string, string> {
   if (getHeader(headers, UPSTREAM_SESSION_HEADER).trim()) return headers
-  return { ...headers, [UPSTREAM_SESSION_HEADER]: identity.sessionKey }
+  return { ...headers, [UPSTREAM_SESSION_HEADER]: sessionKey }
 }
 
 function looksLikeMachineContext(text: string): boolean {
@@ -429,8 +565,10 @@ export function hasEarlierTurns(parsedBody: Record<string, unknown> | null): boo
 
 /** Convenience: parse a raw body for identity extraction. */
 export function parseRequestBodyObject(body: Uint8Array, headers: Record<string, string>): Record<string, unknown> | null {
-  if (!getHeader(headers, 'content-type').toLowerCase().includes('application/json') || body.length === 0) {
-    return null
-  }
-  return parseJsonObject(body)
+  return isJsonRequest(headers) && body.length > 0 ? parseJsonObject(body) : null
+}
+
+/** Whether the buyer reads a request's body for its conversation. */
+export function isJsonRequest(headers: Record<string, string>): boolean {
+  return getHeader(headers, 'content-type').toLowerCase().includes('application/json')
 }
