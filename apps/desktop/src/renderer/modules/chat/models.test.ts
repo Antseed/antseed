@@ -248,13 +248,13 @@ test('a dated variant is another model', () => {
 });
 
 test('the seller picker prices an image model\'s sellers per image', () => {
-  const prices = { ab12cd34: { min: 0.04, max: 0.04 }, '12ab34cd': { min: 0, max: 0 }, '34cd12ab': { min: 0, max: 0.08 }, cd34ab12: { min: 0.02, max: 0.08 } };
+  const prices = { ab12cd34: { min: 0.04, max: 0.04 }, '12ab34cd': { min: 0, max: 0 }, '34cd12ab': { min: 0, max: 0.08 }, cd34ab12: { min: 0.012, max: 0.05 } };
   assert.equal(sellerImagePriceLabel(prices, '0xAB12CD34'), '$0.04 per image');
   assert.equal(sellerImagePriceLabel(prices, '12ab34cd'), 'Free');
   // Some of its prices are $0, not all: never Free.
   assert.equal(sellerImagePriceLabel(prices, '34cd12ab'), 'Price varies');
-  // A $0.02 base price and a $0.08 surcharge add up to $0.10, so $0.08 is no upper limit.
-  assert.equal(sellerImagePriceLabel(prices, 'cd34ab12'), 'from $0.02 per image');
+  // A $0.05 base price and a $0.012 surcharge: no image costs $0.012, and one with the surcharge costs $0.062.
+  assert.equal(sellerImagePriceLabel(prices, 'cd34ab12'), 'Price varies');
   assert.equal(sellerImagePriceLabel(prices, 'ef56ab78'), null);
 });
 

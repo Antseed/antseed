@@ -116,6 +116,22 @@ test('an image seller with several prices is free only when all of them are $0',
   assert.equal(withFree.freeSellerId, '12ab34cd');
 });
 
+test('a text model that shares its id with an image offer shows no price per image', () => {
+  const model = toChatModel({
+    id: 'example-omni',
+    type: 'text',
+    peers: [
+      { peerId: 'ab12cd34', inputUsdPerMillion: 0.6, outputUsdPerMillion: 2.5 },
+      { peerId: 'ef56ab78', inputUsdPerMillion: 0, outputUsdPerMillion: 0, minImageUsdPerImage: 0, maxImageUsdPerImage: 0.08 },
+      { peerId: '12ab34cd', inputUsdPerMillion: 0, outputUsdPerMillion: 0, minImageUsdPerImage: 0.02, maxImageUsdPerImage: 0.02 },
+    ],
+  } as unknown as GatewayModelEntry);
+  assert.equal(model.type, 'text');
+  assert.equal(model.imagePriceVaries, undefined);
+  assert.equal(model.minImageUsd, null);
+  assert.equal(model.imageUsdBySeller, undefined);
+});
+
 test('a text model keeps the retail reference price the gateway lists; any other entry has none', () => {
   const peers = [{ peerId: 'ab12cd34', inputUsdPerMillion: 0.6, outputUsdPerMillion: 2.5 }];
   const listed = (fields: Record<string, unknown>) => toChatModel({ id: 'kimi-k3', type: 'text', peers, ...fields } as unknown as GatewayModelEntry);

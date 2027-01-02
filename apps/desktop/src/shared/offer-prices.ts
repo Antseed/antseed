@@ -3,7 +3,7 @@ export type OfferPrices = { inputUsdPerMillion: number | null; outputUsdPerMilli
 
 /**
  * The lowest and highest price per image a seller lists. An image pays every listed price that matches its size,
- * quality and other options, added up: never less than `min`, but possibly more than `max`.
+ * quality and other options, added up, so it can cost more than `max`, and `min` can be a surcharge no image pays alone.
  */
 export type ImagePriceRange = { min: number; max: number };
 

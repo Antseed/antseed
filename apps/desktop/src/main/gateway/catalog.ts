@@ -228,7 +228,7 @@ function sellerTokenLimits(listed: unknown[], peers: Array<Record<string, unknow
 }
 
 /** The offer summary the picker shows, worked out like the gateway console's chat. */
-function entryOfferSummary(entry: GatewayModelEntry, peers: Array<Record<string, unknown>>, options: CatalogOptions = {}): Pick<ChatModel, 'sellers' | 'free' | 'minImageUsd' | 'imagePriceVaries' | 'freeSellerId' | 'freeForStakers' | 'stakersOnlyFreeSellerIds' | 'tee' | 'teeEndToEnd' | 'toolUse' | 'reasoning' | 'inputUsdPerMillion' | 'outputUsdPerMillion'> {
+function entryOfferSummary(entry: GatewayModelEntry, peers: Array<Record<string, unknown>>, options: CatalogOptions = {}): Pick<ChatModel, 'sellers' | 'free' | 'freeSellerId' | 'freeForStakers' | 'stakersOnlyFreeSellerIds' | 'tee' | 'teeEndToEnd' | 'toolUse' | 'reasoning' | 'inputUsdPerMillion' | 'outputUsdPerMillion'> {
   const declared = record(entry['capabilities']);
   // Coverage only counts sellers that reported at all, including those reporting false.
   const anyPeerDeclares = (capability: 'toolUse'): boolean => peers.some((peer) => record(peer['capabilities'])[capability] === true);
@@ -263,8 +263,6 @@ function entryOfferSummary(entry: GatewayModelEntry, peers: Array<Record<string,
   return {
     sellers: peers.length,
     free: freeSeller !== undefined,
-    minImageUsd: cheapest('minImageUsdPerImage'),
-    ...(peers.some((peer) => imagePriceRange(peer)?.min === 0 && chargesPerImage(peer)) ? { imagePriceVaries: true } : {}),
     freeSellerId: typeof freeSeller?.['peerId'] === 'string' ? freeSeller['peerId'] : null,
     freeForStakers: peers.some(stakersOnly),
     ...(stakersOnlyFreeSellerIds.length > 0 ? { stakersOnlyFreeSellerIds } : {}),
@@ -315,7 +313,9 @@ export function toChatModel(entry: GatewayModelEntry, options: CatalogOptions = 
   const maxOutputTokens = output.lowest;
   const imageSellers = imageInputSellerIds(peers);
   const reasoningSellers = sellerIds(peers, peerReasons);
+  // Only for an image entry: a text model can share its id with an image offer, and the desktop uses it as text.
   const imagePrices = type === 'image' ? imageUsdBySeller(peers) : {};
+  const imageRanges = Object.values(imagePrices);
   const videoPrice = type === 'video' ? minVideoPrice(peers) : null;
   const referencePrice = entryReferencePrice(entry, type);
   return {
@@ -330,7 +330,9 @@ export function toChatModel(entry: GatewayModelEntry, options: CatalogOptions = 
     ...(maxOutputTokens ? { maxOutputTokens } : {}),
     ...(Object.keys(output.bySeller).length > 0 ? { maxOutputTokensBySeller: output.bySeller } : {}),
     ...(maxOutputTokens && output.unannounced ? { outputLimitUnannounced: true } : {}),
-    ...(Object.keys(imagePrices).length > 0 ? { imageUsdBySeller: imagePrices } : {}),
+    minImageUsd: imageRanges.length > 0 ? Math.min(...imageRanges.map((range) => range.min)) : null,
+    ...(imageRanges.length > 0 ? { imageUsdBySeller: imagePrices } : {}),
+    ...(imageRanges.some((range) => range.min === 0 && range.max > 0) ? { imagePriceVaries: true } : {}),
     ...(videoPrice ? { videoPrice } : {}),
     ...entryOfferSummary(entry, peers, options),
     ...(entryReasonsEverywhere(entry, peers) ? { reasoningEverySeller: true } : {}),
