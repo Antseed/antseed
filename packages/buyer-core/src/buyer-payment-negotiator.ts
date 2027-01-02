@@ -1313,6 +1313,11 @@ export class BuyerPaymentNegotiator {
       }
       return;
     }
+    // Nothing is owed for an answer with no price, and the channel must still be known for its refused images.
+    const recordUnpricedRefusal = (): void => {
+      const refused = checkedImages?.sizeMismatch;
+      if (refused && requestId) this._bpm.recordDeliveredResponse(peer.peerId, requestId, { costUsdc: 0n, refused: refused.everyImage ? 'all' : 'some' });
+    };
     let unitBilling: FinalUnitBillingResult | null = null;
     if (unitModel && billingEntry && requestFacts) {
       try {
@@ -1330,9 +1335,7 @@ export class BuyerPaymentNegotiator {
         debugWarn(
           `[BuyerNegotiator] Refusing payment authorization for unpriceable response from ${peer.peerId.slice(0, 12)}...: ${err instanceof Error ? err.message : err}`,
         );
-        // Nothing is owed for it, and the channel must still be known for its refused images.
-        const refused = checkedImages?.sizeMismatch;
-        if (refused && requestId) this._bpm.recordDeliveredResponse(peer.peerId, requestId, { costUsdc: 0n, refused: refused.everyImage ? 'all' : 'some' });
+        recordUnpricedRefusal();
         return;
       }
     }
@@ -1384,7 +1387,10 @@ export class BuyerPaymentNegotiator {
       const olderCost = computeCostUsdc(olderUsage.freshInputTokens, olderUsage.outputTokens, pricing, olderUsage.cachedInputTokens);
       if (olderCost > costUsdc) olderSellerCostUsdc = olderCost;
     }
-    if (costUsdc <= 0n && !pricing && !unitBilling) return;
+    if (costUsdc <= 0n && !pricing && !unitBilling) {
+      recordUnpricedRefusal();
+      return;
+    }
 
     // What the seller may charge for this response, with its NeedAuth or
     // through the buyer's own signing before a close. An error answer is not a

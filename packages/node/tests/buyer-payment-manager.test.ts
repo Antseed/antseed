@@ -2982,11 +2982,14 @@ describe('BuyerPaymentManager', () => {
         });
       });
 
-      it.each(['all', 'some'])('signs nothing ahead once %s are refused in an answer it has no price for', async (refused) => {
+      it.each([
+        ['all', 'an answer it has no price for', true], ['some', 'an answer it has no price for', true],
+        ['all', 'an answer whose billing expired', false], ['some', 'an answer whose billing expired', false],
+      ])('signs nothing ahead once %s are refused in %s', async (refused, _name, billing) => {
         const channelId = await manager.authorizeSpending(sellerPeerId, mux, 10_000n, pricing);
         await manager.handleAuthAck(sellerPeerId, { channelId });
         const size = '1536x1024';
-        manager.trackRequestBilling('sized', {
+        if (billing) manager.trackRequestBilling('sized', {
           context: { sellerPeerId, provider: 'openai', service: 'image', serviceApiProtocol: 'openai-images', attributes: { model: 'image', size } },
           requestFacts: { kind: 'image', image: { model: 'image', size, requestedImages: 2 } },
           unitModel: { version: 1, components: [{ unit: 'output_images', priceUsd: 0.04, match: { size: '1024x1024' } }] },
@@ -2994,7 +2997,8 @@ describe('BuyerPaymentManager', () => {
         const images = [pngOfSize(1280, 720), refused === 'all' ? pngOfSize(1280, 720) : pngOfSize(1536, 1024)];
         const answer = { requestId: 'sized', statusCode: 200, headers: {}, body: new TextEncoder().encode(JSON.stringify({ data: images.map((b64_json) => ({ b64_json })) })) };
         new BuyerPaymentNegotiator({} as never, manager, null, null, null, {} as never, { emit: () => true })
-          .estimateCostFromResponse({ peerId: sellerPeerId } as never, answer, 'image', 'sized', new Uint8Array(0), 1_000, undefined, checkSizedImageAnswer(size, answer));
+          .estimateCostFromResponse({ peerId: sellerPeerId } as never, answer, 'image', 'sized', new Uint8Array(0), 1_000, billing ? undefined : null, checkSizedImageAnswer(size, answer));
+        expect(store.getChannel(channelId)).toMatchObject({ refusedImages: true });
         await ask(channelId, IMAGE, { lastRequestCost: IMAGE.toString(), billingUsage: { version: 1, units: { output_images: '1' } } });
         // A later prompt asks for the same amount and names no answer, also after a restart.
         await ask(channelId, IMAGE, { requestId: undefined });
@@ -3139,6 +3143,76 @@ describe('BuyerPaymentManager', () => {
             await manager.extendCurrentSpendingAuth(sellerPeerId, 10_000n, mux, total, 'next');
             expect([signed(), manager.getVerifiedCost(sellerPeerId)]).toEqual([total, total]);
           }
+        });
+
+        describe('and an older seller bills more for one than an amount pays', () => {
+          const older = (cost: bigint) => ({ requestId: 'older', lastRequestCost: cost.toString(), inputTokens: '45000', cachedInputTokens: '10000', freshInputTokens: '35000', outputTokens: '0' });
+
+          it.each<[string, (channelId: string, required: bigint) => unknown]>([
+            ['its claim', (channelId, required) => ask(channelId, required, older(108_000n))],
+            ...catchUps,
+          ])('pays the rest for %s once the reserve has room, and its usage and worker once', async (name, payRest) => {
+            const limits = { maxPerRequestUsdc: 1_000_000n, maxReserveAmountUsdc: 100_000n };
+            manager = new BuyerPaymentManager(identity, makeConfig(tempDir, limits), store);
+            const channelId = await receive(0n, [0, 0, 0]);
+            const balance = vi.spyOn(BuyerPaymentManager.prototype, 'getBalance').mockResolvedValue({ available: 0n, reserved: 100_000n });
+            onTestFinished(() => balance.mockRestore());
+            // 25,000 fresh and 10,000 cached tokens cost 78,000. An older seller adds the cached ones to the input: 108,000.
+            const usage = { inputTokens: 35_000n, cachedInputTokens: 10_000n, outputTokens: 0n };
+            manager.recordWorkerAttribution(sellerPeerId, 'older', worker);
+            manager.recordDeliveredResponse(sellerPeerId, 'older', { costUsdc: 78_000n, service: 'chat-model', sentPricing: pricing, usage });
+            manager.recordWorkerDelivery(sellerPeerId, 'older', { ...usage, beforeDetailsSubset: { inputTokens: 45_000n, cachedInputTokens: 10_000n, outputTokens: 0n } }, worker);
+            manager.trackPoolSellerRequest(sellerPeerId, 'free');
+            const paid = () => {
+              const { cumulativeRequestCount, cumulativeInputTokens, services, workers } = decodeSpendingAuthMetadata(store.getChannel(channelId)!.latestMetadata!);
+              return [signed(), manager.getVerifiedCost(sellerPeerId), cumulativeRequestCount, cumulativeInputTokens, services[0]?.cumulativeAmount, workers?.[0]?.cumulativeAmount];
+            };
+            await manager.extendCurrentSpendingAuth(sellerPeerId, 10_000n, mux, 108_000n + IMAGE, 'next');
+            const inPart = [100_000n, 100_000n, 1n, 35_000n, 100_000n, 100_000n];
+            expect(paid()).toEqual(inPart);
+            balance.mockResolvedValue({ available: 1_000_000n, reserved: 100_000n });
+            await manager.topUpReserve(sellerPeerId, mux);
+            await manager.reconcileReserveAmount(sellerPeerId, 200_000n);
+            // The buyer's own signing leaves the rest to the seller to ask for.
+            await manager.signPerRequestAuth(sellerPeerId, { requestId: 'older', inputBytes: new Uint8Array(0), outputBytes: new Uint8Array(0) });
+            expect(paid()).toEqual(inPart);
+            const other = name.startsWith('the claim') ? 1n : 0n;
+            await payRest(channelId, 108_000n + IMAGE);
+            const inFull = [108_000n + other, 108_000n + other, 1n + other, 35_000n, 108_000n, 108_000n];
+            expect(paid()).toEqual(inFull);
+            await ask(channelId, 108_000n + other + IMAGE, older(108_000n));
+            await manager.extendCurrentSpendingAuth(sellerPeerId, 10_000n, mux, 108_000n + other + IMAGE, 'next');
+            expect(paid()).toEqual(inFull);
+          });
+
+          it('pays answers received in parallel as that seller bills them', async () => {
+            const channelId = await receive(0n, [0, 0, 0]);
+            for (const requestId of ['older', 'older-2']) manager.recordDeliveredResponse(sellerPeerId, requestId, { costUsdc: 78_000n, olderSellerCostUsdc: 108_000n, sentPricing: pricing });
+            await ask(channelId, IMAGE + 108_000n, older(108_000n));
+            await ask(channelId, IMAGE + 216_000n, { ...older(108_000n), requestId: 'older-2' });
+            expect([signed(), manager.getVerifiedCost(sellerPeerId)]).toEqual([216_000n, 216_000n]);
+          });
+
+          it.each([[78_000n, 78_000n], [78_000n, 90_000n], [0n, 90_000n]])('owes no more than its claim once that names less: at a cost of %d, %d signed', async (costUsdc, inPart) => {
+            const channelId = await receive(0n, [0, 0, 0]);
+            manager.recordDeliveredResponse(sellerPeerId, 'older', { costUsdc, olderSellerCostUsdc: 108_000n, sentPricing: pricing });
+            await manager.extendCurrentSpendingAuth(sellerPeerId, 10_000n, mux, inPart, 'next');
+            for (const [billed, total] of [[78_000n, inPart], [0n, inPart]] as const) {
+              await ask(channelId, inPart + IMAGE, older(billed));
+              await manager.extendCurrentSpendingAuth(sellerPeerId, 10_000n, mux, inPart + IMAGE, 'next');
+              expect([signed(), manager.getVerifiedCost(sellerPeerId)]).toEqual([total, total]);
+            }
+          });
+
+          it('pays the rest for its claim after a frame that bills nothing', async () => {
+            const channelId = await receive(0n, [0, 0, 0]);
+            manager.recordDeliveredResponse(sellerPeerId, 'older', { costUsdc: 0n, olderSellerCostUsdc: 108_000n, sentPricing: pricing });
+            await manager.extendCurrentSpendingAuth(sellerPeerId, 10_000n, mux, 90_000n, 'next');
+            for (const [billed, total] of [[0n, 90_000n], [108_000n, 108_000n]] as const) {
+              await ask(channelId, 108_000n + IMAGE, older(billed));
+              expect([signed(), manager.getVerifiedCost(sellerPeerId)]).toEqual([total, total]);
+            }
+          });
         });
 
         it('pays the rest of one it paid in part when its claim comes', async () => {

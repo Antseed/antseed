@@ -962,6 +962,8 @@ export class BuyerRequestHandler {
             // message_start's input and cache tokens) can sit in its opening frame: read the full wire
             // response. A worker's is sealed on the wire, and its plaintext is all in the answer.
             const whole = session ? answer : wireResponse ?? answer;
+            // An answer that took longer than its billing is kept is still priced, and its charge judged, by it.
+            keepBilling();
             this._estimatePaidCost(negotiator, peer, plainReq, whole, requestedService, Date.now() - startTime, sentPricing, checkedImagesOf(whole));
           }
         } finally {

@@ -20,7 +20,7 @@ afterEach(() => {
 });
 
 /** The seller's upstream makes images of the right size, so it bills them; the buyer gets smaller ones. */
-function setup(imageUsd = 0.04): BuyerSellerStack {
+function setup(imageUsd = 0.04, { tokenPrices = true, beforeAnswer }: { tokenPrices?: boolean; beforeAnswer?: (requestId: string) => void } = {}): BuyerSellerStack {
   const imageModel = { version: 1 as const, components: [{ unit: 'output_images' as const, priceUsd: imageUsd }] };
   const protocols = { 'chat-model': ['openai-chat-completions' as const], image: ['openai-images' as const] };
   const images = (requestId: string, b64_json: string): SerializedHttpResponse => ({
@@ -29,7 +29,7 @@ function setup(imageUsd = 0.04): BuyerSellerStack {
   const stack = setupBuyerSellerStack({
     sellerPricing: { defaults: PRICE },
     announced: {
-      providerPricing: { venice: { defaults: PRICE, services: { 'chat-model': PRICE, image: PRICE } } },
+      ...(tokenPrices ? { providerPricing: { venice: { defaults: PRICE, services: { 'chat-model': PRICE, image: PRICE } } } } : {}),
       providerServiceApiProtocols: { venice: { services: protocols } },
       providerServiceUnitBillingModels: { venice: { services: { image: { 'openai-images': imageModel } } } },
     },
@@ -49,7 +49,11 @@ function setup(imageUsd = 0.04): BuyerSellerStack {
         })),
       }),
     },
-    sellerAnswers: (answer) => answer.requestId.startsWith('image') && answer.statusCode === 200 ? images(answer.requestId, pngOfSize(1280, 720)) : answer,
+    sellerAnswers: (answer) => {
+      if (answer.statusCode !== 200) return answer;
+      beforeAnswer?.(answer.requestId);
+      return answer.requestId.startsWith('image') ? images(answer.requestId, pngOfSize(1280, 720)) : answer;
+    },
   });
   stacks.push(stack);
   return stack;
@@ -81,6 +85,20 @@ describe('a channel on which the buyer refused an image', () => {
     expect([...stack.chain.values()]).toEqual([{ deposit: RESERVE, settled: owed, status: 2 }, { deposit: RESERVE, settled: 0n, status: 1 }]);
     expect(stack.buyerStore.getChannel(disputed)).toMatchObject({ status: 'settled', settledAmount: owed.toString() });
     expect([...stack.signedByChannel().values()]).toEqual([owed, 2n * CHAT]);
+  }, 60_000);
+
+  it('is known when only images have a price and the answer took longer than its billing is kept, and a right image that did is paid', async () => {
+    const now = Date.now.bind(Date);
+    let passed = 0;
+    vi.spyOn(Date, 'now').mockImplementation(() => now() + passed);
+    const stack = setup(0.04, { tokenPrices: false, beforeAnswer: () => { passed += 6 * 60_000; } });
+    expect((await send(stack, 'image-1')).status).toBe(502);
+    const disputed = [...stack.chain.keys()][0]!;
+    expect(stack.buyerStore.getChannel(disputed)).toMatchObject({ refusedImages: true });
+    expect((await send(stack, 'sized-1')).status).toBe(200);
+    await stack.settle();
+    expect(stack.chain.get(disputed)).toMatchObject({ settled: 0n, status: 2 });
+    expect([stack.totalSigned(), stack.buyerVerified(), stack.sellerBilled()]).toEqual([IMAGE, IMAGE, IMAGE]);
   }, 60_000);
 
   it('is opened in place of it once for requests in parallel', async () => {

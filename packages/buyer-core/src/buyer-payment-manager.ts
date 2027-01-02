@@ -280,6 +280,11 @@ export interface DeliveredResponse {
   /** Its cost is counted already (no claim can count it again); only its usage is still to be attributed. */
   costCounted?: boolean;
   /**
+   * How much of its cost a catch-up counted already, with its usage, when that stopped short of `olderSellerCostUsdc`.
+   * Only the rest of that reading is still owed.
+   */
+  countedUsdc?: bigint;
+  /**
    * The seller sent a zero-cost frame for it (its stream opened with a 200 and failed later, say).
    * The buyer does not pay it on its own signing. A later claim that names it still counts, and a
    * new delivery under the same request ID replaces the record.
@@ -1027,13 +1032,14 @@ export class BuyerPaymentManager {
 
   /**
    * What the buyer owes the seller, for every request but `exceptRequestId`: its verified cost, and the answers it
-   * received that are not counted yet, each at the reading its seller's own claim is judged by (`olderSellerCostUsdc`).
+   * received that are not counted yet, or only in part, each at the reading its seller's own claim is judged by
+   * (`olderSellerCostUsdc`).
    */
   private _owed(sellerPeerId: string, exceptRequestId?: string): bigint {
     let owed = this._verifiedCost.get(sellerPeerId) ?? 0n;
     for (const [id, record] of this._requestLedgers.get(sellerPeerId) ?? []) {
       if (id === exceptRequestId || record.costCounted || !this._ledgerRecordPayable(sellerPeerId, id, record)) continue;
-      owed += record.olderSellerCostUsdc ?? record.costUsdc;
+      owed += (record.olderSellerCostUsdc ?? record.costUsdc) - (record.countedUsdc ?? 0n);
     }
     return owed;
   }
@@ -1571,19 +1577,19 @@ export class BuyerPaymentManager {
    * After refused images a signing step pays any answer that is owed (`_owed`), whichever it was asked for: the answers
    * not counted yet that signing `amount` pays past `verifiedCost`, oldest first, each counted whole at the buyer's own
    * cost. An older seller's higher reading (`olderSellerCostUsdc`) counts only as far as `amount` pays it: no claim
-   * named it, and the buyer's next signing signs all that is counted.
+   * named it, and the buyer's next signing signs all that is counted. The rest of it stays owed (`_dropCounted`).
    */
   private _countOwed(session: StoredChannel, amount: bigint, verifiedCost: bigint, exceptRequestId?: string): { verifiedCost: bigint; counted: CountedResponse[] } {
     const open = session.refusedImages ? [...this._requestLedgers.get(session.peerId) ?? []].filter(([requestId, record]) =>
       requestId !== exceptRequestId && !record.costCounted && this._ledgerRecordPayable(session.peerId, requestId, record)) : [];
     const costs = new Map<string, bigint>();
-    for (const [requestId, { costUsdc }] of open) {
-      if (costUsdc <= 0n || verifiedCost >= amount) continue;
+    for (const [requestId, { costUsdc, countedUsdc }] of open) {
+      if (countedUsdc !== undefined || costUsdc <= 0n || verifiedCost >= amount) continue;
       costs.set(requestId, costUsdc);
       verifiedCost += costUsdc;
     }
-    for (const [requestId, { costUsdc, olderSellerCostUsdc = costUsdc }] of open) {
-      const higher = olderSellerCostUsdc - costUsdc;
+    for (const [requestId, { costUsdc, olderSellerCostUsdc = costUsdc, countedUsdc = costUsdc }] of open) {
+      const higher = olderSellerCostUsdc - countedUsdc;
       const paid = higher < amount - verifiedCost ? higher : amount - verifiedCost;
       if (paid <= 0n) continue;
       costs.set(requestId, (costs.get(requestId) ?? 0n) + paid);
@@ -1592,16 +1598,29 @@ export class BuyerPaymentManager {
     return { verifiedCost, counted: open.flatMap(([requestId, record]) => (costs.has(requestId) ? [[requestId, record, costs.get(requestId)!]] : [])) };
   }
 
-  /** `metadata` with the usage of each counted response, under its own service. */
+  /** `metadata` with the usage of each counted response, under its own service; for the rest of one counted in part, only the amount. */
   private _advanceByCounted(metadata: SpendingAuthMetadata, counted: readonly CountedResponse[]): SpendingAuthMetadata {
-    for (const [, { service, usage }, cost] of counted) if (usage) metadata = this._advanceByResponse(metadata, service, usage, cost);
+    for (const [, { service, usage, countedUsdc }, cost] of counted) {
+      if (!usage) continue;
+      metadata = countedUsdc === undefined
+        ? this._advanceByResponse(metadata, service, usage, cost)
+        : this._advanceUsageMetadata(metadata, service, { amount: cost, inputTokens: 0n, cachedInputTokens: 0n, outputTokens: 0n, requests: 0n, outputImages: 0n });
+    }
     return metadata;
   }
 
-  /** Counted responses leave the ledger, unless another one was recorded under the same request ID meanwhile. */
+  /**
+   * Counted responses leave the ledger, unless another one was recorded under the same request ID meanwhile. One whose
+   * older reading is not counted in full stays, for the rest of it.
+   */
   private _dropCounted(sellerPeerId: string, counted: readonly CountedResponse[]): void {
     const ledger = this._requestLedgers.get(sellerPeerId);
-    for (const [requestId, record] of counted) if (ledger?.get(requestId) === record) ledger.delete(requestId);
+    for (const [requestId, record, cost] of counted) {
+      if (ledger?.get(requestId) !== record) continue;
+      const countedUsdc = (record.countedUsdc ?? 0n) + cost;
+      if (countedUsdc < (record.olderSellerCostUsdc ?? 0n)) ledger.set(requestId, { ...record, countedUsdc });
+      else ledger.delete(requestId);
+    }
   }
 
   private _needsCeilingAdvance(requestedAmount: bigint, maxSignable: bigint, ceiling: bigint): boolean {
@@ -2493,7 +2512,8 @@ export class BuyerPaymentManager {
     // paid only through its NeedAuth. A response with no request ID cannot be
     // recorded, and is paid as reported.
     const ledger = this._requestLedgers.get(sellerPeerId);
-    const counted = [...ledger ?? []].filter(([requestId, record]) => this._ledgerRecordPayable(sellerPeerId, requestId, record));
+    // The rest of an older seller's reading (`countedUsdc`) is signed only when that seller asks for it.
+    const counted = [...ledger ?? []].filter(([requestId, record]) => record.countedUsdc === undefined && this._ledgerRecordPayable(sellerPeerId, requestId, record));
     const alreadyCounted = responseStats.requestId != null && !counted.some(([requestId]) => requestId === responseStats.requestId);
     const reportedCost = responseStats.requestId != null ? 0n : acceptedCost;
     acceptedCost = reportedCost;
@@ -2731,6 +2751,19 @@ export class BuyerPaymentManager {
     let record = payload.lastRequestCost != null && payload.requestId ? ledger?.get(payload.requestId) : undefined;
     let settledAtNoCost: DeliveredResponse | undefined;
     if (record?.costCounted) record = undefined;
+    if (record?.countedUsdc !== undefined) {
+      // A catch-up counted it in part, with its usage. Its claim says how much of the older reading the seller bills: the
+      // rest up to that stays owed, and the frame is answered as a prompt, which signs it. A zero-cost one bills no more.
+      const claimed = BigInt(payload.lastRequestCost!);
+      record.sellerBilledNothing = claimed === 0n;
+      if (claimed > 0n && claimed < record.olderSellerCostUsdc!) record.olderSellerCostUsdc = claimed;
+      if (record.olderSellerCostUsdc! <= record.countedUsdc) {
+        ledger!.delete(payload.requestId!);
+        this._retireWorkerDeliveryIfPaid(sellerPeerId, payload.requestId);
+      }
+      payload = { ...payload, lastRequestCost: undefined, billingUsage: undefined };
+      record = undefined;
+    }
     if (hasPositiveCost(payload.lastRequestCost) && !record) {
       debugWarn(
         `[BuyerPayment] Refusing NeedAuth from ${sellerPeerId.slice(0, 12)}... claiming a cost for request ` +
