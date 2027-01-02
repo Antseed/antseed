@@ -334,3 +334,23 @@ export function stripInternalToolCalls(
     ...(wasStripped && !hasRemainingToolUse ? { stop_reason: 'end_turn' } : {}),
   };
 }
+
+/** Check if an Anthropic content block holds thinking, readable or redacted. */
+export function isThinkingBlock(block: { type?: unknown } | null | undefined): boolean {
+  return block?.type === 'thinking' || block?.type === 'redacted_thinking';
+}
+
+/**
+ * Strip thinking blocks from an Anthropic response produced after a hidden
+ * tool round. Their signatures cover the tool call and result, which the buyer
+ * never sees, so Claude refuses them when the buyer sends the answer back.
+ */
+export function stripThinkingBlocks(
+  responseBody: Record<string, unknown>,
+  format: RequestFormat,
+): Record<string, unknown> {
+  if (format !== 'anthropic' || !Array.isArray(responseBody.content)) return responseBody;
+  const content = responseBody.content as { type?: unknown }[];
+  if (!content.some(isThinkingBlock)) return responseBody;
+  return { ...responseBody, content: content.filter(block => !isThinkingBlock(block)) };
+}

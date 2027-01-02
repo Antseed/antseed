@@ -13,6 +13,7 @@
 | --- | --- |
 | The agent's prompt comes first. The buyer's system prompt follows, wrapped as client context. | `src/system-prompt.test.ts` |
 | A response mixing internal and buyer tool calls ends the loop and the internal call is not run, because a re-prompt would leave the buyer's call without a result. | `src/provider.test.ts`, `src/tools.test.ts` |
+| Anthropic thinking produced after a hidden tool round never reaches the buyer, because its signature covers the hidden call. Streamed content blocks are numbered by their position in the buyer's message. | `src/agent-loop.test.ts` |
 | Discovery metadata is forwarded one field at a time, so a new `Provider` field needs its own line in `provider.ts`. | `src/provider.test.ts` |
 | Sellers run `runAgentLoopStream`, not the buffered loop: the node passes stream callbacks on every request, and each round sets `stream: true`. | review only |
 | Any path other than chat completions or responses is handled as Anthropic format. | review only |
