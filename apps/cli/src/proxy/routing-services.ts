@@ -1,7 +1,6 @@
 import { buildNetworkServiceOffers, evaluateUnitBilling, isRouteFreeByPrice, routingProtocolOf, routingWireProtocol, validateUnitBillingModelForProtocolV1, type AntseedNode, type PeerInfo, type RoutingProtocol, type RoutingServiceTarget } from '@antseed/node'
 import { candidatePricing, routerModelResolver, routingClientAdapter, type ModelRoutingClientApi } from '@antseed/router-core'
 import { RoutingModelsCache } from './router-execution.js'
-import { offerForChat } from './routing.js'
 
 type PeerProvider = NonNullable<PeerInfo['metadata']>['providers'][number]
 
@@ -62,21 +61,12 @@ export function routingServiceFreeStatus(peer: PeerInfo, provider: string, servi
   return isRouteFreeByPrice(peer, entry.provider.provider, entry.serviceId, entry.protocol) ? 'free' : 'paid'
 }
 
-/** Offers as chat uses them, since a router picks models for chat, also ones a seller announces first over another API. */
-export function chatOffersOf(peers: PeerInfo[], offers = buildNetworkServiceOffers(peers)) {
-  const peerById = new Map<string, PeerInfo>(peers.map(peer => [peer.peerId, peer]))
-  return offers.map((offer) => {
-    const peer = peerById.get(offer.peerId)
-    return peer ? offerForChat(peer, offer, 'openai-chat-completions') : offer
-  })
-}
-
 export async function buildRoutingServices(
   peers: PeerInfo[],
   client: ModelRoutingClientApi,
   node: Pick<AntseedNode, 'sendRequest'>,
   modelsCache = new RoutingModelsCache(),
-  chatOffers = chatOffersOf(peers),
+  offers = buildNetworkServiceOffers(peers),
 ) {
   const services = peers.flatMap(peer => routingServicesOf(peer).flatMap((entry) => {
     const price = rankingPriceUsdc(peer, entry)
@@ -93,7 +83,7 @@ export async function buildRoutingServices(
     }
     try {
       const resolveModel = routerModelResolver(await modelsCache.get(client, target, peers, node))
-      const models = [...new Map(chatOffers.filter(offer => offer.type === 'text' && resolveModel(offer.serviceId, offerPricing(offer)))
+      const models = [...new Map(offers.filter(offer => offer.type === 'text' && resolveModel(offer.serviceId, offerPricing(offer)))
         .map(({ provider, serviceId }) => [JSON.stringify([provider, serviceId]), { provider, serviceId }])).values()]
       return { ...service, catalog: { models }, catalogExpiresAt: modelsCache.expiresAt(target), catalogError: undefined }
     } catch (error) {

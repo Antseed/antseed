@@ -411,10 +411,6 @@ describe('BuyerRequestHandler payment demand on a route chosen as free', () => {
     expect((await handler.sendRequest(makePeer(), retrieve)).statusCode).toBe(200);
     expect(handle402).toHaveBeenCalledOnce();
     expect(sendProxyRequest).toHaveBeenCalledTimes(2);
-    // A seller that no longer states unit prices can't be asked for it.
-    const { providerServiceUnitBillingModels: _withdrawn, ...unpriced } = makePeer();
-    await expect(handler.sendRequest(unpriced, retrieve)).rejects.toThrow('Video requests require advertised unit pricing');
-    expect(sendProxyRequest).toHaveBeenCalledTimes(2);
   });
 });
 

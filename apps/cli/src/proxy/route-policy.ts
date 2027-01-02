@@ -101,12 +101,6 @@ export interface PolicyPeerFacts {
   /** Highest per-image price the offer can charge (null for non-image offers). */
   imageUsdPerImage: number | null
   /**
-   * Set on a route billed per unit alone, as speech and video are: no token price applies to it, even one the offer
-   * lists for chat. `missing` when it states no price per unit though it isn't free: `buyer-core` refuses to send a
-   * request it can't bill.
-   */
-  unitPrice?: 'stated' | 'missing'
-  /**
    * Whether `buyer-core`'s billing predicate (`isRouteFreeByPrice`) classifies
    * the resolved route as free (zero token pricing and absent/all-$0 unit model
    * for the target protocol). Set only when evaluating a free-only policy.
@@ -156,18 +150,9 @@ export function policyExclusionReasons(policy: RoutingPolicy, facts: PolicyPeerF
   return reasons
 }
 
-export type OfferPriceFacts = Pick<PolicyPeerFacts,
-  'inputUsdPerMillion' | 'outputUsdPerMillion' | 'cachedInputUsdPerMillion' | 'imageUsdPerImage' | 'unitPrice' | 'freeBillingRoute'>
-
-/** Why the policy's price caps exclude this offer; empty when they do not. */
-export function pricingExclusionReasons(policy: RoutingPolicy, facts: OfferPriceFacts): string[] {
+function pricingExclusionReasons(policy: RoutingPolicy, facts: PolicyPeerFacts): string[] {
   const freeOnly = isFreeOnlyPolicy(policy)
   if (freeOnly && facts.freeBillingRoute === true) return []
-  // Free-only caps still need a route known to be free.
-  if (!freeOnly && facts.unitPrice) {
-    const capsTokens = (policy.maxInputUsdPerMillion ?? policy.maxOutputUsdPerMillion ?? policy.maxCachedInputUsdPerMillion) !== undefined
-    return capsTokens && facts.unitPrice === 'missing' ? ['unit price unknown'] : []
-  }
   const reasons: string[] = []
   const isImageOffer = facts.imageUsdPerImage !== null
   if (isImageOffer) {
@@ -182,7 +167,7 @@ export function pricingExclusionReasons(policy: RoutingPolicy, facts: OfferPrice
   // Cached input is input: without its own cap, the input cap bounds it. A
   // seller without a cached-input price bills cached tokens at its input price,
   // so the cached-input cap judges that price; the input cap already did.
-  // Without either price nothing is over it.
+  // Without either price (speech and video bill per unit), nothing is over it.
   if (policy.maxCachedInputUsdPerMillion !== undefined) {
     reasons.push(...priceCapReasons('cached input', facts.cachedInputUsdPerMillion ?? facts.inputUsdPerMillion, policy.maxCachedInputUsdPerMillion, false))
   } else {

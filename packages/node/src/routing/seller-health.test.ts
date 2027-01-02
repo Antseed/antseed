@@ -650,34 +650,6 @@ describe('seller health', () => {
     expect(result.ordered.map((s) => s.peerId[0])).toEqual(['a', 'b']);
   });
 
-  it('never probes a seller expected to refuse the request, and keeps it as the fallback', () => {
-    const book = new SellerHealthBook();
-    const known = seller('a', 0.1, 0.3, { channelOpen: true });
-    const marked = seller('b', 1, 3, { channelOpen: true, refuses: true });
-    const idle = seller('c', 2, 6, { channelOpen: true });
-    book.recordSuccess(known.peerId, 'model-x', NOW, { firstTokenMs: 1000, streamed: true });
-    const probing = (sellers: typeof known[]) => orderAdaptiveRoutes(sellers, (s) => s, book, SHAPE, { now: NOW, random: () => 0, explorationRate: 1 });
-    expect(probing([known, marked]).explored).toBeNull();
-    expect(probing([known, marked]).ordered).toEqual([known, marked]);
-    expect(probing([known, marked, idle]).explored).toBe(idle);
-    expect(probing([known, { ...marked, refuses: false }]).explored).not.toBeNull();
-  });
-
-  it('a seller expected to refuse the request goes after healthy ones that are not, also after one with no room, and before failing ones', () => {
-    const book = new SellerHealthBook();
-    const full = seller('a', 1, 3, { saturated: true });
-    const refusing = seller('b', 0.1, 0.3, { refuses: true });
-    const failing = seller('c', 0.1, 0.3);
-    for (let i = 0; i < 6; i += 1) book.recordFailure(failing.peerId, 'model-x', NOW, 'HTTP 500');
-    for (const draw of [0, 0.5, 0.99]) {
-      const result = order([refusing, failing, full], book, { random: () => draw, spreadTolerance: 100 });
-      expect(result.ordered.map((s) => s.peerId[0])).toEqual(['a', 'b', 'c']);
-      expect(result.pool).toEqual([full]);
-    }
-    const roomy = seller('d', 2, 6);
-    expect(order([refusing, full, roomy], book).ordered.map((s) => s.peerId[0])).toEqual(['d', 'a', 'b']);
-  });
-
   it('the only open-channel seller in the pool goes first even when a seller needing a new channel scores better', () => {
     const book = new SellerHealthBook();
     const closedLeader = seller('a', 0.1, 0.3, { channelOpen: false });

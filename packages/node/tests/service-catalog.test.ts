@@ -2,7 +2,6 @@ import { describe, expect, it } from 'vitest';
 import { canonicalModelKey } from '../src/model-identity.js';
 import {
   buildNetworkServiceOffers,
-  narrowServiceOffer,
   selectLowestPricedCanonicalOffers,
   withServiceCatalogMemo,
   type NetworkServiceCatalogPeer,
@@ -130,24 +129,6 @@ describe('network service catalog', () => {
     expect(offer({ other, openai })?.cachedInputUsdPerMillion).toBeUndefined();
     // Without prices of its own it is billed at the peer-wide defaults.
     expect(offer({ other })).toMatchObject({ inputUsdPerMillion: 2, outputUsdPerMillion: 3, cachedInputUsdPerMillion: 9 });
-  });
-
-  it('narrows an offer to the one its seller would have through only those protocols', () => {
-    const perUnit = (unit: string, priceUsd: number) => ({ version: 1, components: [{ unit, priceUsd }] });
-    const seller = (protocols: string[], billing: Record<string, ReturnType<typeof perUnit>>) => peer({
-      providerPricing: { openai: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } } },
-      providerServiceApiProtocols: { openai: { services: { model: protocols } } },
-      providerServiceUnitBillingModels: { openai: { services: { model: billing } } },
-    });
-    const image = { 'openai-images': perUnit('output_images', 0.04) };
-    const speech = { 'openai-audio-speech': perUnit('input_characters', 0.001) };
-    for (const first of ['openai-images', 'openai-audio-speech']) {
-      const mixed = seller([first, 'openai-chat-completions'], { ...image, ...speech });
-      const [offer] = buildNetworkServiceOffers([mixed]);
-      for (const [protocol, billing] of [['openai-chat-completions', {}], ['openai-images', image], ['openai-audio-speech', speech]] as const) {
-        expect(narrowServiceOffer(mixed, offer!, [protocol])).toEqual(buildNetworkServiceOffers([seller([protocol], billing)])[0]);
-      }
-    }
   });
 
   it('does not assign every legacy service only to the first provider', () => {

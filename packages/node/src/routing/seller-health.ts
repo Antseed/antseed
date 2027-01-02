@@ -350,11 +350,6 @@ export type AdaptiveRouteInput = {
   saturated?: boolean
   /** How the seller says this model served all its buyers lately (its signed metadata). */
   reported?: ReportedPerformance | null
-  /**
-   * This seller is expected to refuse the request. It is never probed, and goes after the healthy sellers that are
-   * not, also after ones with no room: it stays in the order as a fallback.
-   */
-  refuses?: boolean
 }
 
 /** The seller-announced figures routing uses; see `ServicePerformance`. */
@@ -539,7 +534,6 @@ export function orderAdaptiveRoutes<T>(
     scoreAdaptiveRoute(inputs.get(candidate)!, stats.get(candidate)!, shape, network, now, options.timeValueUsdPerSecond),
   ]))
 
-  const refuses = (candidate: T): boolean => inputs.get(candidate)!.refuses === true
   // Priced sellers first, then by expected cost; ties keep the incoming order.
   const position = new Map(candidates.map((candidate, index) => [candidate, index]))
   const byScore = (a: T, b: T): number => Number(scores.get(a)!.expectedPriceUsd === null) - Number(scores.get(b)!.expectedPriceUsd === null)
@@ -549,7 +543,7 @@ export function orderAdaptiveRoutes<T>(
   const ready = candidates.filter((candidate) => !inputs.get(candidate)!.coolingDown)
   const saturated = (candidate: T): boolean => inputs.get(candidate)!.saturated === true
   const healthy = ready.filter((candidate) => !scores.get(candidate)!.unhealthy)
-    .sort((a, b) => Number(refuses(a)) - Number(refuses(b)) || Number(saturated(a)) - Number(saturated(b)) || byScore(a, b))
+    .sort((a, b) => Number(saturated(a)) - Number(saturated(b)) || byScore(a, b))
   const unhealthy = ready.filter((candidate) => scores.get(candidate)!.unhealthy).sort(byScore)
 
   const leader = healthy[0]
@@ -557,8 +551,7 @@ export function orderAdaptiveRoutes<T>(
   const leaderPriced = leader ? scores.get(leader)!.expectedPriceUsd !== null : false
   let pool = best === null ? [] : healthy.filter((candidate) => scores.get(candidate)!.score <= best * (1 + tolerance)
     && (scores.get(candidate)!.expectedPriceUsd !== null) === leaderPriced
-    && saturated(candidate) === saturated(leader!)
-    && refuses(candidate) === refuses(leader!))
+    && saturated(candidate) === saturated(leader!))
   // Spreading must not open payment channels for its own sake: share traffic
   // among sellers the buyer already pays, and only reserve on a new seller
   // when it is the best choice outright (or failover needs it).
@@ -584,11 +577,10 @@ export function orderAdaptiveRoutes<T>(
   let explored: T | null = null
   // Probes are separate requests, never a turn of an ongoing conversation
   // (that would move it off its cached seller), never open a channel, and
-  // never go to a seller already at its concurrency limit or one that is
-  // expected to refuse the request.
+  // never go to a seller already at its concurrency limit.
   if (pool.length > 0 && !options.affinityKey && explorationRate > 0 && random() < explorationRate) {
     explored = ready.filter((candidate) => !pool.includes(candidate) && scores.get(candidate)!.stale
-      && channelOpen(candidate) !== false && !saturated(candidate) && !refuses(candidate)).sort(byScore)[0] ?? null
+      && channelOpen(candidate) !== false && !saturated(candidate)).sort(byScore)[0] ?? null
     if (explored) ordered = [explored, ...ordered.filter((candidate) => candidate !== explored)]
   }
   return { ordered, scores, pool, explored }

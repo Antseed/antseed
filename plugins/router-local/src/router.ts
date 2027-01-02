@@ -1,5 +1,3 @@
-// Not from `@antseed/node`: this plugin also runs on versions of it that do not export these.
-import { headerValue, isAudioSpeechProtocol, requestService, unitPriceFacts, unitRequestUsd, type UnitPriceFacts } from '@antseed/api-adapter';
 import {
   detectRequestServiceApiProtocol,
   isNativeVideoProtocol,
@@ -44,8 +42,6 @@ export class LocalRouter implements Router {
   private readonly _now: () => number;
   private readonly _weights: Partial<ScoringWeights> | undefined;
   private readonly _metrics: PeerMetricsTracker;
-  /** The service each request names, and what its unit price depends on once asked, so an upload is read once however many sellers are judged. Kept per request (`key`): a caller may reuse the array for its next one, but must not change it under the same `requestId`, method, path, content type and `x-antseed-service`. */
-  private readonly _requestedServices = new WeakMap<Uint8Array, { key: string; service: string | null; unitFacts?: UnitPriceFacts | null }>();
 
   constructor(config?: LocalRouterConfig) {
     this._minReputation = config?.minReputation ?? 0;
@@ -75,7 +71,7 @@ export class LocalRouter implements Router {
     const requestedService = this._extractRequestedService(req);
     // A native video request reaches only upstreams serving its protocol, so that route's health counts.
     const requestProtocol = detectRequestServiceApiProtocol(req);
-    const routeProtocol = isNativeVideoProtocol(requestProtocol) ? requestProtocol : undefined;
+    const routeProtocol = requestProtocol && isNativeVideoProtocol(requestProtocol) ? requestProtocol : undefined;
 
     const candidates: {
       peer: PeerInfo;
@@ -95,7 +91,7 @@ export class LocalRouter implements Router {
       }
 
       // Provider availability filter (automatic selection skips failing services)
-      const provider = this._selectProviderForPeer(req, peer, requestedService, { automatic: true, protocol: routeProtocol });
+      const provider = this._selectProviderForPeer(peer, requestedService, { protocol: routeProtocol });
       if (!provider) {
         continue;
       }
@@ -106,8 +102,8 @@ export class LocalRouter implements Router {
         continue;
       }
 
-      if (!this._isBilledByUnit(req, peer, provider, requestedService, requestProtocol)
-        && this._maxPriceRejection(offer, this._resolveBuyerMaxPrice(provider, requestedService)) !== null) {
+      const max = this._resolveBuyerMaxPrice(provider, requestedService);
+      if (this._maxPriceRejection(offer, max) !== null) {
         continue;
       }
 
@@ -174,52 +170,58 @@ export class LocalRouter implements Router {
   /** Why `allowsPeerForPricing` rejects this peer, or null when it is allowed. */
   private _pricingRejection(req: SerializedHttpRequest, peer: PeerInfo): string | null {
     const requestedService = this._extractRequestedService(req);
-    const protocol = detectRequestServiceApiProtocol(req);
-    const provider = this._selectProviderForPeer(req, peer, requestedService, { protocol: isNativeVideoProtocol(protocol) ? protocol : undefined });
+    // A request naming its provider is priced through that provider.
+    const provider = this._namedProvider(req, peer) ?? this._selectProviderForPeer(peer, requestedService);
     if (!provider) return 'no provider for this model';
     const offer = this._resolvePeerOfferPrice(peer, provider, requestedService);
     if (!offer) return 'no valid price advertised';
-    if (this._isBilledByUnit(req, peer, provider, requestedService, protocol)) return null;
     return this._maxPriceRejection(offer, this._resolveBuyerMaxPrice(provider, requestedService));
+  }
+
+  private _namedProvider(req: SerializedHttpRequest, peer: PeerInfo): string | null {
+    const named = Object.entries(req.headers).find(([name]) => name.toLowerCase() === 'x-antseed-provider')?.[1]?.trim().toLowerCase();
+    if (!named) return null;
+    return peer.providers.map((provider) => provider.trim()).find((provider) => provider.toLowerCase() === named) ?? null;
   }
 
   private _effectiveReputation(p: PeerInfo): number {
     return normalizedModelReputationScore(p) ?? 0;
   }
 
-  /** The service a request names, in its body or for a video retrieve in its header, read as billing reads it, so the price judged is the price billed. */
   private _extractRequestedService(req: SerializedHttpRequest): string | null {
-    return this._readRequest(req).service;
-  }
+    const contentType = req.headers['content-type'] ?? req.headers['Content-Type'] ?? '';
+    if (!contentType.toLowerCase().includes('application/json')) {
+      return null;
+    }
 
-  private _readRequest(req: SerializedHttpRequest): { service: string | null; unitFacts?: UnitPriceFacts | null } {
-    const key = JSON.stringify([req.requestId, req.method, req.path, headerValue(req.headers, 'content-type'), headerValue(req.headers, 'x-antseed-service')]);
-    const known = this._requestedServices.get(req.body);
-    if (known?.key === key) return known;
-    const read = { key, service: requestService(req) ?? null };
-    this._requestedServices.set(req.body, read);
-    return read;
+    try {
+      const parsed = JSON.parse(new TextDecoder().decode(req.body)) as unknown;
+      if (!parsed || typeof parsed !== 'object') {
+        return null;
+      }
+      const service = (parsed as Record<string, unknown>)['model'];
+      return typeof service === 'string' && service.trim().length > 0 ? service.trim() : null;
+    } catch {
+      return null;
+    }
   }
 
   /**
-   * The provider to price and send `requestedService` through: the one the
-   * request names, if any, and no other when this seller lacks it. A healthy one
+   * The provider to price and send `requestedService` through. A healthy one
    * is preferred; only automatic selection (`automatic`) drops a service the
    * seller's own health check reports failing on every provider that can
    * serve it (for a native video request, every provider serving its
-   * `protocol`), so pricing and policy checks still allow a pinned request to
+   * protocol), so pricing and policy checks still allow a pinned request to
    * reach it.
    */
   private _selectProviderForPeer(
-    req: SerializedHttpRequest,
     peer: PeerInfo,
     requestedService: string | null,
-    { automatic = false, protocol }: { automatic?: boolean; protocol?: ServiceApiProtocol } = {},
+    automatic?: { protocol?: ServiceApiProtocol },
   ): string | null {
-    const named = headerValue(req.headers, 'x-antseed-provider').trim().toLowerCase();
     const availableProviders = peer.providers
       .map((provider) => provider.trim())
-      .filter((provider) => provider.length > 0 && (!named || provider.toLowerCase() === named));
+      .filter((provider) => provider.length > 0);
 
     // The seller's own health check says this provider cannot serve it right now.
     const isFailing = (provider: string): boolean => requestedService !== null
@@ -238,8 +240,8 @@ export class LocalRouter implements Router {
     ];
     const listed = ordered.length > 0 ? ordered : availableProviders;
     // A native video request can only go through a provider serving its protocol.
-    const servesProtocol = (provider: string): boolean => protocol !== undefined && requestedService !== null
-      && Boolean(peer.providerServiceApiProtocols?.[provider]?.services?.[requestedService]?.includes(protocol));
+    const servesProtocol = (provider: string): boolean => automatic?.protocol !== undefined && requestedService !== null
+      && Boolean(peer.providerServiceApiProtocols?.[provider]?.services?.[requestedService]?.includes(automatic.protocol));
     const candidates = listed.some(servesProtocol) ? listed.filter(servesProtocol) : listed;
     const healthy = candidates.find((provider) => !isFailing(provider));
     if (healthy) return healthy;
@@ -324,31 +326,17 @@ export class LocalRouter implements Router {
     );
   }
 
-  /** Whether a request is billed per unit alone, never by token: speech and video are, when the seller states a unit price that covers it. */
-  private _isBilledByUnit(req: SerializedHttpRequest, peer: PeerInfo, provider: string, service: string | null, protocol: ServiceApiProtocol | null): boolean {
-    if (service === null || (!isAudioSpeechProtocol(protocol) && !isNativeVideoProtocol(protocol))) return false;
-    const model = peer.providerServiceUnitBillingModels?.[provider]?.services?.[service]?.[protocol];
-    if (!model) return false;
-    const read = this._readRequest(req);
-    if (read.unitFacts === undefined) read.unitFacts = unitPriceFacts(req);
-    // A request that can't be read is left to billing, which says why.
-    return read.unitFacts === null
-      || unitRequestUsd(read.unitFacts, service, model.components, peer.providerServiceCapabilities?.[provider]?.services?.[service]?.video) !== null;
-  }
-
-  /** Which of the offer's token prices exceeds the buyer's cap, or null when none does. */
+  /** Which of the offer's prices exceeds the buyer's cap, or null when none does. */
   private _maxPriceRejection(offer: TokenPricingUsdPerMillion, max: TokenPricingUsdPerMillion): string | null {
     const maxCachedInput = max.cachedInputUsdPerMillion ?? max.inputUsdPerMillion;
-    // A seller that names no cached price bills cached input at its input price.
-    const cachedInput = offer.cachedInputUsdPerMillion ?? offer.inputUsdPerMillion;
     if (offer.inputUsdPerMillion > max.inputUsdPerMillion) {
       return `input price ${formatUsd(offer.inputUsdPerMillion)} over buyer cap ${formatUsd(max.inputUsdPerMillion)}`;
     }
     if (offer.outputUsdPerMillion > max.outputUsdPerMillion) {
       return `output price ${formatUsd(offer.outputUsdPerMillion)} over buyer cap ${formatUsd(max.outputUsdPerMillion)}`;
     }
-    if (cachedInput > maxCachedInput) {
-      return `cached input price ${formatUsd(cachedInput)} over buyer cap ${formatUsd(maxCachedInput)}`;
+    if (offer.cachedInputUsdPerMillion != null && offer.cachedInputUsdPerMillion > maxCachedInput) {
+      return `cached input price ${formatUsd(offer.cachedInputUsdPerMillion)} over buyer cap ${formatUsd(maxCachedInput)}`;
     }
     return null;
   }

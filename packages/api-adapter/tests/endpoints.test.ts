@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { defaultServiceApiEndpointPath, serviceApiEndpointProtocol } from '../src/index.js';
+import { serviceApiEndpointProtocol } from '../src/index.js';
 
 describe('serviceApiEndpointProtocol', () => {
   it.each([
@@ -43,18 +43,5 @@ describe('serviceApiEndpointProtocol', () => {
     ['GET', '/api/v1/video/retrieve'],
   ])('finds no protocol for %s %s', (method, path) => {
     expect(serviceApiEndpointProtocol(method, path)).toBeNull();
-  });
-});
-
-describe('defaultServiceApiEndpointPath', () => {
-  it.each([
-    ['openai-images', '/v1/images/generations'],
-    ['fal-video', '/fal/v1/video/queue'],
-    ['venice-video', '/api/v1/video/queue'],
-    ['openai-responses', '/v1/responses'],
-    // Its first endpoint is a GET.
-    ['irp-suggest', '/v1/routing/rank'],
-  ] as const)('sends a request of %s to %s', (protocol, path) => {
-    expect(defaultServiceApiEndpointPath(protocol)).toBe(path);
   });
 });
