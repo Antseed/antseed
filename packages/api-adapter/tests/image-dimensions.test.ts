@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { parseExplicitImageSize, readImageDimensions, readImageDimensionsFromBase64 } from '../src/index.js';
+import { parseExplicitImageSize, readImageDimensions, readImageDimensionsFromBase64 } from '../src/image-dimensions.js';
 
 const ascii = (text: string): number[] => Array.from(text, (char) => char.charCodeAt(0));
 const be16 = (value: number): number[] => [(value >> 8) & 0xff, value & 0xff];

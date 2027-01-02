@@ -1374,7 +1374,7 @@ export class BuyerPaymentNegotiator {
     // on top of the input. Its charge for such an answer is judged by its own reading, the higher
     // one, so mixed versions keep working; a current seller bills the lower one.
     let olderSellerCostUsdc: bigint | undefined;
-    if (pricing && !unitBilling && !sizeMismatch && requestBody) {
+    if (pricing && !unitBilling && !sizeMismatch?.everyImage && requestBody) {
       const olderUsage = boundedUsage(
         usageForBilling(requestBody, response, extractUsageBeforeDetailsSubset).usage,
         requestBody.length,

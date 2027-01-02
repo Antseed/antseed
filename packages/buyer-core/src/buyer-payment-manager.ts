@@ -39,6 +39,7 @@ import {
   estimateCostFromBytes,
   computeCostUsdc,
   computeUsageCostUsdc,
+  freshInputTokensOf,
   type ServicePricing,
   type UsageCounts,
 } from './pricing.js';
@@ -227,17 +228,21 @@ export type PerRequestResponseStats = {
 
 /**
  * `claim` for an answer with refused images, without them: the accepted images at their exact price, and the tokens the
- * claim reports, each kind up to what the buyer counted.
+ * claim reports, each kind up to what the buyer counted. An older seller's fresh input is what the buyer counts as all
+ * of it (`olderSellerCostUsdc`).
  */
 function withoutRefusedImages(claim: NeedAuthPayload, record: DeliveredResponse, pricing: ServicePricing | null): { claim: NeedAuthPayload; cost: bigint } {
   const least = (a: bigint, b: bigint): bigint => (a < b ? a : b);
-  const freshOf = (input: bigint, cached: bigint): bigint => (input > cached ? input - cached : 0n);
   const seen = record.usage ?? { inputTokens: 0n, cachedInputTokens: 0n, outputTokens: 0n };
-  const claimedCached = BigInt(claim.cachedInputTokens ?? '0');
-  const claimedFresh = claim.freshInputTokens != null ? BigInt(claim.freshInputTokens) : freshOf(BigInt(claim.inputTokens ?? '0'), claimedCached);
-  const fresh = least(claimedFresh, freshOf(seen.inputTokens, seen.cachedInputTokens));
-  const cached = least(claimedCached, seen.cachedInputTokens);
-  const output = least(BigInt(claim.outputTokens ?? '0'), seen.outputTokens);
+  const claimed = {
+    inputTokens: BigInt(claim.inputTokens ?? '0'),
+    cachedInputTokens: BigInt(claim.cachedInputTokens ?? '0'),
+    outputTokens: BigInt(claim.outputTokens ?? '0'),
+    ...(claim.freshInputTokens != null ? { freshInputTokens: BigInt(claim.freshInputTokens) } : {}),
+  };
+  const fresh = least(freshInputTokensOf(claimed), record.olderSellerCostUsdc !== undefined ? seen.inputTokens : freshInputTokensOf(seen));
+  const cached = least(claimed.cachedInputTokens, seen.cachedInputTokens);
+  const output = least(claimed.outputTokens, seen.outputTokens);
   const tokens = { inputTokens: fresh + cached, freshInputTokens: fresh, cachedInputTokens: cached, outputTokens: output };
   const tokenCost = pricing ? computeUsageCostUsdc(tokens, pricing) : 0n;
   const cost = least(BigInt(claim.lastRequestCost ?? '0'), (record.imageCostUsdc ?? 0n) + tokenCost);
@@ -373,7 +378,8 @@ interface PendingReserveAuthorization {
  * live, before the write or during it.
  */
 type CommitOutcome = 'committed' | 'superseded' | 'retired';
-type DroppedCommit = Exclude<CommitOutcome, 'committed'>;
+/** `disputed`: images were refused while a higher amount was signed, so nothing was written and the amount is to be worked out again. */
+type DroppedCommit = Exclude<CommitOutcome, 'committed'> | 'disputed';
 
 /** requestId -> a verified worker answer's counted cost not yet credited to its worker, oldest first. */
 type WorkerCreditDue = Map<string, { worker: string; owed: bigint }>;
@@ -1175,7 +1181,7 @@ export class BuyerPaymentManager {
     const spendingAuth = await this._signAndCommitSpendingAuth(session, cumulativeAmount, currentMeta);
     if (spendingAuth === 'retired') throw writeDropped(sellerPeerId);
     // The higher authorization committed meanwhile was sent by its own writer.
-    if (spendingAuth === 'superseded') return session.sessionId;
+    if (typeof spendingAuth === 'string') return session.sessionId;
 
     paymentMux.sendSpendingAuth(spendingAuth);
 
@@ -1266,6 +1272,7 @@ export class BuyerPaymentManager {
       { due: credit.due, verifiedCost: reopened.verifiedCost },
     );
     if (spendingAuth === 'retired') throw writeDropped(sellerPeerId);
+    if (spendingAuth === 'disputed') return this._extendCurrentSpendingAuth(sellerPeerId, minBudgetPerRequest, paymentMux, targetCumulative, requestId);
     // A SpendingAuth committed while this one was signed already signed past the target.
     if (spendingAuth === 'superseded') return { sessionId: session.sessionId, topUp: extendNeedsTopUp };
     this._metadata.set(sellerPeerId, credit.metadata);
@@ -1625,19 +1632,14 @@ export class BuyerPaymentManager {
     // stored that the writer of its authorization has not adopted in memory yet.
     const stored = this._channelStore.getChannel(channel.sessionId);
     const refusedImages = channel.refusedImages || stored?.refusedImages;
-    // After refused images only what is owed raises the signed amount, answers not counted yet included: a restart
-    // forgets those, so the amount is stored as verified. The one unit that carries worker credit is not owed
-    // (see `_amountWithWorkerCredit`).
-    const signed = BigInt(channel.authMax);
-    const owed = channel.refusedImages && stored && signed > BigInt(stored.authMax) + 1n ? signed : 0n;
-    const knownCost = [verifiedCost, BigInt(stored?.verifiedCost ?? '0'), owed].reduce((a, b) => (a > b ? a : b));
+    const storedCost = BigInt(stored?.verifiedCost ?? '0');
     const snapshot: StoredChannel = {
       ...channel,
       tokensDelivered: sanitized.cumulativeInputTokens.toString(),
       previousConsumption: sanitized.cumulativeOutputTokens.toString(),
       requestCount: Number(sanitized.cumulativeRequestCount),
       latestMetadata: channel.latestMetadata ?? encodeMetadata(sanitized),
-      ...(refusedImages ? { refusedImages, verifiedCost: knownCost.toString() } : {}),
+      ...(refusedImages ? { refusedImages, verifiedCost: (verifiedCost > storedCost ? verifiedCost : storedCost).toString() } : {}),
     };
     if (this._channelStore.commitAuthorization) {
       await this._channelStore.commitAuthorization(snapshot, services);
@@ -1707,6 +1709,7 @@ export class BuyerPaymentManager {
     cumulativeAmount: bigint,
     metadata: SpendingAuthMetadata,
     workerCredit?: WorkerCreditState,
+    onlyCarriesCredit = false,
   ): Promise<SpendingAuthPayload | DroppedCommit> {
     const sanitizedMetadata = this._sanitizeMetadata(metadata);
     const spendingAuth = await this._signAndCommitSpendingAuth(
@@ -1714,6 +1717,7 @@ export class BuyerPaymentManager {
       cumulativeAmount,
       sanitizedMetadata,
       workerCredit,
+      onlyCarriesCredit,
     );
     if (typeof spendingAuth === 'string') return spendingAuth;
 
@@ -1724,12 +1728,14 @@ export class BuyerPaymentManager {
   /**
    * See `_commitLive` for a dropped commit. `workerCredit`, when the signing
    * step changes it, is stored in the same write as the authorization.
+   * `onlyCarriesCredit`: a higher amount pays for nothing (see `_amountWithWorkerCredit`).
    */
   private async _signAndCommitSpendingAuth(
     channel: StoredChannel,
     cumulativeAmount: bigint,
     metadata: SpendingAuthMetadata,
     workerCredit?: WorkerCreditState,
+    onlyCarriesCredit = false,
   ): Promise<SpendingAuthPayload | DroppedCommit> {
     const sanitizedMetadata = this._sanitizeMetadata(metadata);
     const metadataHash = computeMetadataHash(sanitizedMetadata);
@@ -1740,6 +1746,11 @@ export class BuyerPaymentManager {
       metadataHash,
     });
 
+    const paysMore = !onlyCarriesCredit && cumulativeAmount > this.getHighestSignedAmount(channel);
+    if (paysMore && !channel.refusedImages && this._channelStore.getChannel(channel.sessionId)?.refusedImages) return 'disputed';
+    // After refused images only what is owed is signed, answers not counted yet included. A restart forgets those, so
+    // the amount that pays them is stored as verified.
+    const verifiedCost = paysMore && channel.refusedImages ? cumulativeAmount : workerCredit?.verifiedCost;
     const outcome = await this._commitLive({
       ...channel,
       authMax: cumulativeAmount.toString(),
@@ -1748,7 +1759,7 @@ export class BuyerPaymentManager {
       latestMetadata: encodedMetadata,
       ...(workerCredit ? { workerCreditDue: this._encodeWorkerCredit(channel.peerId, workerCredit, cumulativeAmount) } : {}),
       updatedAt: Date.now(),
-    }, sanitizedMetadata, workerCredit?.verifiedCost);
+    }, sanitizedMetadata, verifiedCost);
     if (outcome !== 'committed') return outcome;
 
     return {
@@ -3031,6 +3042,8 @@ export class BuyerPaymentManager {
       // that row, or the commit below writes the pending reserve back.
       const current = this.getActiveSession(sellerPeerId);
       if (current?.sessionId !== session.sessionId) return false;
+      // Images refused during the read take back the overdraft in the amounts above.
+      if (current.refusedImages && !session.refusedImages) return this._signForNeedAuth(sellerPeerId, payload, paymentMux);
       session = current;
       if (!this._pendingReserveAuth.has(sellerPeerId)) confirmedDeposit = 0n;
       else if (ceiling - outstanding > confirmedDeposit) confirmedDeposit = ceiling - outstanding;
@@ -3096,6 +3109,7 @@ export class BuyerPaymentManager {
       newMeta,
       { due: credit.due, verifiedCost: nextVerifiedCost },
     );
+    if (spendingAuth === 'disputed') return this._signForNeedAuth(sellerPeerId, payload, paymentMux);
     if (typeof spendingAuth === 'string') return false;
     recordCommittedNeedAuth(credit, countedCosts);
     this._reportSpend({
@@ -3137,7 +3151,7 @@ export class BuyerPaymentManager {
     response: { requestId: string | null; usage: NonNullable<DeliveredResponse['usage']>; paymentMux: PaymentMux; onCommitted: () => void },
   ): Promise<void> {
     const amount = this._amountWithWorkerCredit(sellerPeerId, currentCumulative, currentCumulative, true);
-    const signed = await this._commitUpdatedSpendingAuth(session, sellerPeerId, amount, metadata, workerCredit);
+    const signed = await this._commitUpdatedSpendingAuth(session, sellerPeerId, amount, metadata, workerCredit, true);
     if (typeof signed === 'string') return;
     response.onCommitted();
     // The base unit that carries the credit is spent like any other, with the usage now signed.

@@ -478,7 +478,8 @@ export class BuyerRequestHandler {
     let streamedToCaller = false;
     // Images of another size than asked for are not paid for, and when all are, the caller gets an error instead and can
     // ask another seller. Reading an answer's images can take a while, so each is read once.
-    const imageSize = options?.controlPlane ? undefined : requestedImageSize(plainReq);
+    const requestFacts = billing?.requestFacts;
+    const imageSize = options?.controlPlane ? undefined : requestedImageSize(plainReq, requestFacts?.kind === 'image' ? requestFacts.image : undefined);
     let checkedAnswer: { body: Uint8Array; images: CheckedImageAnswer | null } | null = null;
     const checkedImagesOf = (answer: SerializedHttpResponse): CheckedImageAnswer | null => {
       if (checkedAnswer?.body !== answer.body) checkedAnswer = { body: answer.body, images: checkSizedImageAnswer(imageSize, answer) };

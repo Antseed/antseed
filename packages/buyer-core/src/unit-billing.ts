@@ -62,13 +62,9 @@ export interface CapturedUnitBillingContext {
   requestFacts: BillingRequestFacts;
 }
 
-export interface FinalUnitBillingResult {
-  usage: UnitBillingUsage;
-  tokenUsage: TokenUsage;
+export interface FinalUnitBillingResult extends MeasuredUnitUsage {
   costUsdc: bigint;
   billingUsage: UnitBillingUsageReportV1;
-  /** Set when images of another size than the request's came back: those are not billed. */
-  imageSizeMismatch?: ImageSizeMismatch;
 }
 
 export interface CaptureUnitBillingArgs {
@@ -85,6 +81,7 @@ export interface CaptureUnitBillingArgs {
 export interface MeasuredUnitUsage {
   usage: UnitBillingUsage;
   tokenUsage: TokenUsage;
+  /** Set when images of another size than the request's came back: those are not billed. */
   imageSizeMismatch?: ImageSizeMismatch;
 }
 
@@ -375,13 +372,7 @@ export function computeFinalUnitBilling(
   // ignores the measured seconds.
   const usage = usageForModel(model, responseUsage.usage);
   const costUsdc = evaluateUnitBilling(model, context, usage);
-  return {
-    usage,
-    tokenUsage: responseUsage.tokenUsage,
-    costUsdc,
-    billingUsage: unitUsageToBillingReport(usage),
-    ...(responseUsage.imageSizeMismatch ? { imageSizeMismatch: responseUsage.imageSizeMismatch } : {}),
-  };
+  return { ...responseUsage, usage, costUsdc, billingUsage: unitUsageToBillingReport(usage) };
 }
 
 export function estimateUnitRequestCost(

@@ -362,16 +362,17 @@ describe('completed-request seller payments', () => {
         expect(vi.mocked(harness.spm.recordSpend).mock.calls.map(([, amount]) => amount)).toEqual([charged]);
       });
 
-      it('leaves the buyer its token limit when a stream of images of the wrong size ends', async () => {
-        const harness = unitHarness({ sellerBuyerLimiter: new SellerBuyerLimiter({ maxTokensPerBuyer: 13_000 }, () => null) });
+      // The next request reserves 8,192 output tokens, so it fits only when the 4,210 of the first do not count.
+      it.each([[1280, 720, 200], [1536, 1024, 429]])('answers the next request after a stream of a %dx%d image with %d, by the token limit that is left', async (firstWidth, firstHeight, next) => {
+        const harness = unitHarness({ sellerBuyerLimiter: new SellerBuyerLimiter({ maxTokensPerBuyer: 12_000 }, () => null) });
         harness.provider.serviceUnitBillingModels = {};
         harness.provider.pricing = { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 } };
         const statuses: number[] = [];
-        for (const [requestId, width, height] of [['wrong', 1280, 720], ['right', 1536, 1024]] as const) {
+        for (const [requestId, width, height] of [['first', firstWidth, firstHeight], ['next', 1536, 1024]] as const) {
           harness.provider.handleRequestStream = streamImage(width, height);
           statuses.push((await harness.send(requestId, { ...generation(), body: json({ model: 'image', prompt: 'A tree', size: '1536x1024', stream: true }) })).statusCode);
         }
-        expect(statuses).toEqual([200, 200]);
+        expect(statuses).toEqual([200, next]);
       });
 
       it.each([[1280, 720, true], [1536, 1024, false]])('reports a free stream of a %dx%d image as failed: %s', async (width, height, failed) => {
