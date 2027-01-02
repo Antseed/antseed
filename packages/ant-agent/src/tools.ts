@@ -10,6 +10,12 @@ export function detectRequestFormat(path?: string): RequestFormat {
 
 export const TOOL_PREFIX = 'antseed_';
 
+/** Whether a tool, a choice of one or a call of one is of the agent's own tools. */
+export function isAgentTool(tool: unknown): boolean {
+  const { name, function: fn } = (tool ?? {}) as { name?: unknown; function?: { name?: unknown } | null };
+  return String(fn?.name ?? name).startsWith(TOOL_PREFIX);
+}
+
 /** Result of executing an internal tool call. */
 export interface ToolResult {
   id: string;
@@ -77,6 +83,7 @@ export function isToolChoiceForced(body: Record<string, unknown>): boolean {
   if (tc === 'none') return true;
   if (typeof tc === 'string') return false;
   const obj = tc as Record<string, unknown>;
+  if (obj.type === 'none') return true;
   if (obj.type === 'tool' && typeof obj.name === 'string') return true;
   if (obj.type === 'function') {
     const fn = obj.function as Record<string, unknown> | undefined;
@@ -115,6 +122,44 @@ export function injectTools(
   return { ...body, tools: existing };
 }
 
+/**
+ * The body of the call that has to answer, because no tool of the agent runs after it: the reverse of `injectTools`,
+ * or `body` itself if it has none of the agent's tools. A Messages request without any tool of the buyer's keeps the
+ * definitions and forbids to call them instead: that API can refuse the tool calls of earlier rounds if the request
+ * defines no tools.
+ */
+export function disableAgentTools(body: Record<string, unknown>, format: RequestFormat): Record<string, unknown> {
+  const { tools, tool_choice: choice, parallel_tool_calls: parallel, ...rest } = body;
+  const all = Array.isArray(tools) ? tools as unknown[] : [];
+  const buyerTools = all.filter((tool) => !isAgentTool(tool));
+  if (buyerTools.length === all.length && !isAgentTool(choice)) return body;
+  if (buyerTools.length === 0) return format === 'anthropic' && all.length > 0 ? { ...body, tool_choice: { type: 'none' } } : rest;
+  return {
+    ...rest,
+    tools: buyerTools,
+    ...(choice !== undefined && !isAgentTool(choice) ? { tool_choice: choice } : {}),
+    ...(parallel !== undefined ? { parallel_tool_calls: parallel } : {}),
+  };
+}
+
+/** The fields a chat request can have its output limit in. Reasoning models of OpenAI refuse `max_tokens`, and some other upstreams know nothing else. */
+export type ChatOutputLimitField = 'max_completion_tokens' | 'max_tokens';
+
+/** `body` with room for no more than `tokens` of output in an answer. A limit it has stays if it is lower. A chat without one gets it in `chatField`. */
+export function withOutputLimit(body: Record<string, unknown>, format: RequestFormat, tokens: number, chatField: ChatOutputLimitField = 'max_completion_tokens'): Record<string, unknown> {
+  const added = format === 'openai-responses' ? 'max_output_tokens' : format === 'anthropic' ? 'max_tokens' : chatField;
+  const given = (format === 'openai' ? ['max_tokens', 'max_completion_tokens'] : [added]).filter((field) => typeof body[field] === 'number');
+  const limits = (given.length > 0 ? given : [added]).map((field) => [field, Math.min(tokens, (body[field] as number | undefined) ?? tokens)]);
+  const limited: Record<string, unknown> = { ...body, ...Object.fromEntries(limits) as Record<string, number> };
+  // An upstream that only takes the added field can refuse the other one even if it is null.
+  const other = chatField === 'max_tokens' ? 'max_completion_tokens' : 'max_tokens';
+  if (format === 'openai' && given.length === 0 && body[other] == null) delete limited[other];
+  const thinking = body.thinking as { budget_tokens?: unknown } | null | undefined;
+  if (format !== 'anthropic' || typeof thinking?.budget_tokens !== 'number' || thinking.budget_tokens < tokens) return limited;
+  // That API refuses a thinking budget that is not below the limit, and one under 1,024 tokens.
+  return { ...limited, thinking: tokens > 2_048 ? { ...thinking, budget_tokens: Math.floor(tokens / 2) } : { type: 'disabled' } };
+}
+
 // ─── Response inspection ────────────────────────────────────────
 
 /**
@@ -125,7 +170,7 @@ export function inspectResponse(
   format: RequestFormat,
 ): LoopAction {
   const allCalls = extractToolCalls(responseBody, format);
-  const internalCalls = allCalls.filter(c => c.name.startsWith(TOOL_PREFIX));
+  const internalCalls = allCalls.filter(isAgentTool);
   const hasBuyerCalls = allCalls.length > internalCalls.length;
 
   if (internalCalls.length === 0) return { type: 'done' };
@@ -203,7 +248,7 @@ export async function executeTools(
   tools: AntAgentTool[],
 ): Promise<ToolResult[]> {
   return Promise.all(calls.map(async (call) => {
-    const unprefixed = call.name.startsWith(TOOL_PREFIX)
+    const unprefixed = isAgentTool(call)
       ? call.name.slice(TOOL_PREFIX.length)
       : call.name;
     const tool = tools.find(t => t.name === unprefixed);
@@ -295,7 +340,7 @@ export function stripInternalToolCalls(
       if (!choice.message?.tool_calls) return choice;
       const msg = { ...choice.message };
       msg.tool_calls = (msg.tool_calls as { function: { name: string } }[]).filter(
-        tc => !tc.function.name.startsWith(TOOL_PREFIX),
+        tc => !isAgentTool(tc),
       );
       if ((msg.tool_calls as unknown[]).length === 0) {
         delete msg.tool_calls;
@@ -310,7 +355,7 @@ export function stripInternalToolCalls(
     const output = responseBody.output as { type: string; name?: string }[] | undefined;
     if (!output) return responseBody;
     const filtered = output.filter(
-      item => !(item.type === 'function_call' && item.name?.startsWith(TOOL_PREFIX)),
+      item => !(item.type === 'function_call' && isAgentTool(item)),
     );
     const wasStripped = filtered.length < output.length;
     const hasRemainingFunctionCall = filtered.some(i => i.type === 'function_call');
@@ -324,7 +369,7 @@ export function stripInternalToolCalls(
   const content = responseBody.content as { type: string; name?: string }[] | undefined;
   if (!content) return responseBody;
   const filtered = content.filter(
-    block => !(block.type === 'tool_use' && block.name?.startsWith(TOOL_PREFIX)),
+    block => !(block.type === 'tool_use' && isAgentTool(block)),
   );
   const wasStripped = filtered.length < content.length;
   const hasRemainingToolUse = filtered.some(b => b.type === 'tool_use');

@@ -12,6 +12,7 @@ import { validateMetadata } from '../src/discovery/metadata-validator.js';
 import { mergeProviderAnnouncements, type PeerMetadata, type ProviderAnnouncement } from '../src/discovery/peer-metadata.js';
 import { buildNetworkServiceOffers } from '../src/discovery/service-catalog.js';
 import { MIN_REPORTED_REQUESTS, SELLER_SUCCESS_PRIOR, SellerHealthBook, orderAdaptiveRoutes, scoreAdaptiveRoute } from '../src/routing/seller-health.js';
+import { sellerConnection } from './helpers/seller-connection.js';
 
 const NOW = 1_800_000_000_000;
 
@@ -495,7 +496,7 @@ describe('seller request handler', () => {
       servicePerformance: tracker,
       emit: () => false,
     });
-    const conn = { send: vi.fn(), hasRemoteCapability: vi.fn(() => false) };
+    const conn = sellerConnection();
     const { mux } = handler.handleConnection(conn as any, '22'.repeat(20), { sendNeedAuth: vi.fn(), sendPaymentRequired: vi.fn() } as any, new VerificationMux(conn as any));
     await mux.handleFrame({
       type: MessageType.HttpRequest,

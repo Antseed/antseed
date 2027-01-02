@@ -6,6 +6,7 @@ import { SellerRequestHandler } from '../src/seller-request-handler.js';
 import { MessageType } from '../src/types/protocol.js';
 import type { Provider } from '../src/interfaces/seller-provider.js';
 import { VerificationMux } from '../src/verification/index.js';
+import { sellerConnection } from './helpers/seller-connection.js';
 
 const BLOCKED = '22'.repeat(20);
 const OTHER = '33'.repeat(20);
@@ -39,7 +40,7 @@ async function send(buyerPeerId: string, path: string, method = 'POST') {
     isBuyerBlocked: (peerId) => peerId === BLOCKED,
     emit,
   });
-  const conn = { send: vi.fn(), hasRemoteCapability: vi.fn(() => false) };
+  const conn = sellerConnection();
   const paymentMux = { sendNeedAuth: vi.fn(), sendPaymentRequired: vi.fn() } as any;
   const { mux } = handler.handleConnection(conn as any, buyerPeerId, paymentMux, new VerificationMux(conn as any));
   await mux.handleFrame({

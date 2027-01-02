@@ -100,10 +100,15 @@ describe('colony pool requests when the buyer leaves', () => {
     await done;
   });
 
-  it('hands other providers no such signal', async () => {
-    const { received } = serve([]);
+  // An agent makes several model calls for one request, and stops between them.
+  it('hands every other provider the same signal', async () => {
+    const { done, received, close } = serve([]);
     await vi.waitFor(() => expect(received).toHaveLength(1));
-    expect(received[0]!.signal).toBeUndefined();
+    const signal = received[0]!.signal!;
+    expect(signal.aborted).toBe(false);
+    close(ConnectionState.Closed);
+    expect(signal.aborted).toBe(true);
+    await done;
   });
 });
 

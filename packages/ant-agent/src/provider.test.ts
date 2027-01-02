@@ -469,13 +469,9 @@ describe('AntAgentProvider — agent loop (Anthropic)', () => {
     // 2 iterations + 1 final request = 3 calls
     expect(inner.callCount()).toBe(3);
 
-    // Response should have internal tool calls stripped
-    const result = parseBody(res.body);
-    const content = result.content as { type: string; name?: string }[];
-    const hasInternalToolUse = content.some(
-      b => b.type === 'tool_use' && b.name?.startsWith('antseed_'),
-    );
-    expect(hasInternalToolUse).toBe(false);
+    // Nothing is left without the internal tool call, so the buyer gets an error instead of an empty answer
+    expect(res.statusCode).toBe(502);
+    expect(parseBody(res.body)).toEqual({ type: 'error', error: { type: 'api_error', message: 'The answer could not be delivered.' } });
   });
 
   it('guardrails and confidentiality present in system prompt', async () => {
@@ -905,6 +901,13 @@ describe('AntAgentProvider — per-service agents', () => {
     const body = inner.requestBodies()[0]!;
     const system = body.system as string;
     expect(system).toContain('You are a coding expert.');
+  });
+
+  it('uses the reserve budget only for services whose agent has tools', () => {
+    const agent = (knowledge: AntAgentDefinition['knowledge']): AntAgentDefinition => ({ name: 'agent', persona: 'You are an agent.', guardrails: [], knowledge });
+    const inner: Provider = { name: 'mock', services: [], pricing: { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } }, maxConcurrency: 1, getCapacity: () => ({ current: 0, max: 1 }), handleRequest: async () => { throw new Error('not called'); } };
+    const provider = new AntAgentProvider(inner, { tools: agent([{ name: 'facts', description: 'Facts', content: 'Seeds.' }]), persona: agent([]) });
+    expect(['tools', 'persona', 'other'].map((service) => provider.usesReserveBudget(service))).toEqual([true, false, false]);
   });
 
   it('resolves agent from model field (OpenAI format)', async () => {

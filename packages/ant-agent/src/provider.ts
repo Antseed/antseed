@@ -1,5 +1,6 @@
 import type {
   Provider,
+  ReserveBudgetProvider,
   SerializedHttpRequest,
   SerializedHttpResponse,
   ProviderStreamCallbacks,
@@ -10,7 +11,7 @@ import { runAgentLoop, runAgentLoopStream, type AgentLoopOptions, type ResolvedA
 
 type AgentResolver = (body: Record<string, unknown>) => ResolvedAgent | undefined;
 
-export class AntAgentProvider implements Provider {
+export class AntAgentProvider implements ReserveBudgetProvider {
   private readonly _inner: Provider;
   private readonly _resolve: AgentResolver;
   private readonly _options: AgentLoopOptions;
@@ -35,6 +36,8 @@ export class AntAgentProvider implements Provider {
   get serviceUnitBillingModels() { return this._inner.serviceUnitBillingModels; }
   get serviceCapabilities() { return this._inner.serviceCapabilities; }
   getCapacity() { return this._inner.getCapacity(); }
+  /** Only an agent with tools makes more than one model call. */
+  usesReserveBudget(service: string): boolean { return (this._resolve({ service })?.tools.length ?? 0) > 0; }
   async init() { return this._inner.init?.(); }
 
   async handleRequest(req: SerializedHttpRequest): Promise<SerializedHttpResponse> {

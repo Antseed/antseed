@@ -165,8 +165,8 @@ export class ProxyMux {
   /**
    * Buyer side: send a proxy request and register response/chunk handlers.
    * With `cancelRemotely`, cancelling it also tells the seller (HttpRequestCancel),
-   * which then stops the work: only for colony pool requests, whose seller frees
-   * the worker's slot. Other sellers are never sent one for an ordinary request.
+   * which then stops the work if its provider can: a colony pool frees the
+   * worker's slot, and an agent makes no further model call.
    */
   sendProxyRequest(
     request: SerializedHttpRequest,

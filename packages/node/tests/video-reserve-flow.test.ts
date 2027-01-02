@@ -15,6 +15,8 @@ import { VerificationMux } from '../src/verification/verification-mux.js';
 import { BuyerRequestHandler } from '../src/buyer-request-handler.js';
 import { SellerRequestHandler } from '../src/seller-request-handler.js';
 import { ResourceOwnershipStore } from '../src/resources/resource-ownership-store.js';
+import { AntAgentProvider } from '../../ant-agent/src/provider.js';
+import { createVideoResponseStreamer, retrieveVideo, VideoFile } from '../../provider-core/src/video-download.js';
 import { connectionPair, wireFrames } from './helpers/framed-connection.js';
 import { fakeChannelChain, type ChainChannel } from './helpers/fake-channel-chain.js';
 import { ConnectionState } from '../src/types/connection.js';
@@ -25,6 +27,7 @@ import type { Provider } from '../src/interfaces/seller-provider.js';
 import type { SerializedHttpRequest, SerializedHttpResponseChunk } from '../src/types/http.js';
 import type { NeedAuthPayload, SpendingAuthPayload } from '../src/types/protocol.js';
 import { CHAIN_CONFIGS } from '../src/payments/chain-config.js';
+import { computeCostUsdc, estimateTokensFromBytesSampled } from '../src/payments/pricing.js';
 
 // The local chain's deployed AntseedChannels: no seller facade, so the seller needs no probe.
 const LOCAL_CHAIN = CHAIN_CONFIGS['base-local'];
@@ -45,6 +48,54 @@ const LOCAL_CHAIN = CHAIN_CONFIGS['base-local'];
 const VIDEO_PRICE = 4_200_000n;
 const VIDEO_FILE = mp4Video(5_000);
 const CHAT_DELIVERED = 100_000n;
+
+/** What a chat model says to call the tool of the agent in `agentChat`. */
+const AGENT_TOOL_CALL = { tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { name: 'antseed_load_knowledge', arguments: '{"name":"facts"}' } }] };
+
+/** A chat upstream that gives `streams`, one per call, in order: JSON is only returned, and for null the stream can't start. */
+function chatUpstream(streams: (string | null)[]): Provider {
+  const answers = [...streams];
+  const upstream: Provider = {
+    name: 'venice',
+    services: ['chat-model'],
+    pricing: { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 100 } },
+    maxConcurrency: 1,
+    getCapacity: () => ({ current: 0, max: 1 }),
+    handleRequest: async (call) => ({ requestId: call.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from(answers.shift()!) }),
+    handleRequestStream: async (call, callbacks) => {
+      if (answers[0] === null) {
+        answers.shift();
+        throw new Error('connection refused');
+      }
+      if (answers[0]!.startsWith('{')) return upstream.handleRequest(call);
+      const start = { requestId: call.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream', 'x-antseed-streaming': '1' }, body: new Uint8Array(0) };
+      const body = Buffer.from(answers.shift()!);
+      callbacks.onResponseStart(start);
+      callbacks.onResponseChunk({ requestId: call.requestId, data: body, done: false });
+      callbacks.onResponseChunk({ requestId: call.requestId, data: new Uint8Array(0), done: true });
+      return { ...start, body };
+    },
+  };
+  return upstream;
+}
+
+const AGENT = { name: 'agent', persona: 'You are an agent.', guardrails: [], knowledge: [{ name: 'facts', description: 'Facts', content: 'Seeds.' }] };
+
+/** An agent seller whose upstream answers the model calls of each request with `answers`, in order, or with what that gives for model call `number` of it. */
+function agentChat(answers: (string | null)[] | ((call: SerializedHttpRequest, number: number) => string | Promise<string>), chatPricing = CHAT_PRICING): AntAgentProvider {
+  const calls = new Map<string, number>();
+  const next = async (call: SerializedHttpRequest): Promise<Provider> => {
+    const number = (calls.get(call.requestId) ?? 0) + 1;
+    calls.set(call.requestId, number);
+    return chatUpstream([typeof answers === 'function' ? await answers(call, number) : answers[number - 1]!]);
+  };
+  return new AntAgentProvider({
+    ...chatUpstream([]),
+    pricing: { defaults: chatPricing },
+    handleRequest: async (call) => (await next(call)).handleRequest(call),
+    handleRequestStream: async (call, callbacks) => (await next(call)).handleRequestStream!(call, callbacks),
+  }, AGENT);
+}
 const FIRST_RESERVE = 1_000_000n;
 const FIRST_SIGN_CAP = 1_000_000n;
 const SERIOUS_FEE = 850_000n;
@@ -85,6 +136,8 @@ interface Harness {
   disconnect(): void;
   providerCreates: SerializedHttpRequest[];
   sentAuths: SpendingAuthPayload[];
+  /** What the seller's request handler reported about its provider. */
+  sellerEvents: string[];
   releaseTopUp(): void;
   send(request: SerializedHttpRequest, stream?: { onResponseStart(): void; onResponseChunk(chunk: SerializedHttpResponseChunk): void | Promise<void> }): ReturnType<BuyerRequestHandler['sendRequest']>;
   videoRequest(requestId: string, duration?: string): SerializedHttpRequest;
@@ -130,7 +183,10 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
     failChats?: string[];
     /** A streamed upstream answer for a chat, or null to fall through to the buffered one. */
     streamChat?: (request: SerializedHttpRequest, callbacks: { onResponseStart(start: any): void; onResponseChunk(chunk: any): void | Promise<void> }) => Promise<any | null>;
+    /** The agent that answers streamed chats. */
+    agent?: AntAgentProvider;
     chatBody?: (request: SerializedHttpRequest) => { statusCode: number; body: unknown } | null;
+    chatPricing?: typeof CHAT_PRICING;
     maxPerRequestUsdc?: bigint;
     requestTimeoutMs?: number;
     maxVideoDownloadBytes?: number;
@@ -138,6 +194,8 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
     coalesceFrames?: boolean;
     /** The finished video the provider streams, in 64 KiB chunks (VIDEO_FILE when unset). */
     videoFile?: Uint8Array;
+    /** Answers a retrieve instead of the fake provider's own download. */
+    streamVideo?: NonNullable<Provider['handleRequestStream']>;
     /** The provider fails the download after sending this many of its chunks, before the end. */
     failVideoAfterChunks?: number;
   } = {}): Harness {
@@ -187,6 +245,9 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
       },
     });
 
+    const chatPricing = options.chatPricing ?? CHAT_PRICING;
+    const streamChat = options.agent?.handleRequestStream ?? options.streamChat;
+    const sellerEvents: string[] = [];
     const providerCreates: SerializedHttpRequest[] = [];
     const heldCreates: Array<() => void> = [];
     let jobCounter = 0;
@@ -203,10 +264,11 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
           : VIDEO_UNIT_MODEL;
     const provider: Provider = {
       name: 'venice',
+      ...(options.agent ? { usesReserveBudget: (service: string) => options.agent!.usesReserveBudget(service) } : {}),
       services: ['video-model', 'chat-model'],
       pricing: {
         defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 },
-        services: { 'chat-model': CHAT_PRICING },
+        services: { 'chat-model': chatPricing },
       },
       serviceApiProtocols: { 'video-model': ['venice-video'], 'chat-model': ['openai-chat-completions'] },
       serviceUnitBillingModels: { 'video-model': { 'venice-video': videoUnitModel } },
@@ -214,11 +276,12 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
       getCapacity: () => ({ current: 0, max: 4 }),
       // The finished video streams as a real 5 s MP4, so it passes the delivery check.
       async handleRequestStream(request, callbacks) {
-        if (options.streamChat && request.path === '/v1/chat/completions') {
-          const streamed = await options.streamChat(request, callbacks);
+        if (streamChat && request.path === '/v1/chat/completions') {
+          const streamed = await streamChat(request, callbacks);
           if (streamed) return streamed;
         }
         if (!request.path.endsWith('/video/retrieve')) return provider.handleRequest(request);
+        if (options.streamVideo) return options.streamVideo(request, callbacks);
         if (options.retrieveStatus === 'TOO_LARGE_PERMANENT' || options.retrieveStatus === 'TOO_LARGE_BUYER_ONLY') {
           const permanent = options.retrieveStatus === 'TOO_LARGE_PERMANENT';
           const sellerMaxBytes = 512 * 1024 * 1024;
@@ -309,7 +372,7 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
     });
     const sellerHandler = new SellerRequestHandler({
       identity: sellerIdentity, providers: [provider], sellerPaymentManager: seller, sessionTracker: null,
-      channelsClient: seller.channelsClient, announcer: null, emit: () => false, resourceOwnershipStore: ownership,
+      channelsClient: seller.channelsClient, announcer: null, emit: (event) => { sellerEvents.push(String(event)); return false; }, resourceOwnershipStore: ownership,
       reserveEstimateOverdraftUsdc: options.reserveEstimateOverdraftUsdc,
       ...(options.freeTier ? {
         sellerFreeTierLimiter: { maxRequestsPerAddress: 1, maxRequestsPerIp: 1, windowMs: 60_000, consume: options.freeTier.consume } as any,
@@ -352,7 +415,7 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
       providers: ['venice'],
       providerServiceApiProtocols: { venice: { services: { 'video-model': ['venice-video'], 'chat-model': ['openai-chat-completions'] } } },
       providerServiceUnitBillingModels: { venice: { services: { 'video-model': { 'venice-video': videoUnitModel } } } },
-      providerPricing: { venice: { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 }, services: { 'chat-model': CHAT_PRICING } } },
+      providerPricing: { venice: { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 }, services: { 'chat-model': chatPricing } } },
     } as unknown as PeerInfo;
 
     const videoRequest = (requestId: string, duration = '5s'): SerializedHttpRequest => ({
@@ -390,7 +453,7 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
 
     return {
       buyerIdentity, sellerIdentity, peer, buyer, seller, buyerHandler, negotiator, buyerConn: buyerSide, chain, sessionChannelId, oneOffChannelIds,
-      reserve, topUp, close, providerCreates, sentAuths,
+      reserve, topUp, close, providerCreates, sentAuths, sellerEvents,
       setSellerAvailable: (amount) => { sellerAvailable = amount; },
       releaseCreate: () => { const release = heldCreates.shift(); expect(release).toBeDefined(); release!(); },
       restartSeller: () => {
@@ -483,6 +546,314 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
     await h.buyer.handleNeedAuth(h.peer.peerId, { ...charges[1]!, requestId: 'never-sent', requiredCumulativeAmount: (3n * CHAT_DELIVERED).toString() }, mux);
     expect(mux.sendSpendingAuth).not.toHaveBeenCalled();
     expect(h.buyer.getCumulativeAmount(h.peer.peerId)).toBe(2n * CHAT_DELIVERED);
+  });
+
+  it.each([
+    ['one of its choices never ended', '{"choices":[{"index":0,"delta":{"content":"One"},"finish_reason":"stop"},{"index":1,"delta":{"content":"Two"}}]}\n\ndata: {"choices":[],"usage":{"prompt_tokens":0,"completion_tokens":5}}\n\n', 500n],
+    ['it finished with an error', '{"choices":[{"index":0,"delta":{"content":"One"},"finish_reason":"error"}],"usage":{"prompt_tokens":0,"completion_tokens":5}}\n\ndata: [DONE]\n\n', 500n],
+    ['its lines end in a bare CR', '{"choices":[{"index":0,"delta":{"content":"One"},"finish_reason":"stop"}]}\r\rdata: {"choices":[],"usage":{"prompt_tokens":0,"completion_tokens":5}}\r\rdata: [DONE]\r\r', 9_500n],
+    ['its report is over the limit, next to [DONE]', '{"choices":[{"index":0,"delta":{"content":"One"},"finish_reason":"stop"}]}\n\ndata: {"choices":[],"usage":\ndata: {"prompt_tokens":0,"completion_tokens":"9000"}}\ndata: [DONE]\n\n', 40_000n],
+  ])('signs and settles what an agent seller may charge for an answer after a tool round: %s', async (_name, answer, owed) => {
+    const round = `data: ${JSON.stringify({ choices: [{ index: 0, delta: AGENT_TOOL_CALL, finish_reason: 'tool_calls' }], usage: { prompt_tokens: 0, completion_tokens: 90 } })}\n\ndata: [DONE]\n\n`;
+    const h = setup({ agent: agentChat([round, `data: ${answer}`]) });
+    const request = h.chatRequest('chat-1');
+    const body = Buffer.from(JSON.stringify({ ...JSON.parse(Buffer.from(request.body).toString()), max_tokens: 100 }));
+    expect((await h.send({ ...request, body }, { onResponseStart() {}, onResponseChunk() {} })).statusCode).toBe(200);
+    await h.settle();
+    expect(h.seller.getCumulativeSpend(h.sessionChannelId())).toBe(owed);
+    expect(h.buyer.getCumulativeAmount(h.peer.peerId)).toBe(owed);
+    expect(await h.negotiator.requestChannelClose(h.peer.peerId, h.buyerConn)).toMatchObject({ status: 'closed', finalAmount: String(owed) });
+  });
+
+  const crText = `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: 'Seeds.' }, finish_reason: 'stop' }] })}\n\n`;
+  const crUsage = `data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: 0, completion_tokens: 1000 } })}\n\ndata: [DONE]\n\n`;
+  const crRound = `data: ${JSON.stringify({ choices: [{ index: 0, delta: AGENT_TOOL_CALL, finish_reason: 'tool_calls' }] })}\n\n${crUsage}`;
+  const cr = (text: string) => text.replaceAll('\n', '\r');
+  it.each([
+    ['an agent, one call each, all CR', 6, { agent: agentChat([cr(crText + crUsage)]) }, 6n * CHAT_DELIVERED],
+    ['an agent, a tool round each, CR before the usage and LF after', 3, { agent: agentChat([crRound, cr(crText) + crUsage]) }, 6n * CHAT_DELIVERED],
+    ['an agent, a tool round each, all CR', 3, { agent: agentChat([cr(crRound), cr(crText + crUsage)]) }, 6n * CHAT_DELIVERED],
+    // Neither side reads usage from such a stream, so it stays free.
+    ['a seller without an agent, all CR', 6, { streamChat: (request, callbacks) => chatUpstream([cr(crText + crUsage)]).handleRequestStream!(request, callbacks) }, 0n],
+  ] as [string, number, NonNullable<Parameters<typeof setup>[0]>, bigint][])('buyer and agent seller agree on streams whose lines end in a bare CR, past the signing limit: %s', async (_name, chats, seller, owed) => {
+    const h = setup({ reserveEstimateOverdraftUsdc: 0n, ...seller });
+    for (let chat = 1; chat <= chats; chat++) {
+      expect((await h.send(h.chatRequest(`chat-${chat}`), { onResponseStart() {}, onResponseChunk() {} })).statusCode, `chat ${chat}`).toBe(200);
+      await h.settle();
+    }
+    expect({ observed: h.buyer.getVerifiedCost(h.peer.peerId), spent: h.seller.getCumulativeSpend(h.sessionChannelId()) }).toEqual({ observed: owed, spent: owed });
+    expect(await h.negotiator.requestChannelClose(h.peer.peerId, h.buyerConn)).toMatchObject({ status: 'closed', finalAmount: String(owed) });
+  });
+
+  const unrunJson = (content: string | null) => JSON.stringify({ choices: [{ index: 0, message: { role: 'assistant', content, ...AGENT_TOOL_CALL }, finish_reason: 'tool_calls' }], usage: { prompt_tokens: 0, completion_tokens: 1000 } });
+  it.each([
+    ['in the retry of a stream that could not start', [crRound, null, unrunJson(null)], 0n, 200],
+    ['in the retry of the first stream', [null, unrunJson(null)], 0n, 502],
+    ['in that retry, after a text', [crRound, null, unrunJson('Seeds.')], CHAT_DELIVERED, 200],
+    ['in JSON that is only returned', [unrunJson(null), unrunJson(null), unrunJson(null), unrunJson(null)], 0n, 502],
+  ])('charges no earlier model call when an agent seller\'s answer is a call of its own tool: %s', async (_name, answers, owed, statusCode) => {
+    const h = setup({ reserveEstimateOverdraftUsdc: 0n, agent: agentChat(answers) });
+    const response = await h.send(h.chatRequest('chat-1'), { onResponseStart() {}, onResponseChunk() {} });
+    expect(response.statusCode).toBe(statusCode);
+    expect(Buffer.from(response.body).toString()).not.toContain('antseed_load_knowledge');
+    await h.settle();
+    expect({ observed: h.buyer.getVerifiedCost(h.peer.peerId), spent: h.seller.getCumulativeSpend(h.sessionChannelId()) }).toEqual({ observed: owed, spent: owed });
+    expect(await h.negotiator.requestChannelClose(h.peer.peerId, h.buyerConn)).toMatchObject({ status: 'closed', finalAmount: String(owed) });
+  });
+
+  it('tops up and settles an agent seller\'s chats in full when each takes more model calls than the estimate before it covers', async () => {
+    // Each chat takes three upstream calls of 1,000 output tokens: $0.30, estimated at $0.10 (one call's max_tokens).
+    const chunk = (choices: unknown[], usage: unknown = null) => `data: ${JSON.stringify({ choices, usage })}\n\n`;
+    const callUsage = { prompt_tokens: 0, completion_tokens: 1000, total_tokens: 1000 };
+    const call = (delta: unknown, finish_reason: string) => `${chunk([{ index: 0, delta, finish_reason }])}${chunk([], callUsage)}data: [DONE]\n\n`;
+    const round = call(AGENT_TOOL_CALL, 'tool_calls');
+    const h = setup({ reserveEstimateOverdraftUsdc: 0n, agent: agentChat([round, round, call({ content: 'Seeds.' }, 'stop')]) });
+    const callsPrice = 3n * CHAT_DELIVERED;
+    // The fourth chat takes the spend to $1.20, past the $1.00 reserve.
+    for (let chat = 1; chat <= 5; chat++) {
+      const response = await h.send(h.chatRequest(`chat-${chat}`), { onResponseStart() {}, onResponseChunk() {} });
+      expect(response.statusCode, `chat ${chat}`).toBe(200);
+      await h.settle();
+      expect(h.seller.getCumulativeSpend(h.sessionChannelId())).toBe(callsPrice * BigInt(chat));
+      expect(h.buyer.getCumulativeAmount(h.peer.peerId)).toBe(callsPrice * BigInt(chat));
+    }
+    expect(h.reserve).toHaveBeenCalledOnce();
+    expect(h.topUp).toHaveBeenCalled();
+    const channelId = h.sessionChannelId();
+    expect(await h.negotiator.requestChannelClose(h.peer.peerId, h.buyerConn)).toMatchObject({ status: 'closed', finalAmount: String(callsPrice * 5n) });
+    expect(h.chain.get(channelId)).toMatchObject({ settled: callsPrice * 5n, status: 2 });
+  });
+
+  // The first takes the spend past the $1.00 reserve, so it also tops up.
+  it.each([
+    ['$3 and $15 per million tokens, a limit of 32,000', { inputUsdPerMillion: 3, outputUsdPerMillion: 15 }, 32_000, 18, 2_000],
+    ['$15 and $75 per million tokens, no limit', { inputUsdPerMillion: 15, outputUsdPerMillion: 75 }, undefined, 8, 200],
+  ])('offers the agent\'s tools to a buyer with deposits from its first reserve on: %s', async (_name, pricing, max_tokens, chats, completion_tokens) => {
+    const chunk = (choices: unknown[], usage: unknown = null) => `data: ${JSON.stringify({ choices, usage })}\n\n`;
+    const call = (delta: unknown, finish_reason: string) => `${chunk([{ index: 0, delta, finish_reason }])}${chunk([], { prompt_tokens: 1000, completion_tokens })}data: [DONE]\n\n`;
+    const offers: boolean[][] = [];
+    const agent = agentChat((request, number) => {
+      const hasTools = Buffer.from(request.body).includes('"tools"');
+      if (number === 1) offers.push([]);
+      offers.at(-1)!.push(hasTools);
+      return hasTools && number === 1 ? call(AGENT_TOOL_CALL, 'tool_calls') : call({ content: 'Seeds.' }, 'stop');
+    }, pricing);
+    const h = setup({ chatPricing: pricing, maxPerRequestUsdc: 1_000_000n, agent });
+    for (let chat = 1; chat <= chats; chat++) {
+      const body = Buffer.from(JSON.stringify({ model: 'chat-model', messages: [{ role: 'user', content: 'hi' }], max_tokens }));
+      const response = await h.send({ ...h.chatRequest(`chat-${chat}`), body }, { onResponseStart() {}, onResponseChunk() {} });
+      expect(response.statusCode, `chat ${chat}`).toBe(200);
+      await h.settle();
+      expect(h.buyer.getCumulativeAmount(h.peer.peerId)).toBe(h.seller.getCumulativeSpend(h.sessionChannelId()));
+    }
+    // Each chat runs the tool once and then answers.
+    expect(offers).toEqual(Array(chats).fill([true, true]));
+    expect(h.topUp.mock.calls.length > 0).toBe(h.seller.getCumulativeSpend(h.sessionChannelId()) > FIRST_RESERVE);
+  }, 20_000);
+
+  it('keeps an agent seller\'s chat within what the buyer locked if the buyer has no deposits for more', async () => {
+    // Each model call is $0.10, and the output limit allows four. Two chats leave $0.20 of the $1.00 reserve, which pays for two calls.
+    const chunk = (choices: unknown[], usage: unknown = null) => `data: ${JSON.stringify({ choices, usage })}\n\n`;
+    const call = (delta: unknown, finish_reason: string) => `${chunk([{ index: 0, delta, finish_reason }])}${chunk([], { prompt_tokens: 0, completion_tokens: 1000, total_tokens: 1000 })}data: [DONE]\n\n`;
+    let modelCalls = 0;
+    // The model calls the agent's tool for as long as it is offered one.
+    const agent = agentChat((request) => {
+      modelCalls += 1;
+      return Buffer.from(request.body).includes('"tools"') ? call(AGENT_TOOL_CALL, 'tool_calls') : call({ content: 'Seeds.' }, 'stop');
+    });
+    const h = setup({ reserveEstimateOverdraftUsdc: 0n, availableBalance: FIRST_RESERVE, agent });
+    const spentAfter: bigint[] = [];
+    for (let chat = 1; chat <= 3; chat++) {
+      const received: Uint8Array[] = [];
+      const response = await h.send(h.chatRequest(`chat-${chat}`), { onResponseStart() {}, onResponseChunk: ({ data }) => { received.push(data); } });
+      expect(response.statusCode, `chat ${chat}`).toBe(200);
+      expect(Buffer.concat(received).toString()).toContain('Seeds.');
+      // All the buyer had is in the reserve now.
+      vi.spyOn(DepositsClient.prototype, 'getBuyerBalance').mockResolvedValue({ available: 0n, reserved: FIRST_RESERVE, lastActivityAt: 0n });
+      h.setSellerAvailable(0n);
+      await h.settle();
+      const spent = h.seller.getCumulativeSpend(h.sessionChannelId());
+      expect(h.buyer.getCumulativeAmount(h.peer.peerId)).toBe(spent);
+      spentAfter.push(spent);
+    }
+    expect(spentAfter).toEqual([400_000n, 800_000n, FIRST_RESERVE]);
+    // The fourth chat is refused, and the seller closes the channel with all it delivered.
+    const refused = await h.send(h.chatRequest('chat-4'), { onResponseStart() {}, onResponseChunk() {} });
+    expect(refused.statusCode).toBe(402);
+    expect(JSON.parse(Buffer.from(refused.body).toString())).toMatchObject({ error: 'payment_required', code: 'insufficient_deposits' });
+    expect(modelCalls).toBe(10);
+    expect(h.topUp).not.toHaveBeenCalled();
+    expect(h.chain.size).toBe(1);
+    await vi.waitFor(() => expect([...h.chain.values()]).toMatchObject([{ settled: FIRST_RESERVE, status: 2 }]));
+  });
+
+  it('keeps two chats of an agent seller that run at once within what is left of a reserve the buyer already paid from', async () => {
+    // Each model call is $0.10. Two chats leave $0.20 of the $1.00 reserve; a tool round and an answer take all of it.
+    const chunk = (choices: unknown[], usage: unknown = null) => `data: ${JSON.stringify({ choices, usage })}\n\n`;
+    const call = (delta: unknown, finish_reason: string) => `${chunk([{ index: 0, delta, finish_reason }])}${chunk([], { prompt_tokens: 0, completion_tokens: 1000, total_tokens: 1000 })}data: [DONE]\n\n`;
+    let open = (): void => {};
+    let gate: Promise<void> | undefined;
+    const started = new Set<string>();
+    const agent = agentChat(async (request) => {
+      started.add(request.requestId);
+      await gate;
+      return Buffer.from(request.body).includes('"tools"') ? call(AGENT_TOOL_CALL, 'tool_calls') : call({ content: 'Seeds.' }, 'stop');
+    });
+    const h = setup({ reserveEstimateOverdraftUsdc: 0n, availableBalance: FIRST_RESERVE, agent });
+    const send = (id: string) => h.send(h.chatRequest(id), { onResponseStart() {}, onResponseChunk() {} });
+    for (const id of ['chat-1', 'chat-2']) {
+      expect((await send(id)).statusCode).toBe(200);
+      vi.spyOn(DepositsClient.prototype, 'getBuyerBalance').mockResolvedValue({ available: 0n, reserved: FIRST_RESERVE, lastActivityAt: 0n });
+      h.setSellerAvailable(0n);
+      await h.settle();
+    }
+    const channelId = h.sessionChannelId();
+    expect(h.seller.getCumulativeSpend(channelId)).toBe(800_000n);
+    expect(h.buyer.getCumulativeAmount(h.peer.peerId)).toBe(800_000n);
+
+    gate = new Promise((resolve) => { open = resolve; });
+    const both = Promise.allSettled(['chat-3', 'chat-4'].map(send));
+    await vi.waitFor(() => expect(started.size).toBeGreaterThan(2));
+    // Time for the other one to start too, if it may.
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    const spend = vi.spyOn(h.seller, 'recordSpend');
+    open();
+    const answers = await both;
+    await h.settle();
+    expect(answers.filter((answer) => answer.status === 'fulfilled' && answer.value.statusCode === 200)).toHaveLength(1);
+    expect(spend.mock.calls.reduce((sum, [, cost]) => sum + cost, 0n)).toBe(200_000n);
+    await vi.waitFor(() => expect(h.chain.get(channelId)).toMatchObject({ settled: FIRST_RESERVE, status: 2 }));
+  }, 20_000);
+
+  // A next chat that waits for a payment does so for 5 s.
+  describe('a chat of an agent seller that the buyer cancels', { timeout: 20_000 }, () => {
+    // Each model call writes 1,000 tokens at $100/M, the request's limit: three of them are $0.30, and the buyer signs at most
+    // $0.10 past the $0.14 it counts for the request. The last call reads 20,000 tokens of knowledge at $10/M: $0.20 more.
+    const pricing = { inputUsdPerMillion: 10, outputUsdPerMillion: 100 };
+    const chunk = (data: unknown): string => `data: ${JSON.stringify(data)}\n\n`;
+    const toolCall = (name: string) => ({ tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { name: `antseed_${name}`, arguments: '{"name":"facts"}' } }] });
+    const call = (deltas: unknown[], finish_reason: string, prompt_tokens: number, completion_tokens = 1000): string[] => [
+      ...deltas.map((delta) => chunk({ choices: [{ index: 0, delta }] })),
+      chunk({ choices: [{ index: 0, delta: {}, finish_reason }] }), chunk({ choices: [], usage: { prompt_tokens, completion_tokens } }), 'data: [DONE]\n\n',
+    ];
+    const answer = (prompt: number): string[] => call([{ content: 'Seeds ' }, { content: 'first.' }], 'stop', prompt);
+
+    /** Sends chat-1, cancels it once model call `cancelIn` sent its first text (or the agent's tool runs), and then sends chat-2. `arrived` is what the buyer counts for the bytes it had got. */
+    async function cancelChat(calls: string[][], cancelIn: number | 'tool', maxTokens: number | null = 1000) {
+      const buyer = new AbortController();
+      let modelCalls = 0;
+      const atSeller = async (): Promise<void> => {
+        await vi.waitFor(() => expect(buyer.signal.aborted).toBe(true));
+        // The cancel crosses the connection.
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      };
+      const cancel = (): void => buyer.abort(new DOMException('caller gave up', 'AbortError'));
+      // Like most providers, this one does not read the signal: a model call that runs is finished.
+      const inner: Provider = {
+        ...chatUpstream([]),
+        handleRequestStream: async (request, callbacks) => {
+          const isFirstChat = request.requestId === 'chat-1';
+          const number = isFirstChat ? modelCalls += 1 : 0;
+          const events = isFirstChat ? calls[number - 1]! : answer(20);
+          const start = { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream', 'x-antseed-streaming': '1' }, body: new Uint8Array(0) };
+          callbacks.onResponseStart(start);
+          for (const [at, event] of events.entries()) {
+            callbacks.onResponseChunk({ requestId: request.requestId, data: Buffer.from(event), done: false });
+            if (at === 0 && number === cancelIn) await atSeller();
+          }
+          callbacks.onResponseChunk({ requestId: request.requestId, data: new Uint8Array(0), done: true });
+          return { ...start, body: Buffer.from(events.join('')) };
+        },
+      };
+      const tools = [{ name: 'slow', description: 'Slow', parameters: {}, execute: async () => {
+        cancel();
+        await atSeller();
+        return 'Seeds.';
+      } }];
+      const agent = new AntAgentProvider(inner, { name: 'agent', persona: 'You are an agent.', guardrails: [], knowledge: [{ name: 'facts', description: 'Facts', content: 'Seeds. '.repeat(20_000) }] }, { tools });
+      const h = setup({ maxPerRequestUsdc: 100_000n, reserveEstimateOverdraftUsdc: 0n, chatPricing: pricing, agent });
+      const needAuths: string[] = [];
+      const handle = h.buyer.handleNeedAuth.bind(h.buyer);
+      vi.spyOn(h.buyer, 'handleNeedAuth').mockImplementation((peerId, payload, mux) => {
+        if (payload.lastRequestCost != null) needAuths.push(payload.lastRequestCost);
+        return handle(peerId, payload, mux);
+      });
+
+      const request = h.chatRequest('chat-1');
+      if (maxTokens === null) {
+        const { max_tokens: _limit, ...body } = JSON.parse(Buffer.from(request.body).toString());
+        request.body = Buffer.from(JSON.stringify(body));
+      }
+      const received: Uint8Array[] = [];
+      const sent = h.buyerHandler.sendRequest(h.peer, request, { onResponseStart() {}, onResponseChunk: ({ data }) => {
+        received.push(data);
+        if (data.length > 0 && cancelIn !== 'tool') cancel();
+      } }, { signal: buyer.signal });
+      await expect(sent).rejects.toThrow('aborted');
+      await vi.waitFor(() => expect(needAuths).toHaveLength(1));
+      await h.settle();
+      const channelId = h.sessionChannelId();
+      const spent = h.seller.getCumulativeSpend(channelId);
+      const signed = h.buyer.getCumulativeAmount(h.peer.peerId);
+      const calledFor = modelCalls;
+
+      const startedAt = Date.now();
+      const next = await h.send(h.chatRequest('chat-2'), { onResponseStart() {}, onResponseChunk() {} });
+      const waited = Date.now() - startedAt;
+      await h.settle();
+      const once = (output: number): bigint => computeCostUsdc(estimateTokensFromBytesSampled(request.body), output, pricing);
+      const nextCost = computeCostUsdc(20, 1000, pricing);
+      expect(next.statusCode).toBe(200);
+      expect(waited, 'the next chat waited for a payment').toBeLessThan(2_500);
+      expect(h.sessionChannelId()).toBe(channelId);
+      expect(h.reserve).toHaveBeenCalledOnce();
+      expect(h.close).not.toHaveBeenCalled();
+      expect(h.buyerChannel(channelId)).toMatchObject({ status: 'active' });
+      expect({ spent: h.seller.getCumulativeSpend(channelId), signed: h.buyer.getCumulativeAmount(h.peer.peerId) }).toEqual({ spent: spent + nextCost, signed: spent + nextCost });
+      expect(h.sellerEvents).not.toContain('provider:failure');
+      return { modelCalls: calledFor, spent, signed, once, arrived: estimateTokensFromBytesSampled(Buffer.concat(received)) };
+    }
+
+    it('in its first model call costs that call once, and no other starts', async () => {
+      const { modelCalls, spent, signed, once } = await cancelChat([answer(5_000), answer(5_000)], 1);
+      expect({ modelCalls, spent, signed }).toEqual({ modelCalls: 1, spent: once(1000), signed: once(1000) });
+    });
+
+    it('in a first model call that goes on to call a tool costs nothing, and no other starts', async () => {
+      const round = call([{ content: 'Let me look.' }, toolCall('load_knowledge')], 'tool_calls', 5_000);
+      const { modelCalls, spent, signed } = await cancelChat([round, round, answer(20_000)], 1);
+      expect({ modelCalls, spent, signed }).toEqual({ modelCalls: 1, spent: 0n, signed: 0n });
+    });
+
+    it('in the call after two tool rounds costs the output limit once, and the prompt without what the agent added', async () => {
+      const round = call([toolCall('load_knowledge')], 'tool_calls', 5_000);
+      const { modelCalls, spent, signed, once } = await cancelChat([round, round, answer(20_000)], 3);
+      expect({ modelCalls, spent, signed }).toEqual({ modelCalls: 3, spent: once(1000), signed: once(1000) });
+    });
+
+    it('in the call after two tool rounds costs the output of all three if that is within the limit', async () => {
+      const round = call([toolCall('load_knowledge')], 'tool_calls', 5_000, 300);
+      const { modelCalls, spent, signed, once } = await cancelChat([round, round, call([{ content: 'Seeds ' }, { content: 'first.' }], 'stop', 5_000, 300)], 3);
+      expect({ modelCalls, spent, signed }).toEqual({ modelCalls: 3, spent: once(900), signed: once(900) });
+    });
+
+    it('without an output limit costs what had arrived, although the model wrote much more', async () => {
+      const { spent, signed, once, arrived } = await cancelChat([call([{ content: 'Seeds ' }, { content: 'first.' }], 'stop', 5_000, 5_000)], 1, null);
+      expect(arrived).toBeGreaterThan(0);
+      expect({ spent, signed }).toEqual({ spent: once(arrived), signed: once(arrived) });
+    });
+
+    it('while the agent\'s tool runs costs nothing if only the role of the answer had come', async () => {
+      const round = call([{ role: 'assistant' }, toolCall('slow')], 'tool_calls', 5_000);
+      const { modelCalls, spent, signed } = await cancelChat([round, answer(20_000)], 'tool');
+      expect({ modelCalls, spent, signed }).toEqual({ modelCalls: 1, spent: 0n, signed: 0n });
+    });
+
+    it('while the agent\'s tool runs costs nothing, and no further model call starts', async () => {
+      const round = call([toolCall('slow')], 'tool_calls', 5_000);
+      const { modelCalls, spent, signed } = await cancelChat([round, call([toolCall('load_knowledge')], 'tool_calls', 5_000), answer(20_000)], 'tool');
+      expect({ modelCalls, spent, signed }).toEqual({ modelCalls: 1, spent: 0n, signed: 0n });
+    });
   });
 
   it('counts a seller cost only up to what the chat response the buyer received shows', async () => {
@@ -600,6 +971,55 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
     // The chat channel is still open and still at its own spend.
     expect(h.chain.get(h.sessionChannelId())).toMatchObject({ settled: 0n, status: 1 });
     expect(h.buyer.getCumulativeAmount(h.peer.peerId)).toBe(CHAT_DELIVERED);
+  });
+
+  it.each(['X-Antseed-Video-Download', 'X-ANTSEED-VIDEO-DOWNLOAD'])('takes a retrieve for a download only by the exact header name, not by %s, and charges the download in full', async (name) => {
+    const signals: (AbortSignal | undefined)[] = [];
+    const fetchFile = vi.fn(async () => new VideoFile(new Response(VIDEO_FILE, { headers: { 'content-type': 'video/mp4', 'content-length': String(VIDEO_FILE.length) } })));
+    const stream = createVideoResponseStreamer(1);
+    // What the video plugins run for a retrieve.
+    const h = setup({ streamVideo: (request, callbacks) => {
+      signals.push(callbacks.signal);
+      return retrieveVideo(request, callbacks, stream, 'the upstream', fetchFile);
+    } });
+    await h.send(h.videoRequest('video-1'));
+    await h.settle();
+    const { channelId } = onlyOneOff(h);
+
+    const other = h.retrieveRequest('retrieve-1', 'job-1');
+    delete other.headers['x-antseed-video-download'];
+    other.headers[name] = 'video-stream-v1';
+    const refused = await h.send(other);
+    expect(refused.statusCode).toBe(400);
+    expect(Buffer.from(refused.body).toString()).toContain('unsupported_video_download');
+    expect(signals).toEqual([undefined]);
+    expect(fetchFile).not.toHaveBeenCalled();
+    await h.settle();
+    expect(h.chain.get(channelId)).toMatchObject({ settled: SERIOUS_FEE, status: 1 });
+
+    const delivered = await h.send(h.retrieveRequest('retrieve-2', 'job-1'));
+    expect(delivered.statusCode).toBe(200);
+    expect(delivered.headers['content-type']).toBe('video/mp4');
+    expect(signals[1]).toBeInstanceOf(AbortSignal);
+    await h.settle();
+    expect(h.chain.get(channelId)).toMatchObject({ settled: VIDEO_PRICE, status: 2 });
+  });
+
+  it('refuses a download from an agent around a video provider, which would damage the file, and charges nothing for it', async () => {
+    const stream = createVideoResponseStreamer(1);
+    const videoProvider: Provider = { ...chatUpstream([]), handleRequestStream: (request, callbacks) => retrieveVideo(request, callbacks, stream, 'the upstream',
+      async () => new VideoFile(new Response(VIDEO_FILE, { headers: { 'content-type': 'video/mp4', 'content-length': String(VIDEO_FILE.length) } }))) };
+    const agent = new AntAgentProvider(videoProvider, { name: 'agent', persona: 'You are an agent.', guardrails: [], knowledge: [] });
+    const h = setup({ streamVideo: (request, callbacks) => agent.handleRequestStream!(request, callbacks) });
+    await h.send(h.videoRequest('video-1'));
+    await h.settle();
+    const { channelId } = onlyOneOff(h);
+
+    const refused = await h.send(h.retrieveRequest('retrieve-1', 'job-1'));
+    expect(refused.statusCode).toBe(400);
+    expect(Buffer.from(refused.body).toString()).toContain('unsupported_video_download');
+    await h.settle();
+    expect(h.chain.get(channelId)).toMatchObject({ settled: SERIOUS_FEE, status: 1 });
   });
 
   it('delivers a multi-chunk video over a download window to a slow consumer, in order, and charges it once', async () => {

@@ -1,3 +1,4 @@
+import { tryParseJsonObject } from '@antseed/protocol/json-codec';
 import { isEncryptedReasoning, isStreamError, parseJsonObject } from '@antseed/api-adapter';
 import { estimateTokensFromBytes, estimateTokensFromBytesSampled } from './pricing.js';
 import { parseResponseUsage, readStreamEvents, type ResponseUsage, type UsageReader } from './response-usage.js';
@@ -146,6 +147,12 @@ export function chatOutputLimit(request: Record<string, unknown> | null): number
   return Math.max(positive(request?.max_completion_tokens), positive(request?.max_tokens)) * Math.max(1, positive(request?.n));
 }
 
+/** The output limit a chat, messages or responses request sets for itself, or 0. */
+export function requestedMaxOutputTokens(body: Uint8Array): number {
+  const parsed = tryParseJsonObject(body);
+  return positive(parsed?.max_output_tokens) || chatOutputLimit(parsed ?? null);
+}
+
 /**
  * What a chat answer that arrived with no usage figure is billed as: the
  * prompt's estimated tokens plus the tokens of the text the model wrote,
@@ -169,10 +176,15 @@ export function estimateChatAnswerUsage(requestBody: Uint8Array, responseBody: U
   };
 }
 
-/** Upstream calls a seller-side agent may make for one request, each up to the request's output limit. */
+/** How many times its output limit a request pays for at most, because a seller-side agent can make several upstream calls. It caps the billed output tokens, not the number of calls. */
 const AGENT_OUTPUT_MULTIPLIER = 4;
 /** The output limit of a request that sets none: above what any current model writes in one answer. */
 const DEFAULT_OUTPUT_LIMIT = 128_000;
+/** The most output a request pays for: of one upstream call, and of all calls a seller-side agent makes for it together. `requestedOutputLimit` is the limit the request set, or 0. */
+export function outputBudget(requestedOutputLimit: number): { perCall: number; total: number } {
+  const perCall = requestedOutputLimit > 0 ? requestedOutputLimit : DEFAULT_OUTPUT_LIMIT;
+  return { perCall, total: perCall * AGENT_OUTPUT_MULTIPLIER };
+}
 /** Output tokens any answer may report, however fast it came. */
 const OUTPUT_TOKEN_ALLOWANCE = 32_768;
 /** Input tokens a seller may add to any request, however fast it answered, before the per-second allowance. */
@@ -209,8 +221,7 @@ export function boundedUsage(
 ): ResponseUsage {
   const seconds = elapsedMs === undefined ? Infinity : Math.max(0, elapsedMs) / 1000;
   const timeLimit = Math.ceil(OUTPUT_TOKEN_ALLOWANCE + seconds * MAX_OUTPUT_TOKENS_PER_SECOND);
-  const requestLimit = (requestedOutputLimit > 0 ? requestedOutputLimit : DEFAULT_OUTPUT_LIMIT) * AGENT_OUTPUT_MULTIPLIER;
-  const maxOutput = Math.min(timeLimit, requestLimit);
+  const maxOutput = Math.min(timeLimit, outputBudget(requestedOutputLimit).total);
   const maxInput = Math.ceil(requestBytes + Math.min(ADDED_INPUT_TOKEN_ALLOWANCE + seconds * MAX_ADDED_INPUT_TOKENS_PER_SECOND, MAX_ADDED_INPUT_TOKENS));
   const withinBounds = usage.outputTokens <= maxOutput
     && usage.inputTokens <= maxInput

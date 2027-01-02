@@ -6,6 +6,7 @@ import { SellerRequestHandler } from '../../src/seller-request-handler.js';
 import { MessageType } from '../../src/types/protocol.js';
 import type { Provider } from '../../src/interfaces/seller-provider.js';
 import { VerificationMux } from '../../src/verification/index.js';
+import { sellerConnection } from './seller-connection.js';
 
 const BUYER = '22'.repeat(20);
 const CHANNEL = '0x' + 'ab'.repeat(32);
@@ -66,7 +67,7 @@ export async function servePaid(provider: Provider, { body, method = 'POST', pat
     emit,
     ...(maxUploadBodyBytes !== undefined ? { maxUploadBodyBytes } : {}),
   });
-  const conn = { send: vi.fn(), hasRemoteCapability: vi.fn(() => false) };
+  const conn = sellerConnection();
   const sendNeedAuth = vi.fn();
   const sendPaymentRequired = vi.fn();
   const { mux } = handler.handleConnection(conn as any, BUYER, { sendNeedAuth, sendPaymentRequired } as any, new VerificationMux(conn as any));

@@ -3,6 +3,7 @@
  * object matching the non-streaming format. Handles both OpenAI and Anthropic SSE.
  */
 
+import { read, type Part } from './sse.js';
 import type { RequestFormat } from './tools.js';
 
 const decoder = new TextDecoder();
@@ -14,7 +15,7 @@ const decoder = new TextDecoder();
  *   data: {"id":"...","choices":[{"delta":{"content":"Hi"}}]}
  *   data: [DONE]
  */
-function parseOpenAISSE(sseText: string): Record<string, unknown> {
+function parseOpenAISSE(parts: Part[]): Record<string, unknown> {
   let id = '';
   let model = '';
   let content = '';
@@ -25,20 +26,13 @@ function parseOpenAISSE(sseText: string): Record<string, unknown> {
     function: { name: string; arguments: string };
   }[] = [];
 
-  for (const line of sseText.split('\n')) {
-    if (!line.startsWith('data: ') || line === 'data: [DONE]') continue;
-    let chunk: Record<string, unknown>;
-    try {
-      chunk = JSON.parse(line.slice(6).trimEnd()) as Record<string, unknown>;
-    } catch {
-      continue;
-    }
-
+  for (const { payload: chunk } of parts) {
     if (chunk.id) id = chunk.id as string;
     if (chunk.model) model = chunk.model as string;
 
-    const choices = chunk.choices as { delta?: Record<string, unknown>; finish_reason?: string }[] | undefined;
-    const choice = choices?.[0];
+    const choices = chunk.choices as { index?: number; delta?: Record<string, unknown>; finish_reason?: string }[] | undefined;
+    // The first choice, which a chunk does not have to bring: another one must not be taken for it.
+    const choice = choices?.find((listed, at) => (listed?.index ?? at) === 0);
     if (!choice) continue;
 
     if (choice.finish_reason) finishReason = choice.finish_reason;
@@ -94,7 +88,7 @@ function parseOpenAISSE(sseText: string): Record<string, unknown> {
  *   event: content_block_start / content_block_delta / content_block_stop
  *   event: message_delta / message_stop
  */
-function parseAnthropicSSE(sseText: string): Record<string, unknown> {
+function parseAnthropicSSE(parts: Part[]): Record<string, unknown> {
   let id = '';
   let model = '';
   let stopReason = '';
@@ -103,25 +97,7 @@ function parseAnthropicSSE(sseText: string): Record<string, unknown> {
   // Track in-progress blocks by index
   const blockBuilders: Map<number, Record<string, unknown>> = new Map();
 
-  const lines = sseText.split('\n');
-  let currentEvent = '';
-
-  for (const line of lines) {
-    if (line.startsWith('event: ')) {
-      currentEvent = line.slice(7).trim();
-      continue;
-    }
-    if (!line.startsWith('data: ')) continue;
-
-    let data: Record<string, unknown>;
-    const event = currentEvent;
-    currentEvent = '';
-    try {
-      data = JSON.parse(line.slice(6).trimEnd()) as Record<string, unknown>;
-    } catch {
-      continue;
-    }
-
+  for (const { payload: data, type: event } of parts) {
     if (event === 'message_start') {
       const msg = data.message as Record<string, unknown> | undefined;
       if (msg) {
@@ -185,7 +161,7 @@ function parseAnthropicSSE(sseText: string): Record<string, unknown> {
  *          response.output_text.delta / response.function_call_arguments.delta /
  *          response.output_item.done / response.completed
  */
-function parseOpenAIResponsesSSE(sseText: string): Record<string, unknown> {
+function parseOpenAIResponsesSSE(parts: Part[]): Record<string, unknown> {
   let id = '';
   let model = '';
   let status = 'completed';
@@ -194,25 +170,7 @@ function parseOpenAIResponsesSSE(sseText: string): Record<string, unknown> {
   // Track in-progress output items by index
   const builders: Map<number, Record<string, unknown>> = new Map();
 
-  const lines = sseText.split('\n');
-  let currentEvent = '';
-
-  for (const line of lines) {
-    if (line.startsWith('event: ')) {
-      currentEvent = line.slice(7).trim();
-      continue;
-    }
-    if (!line.startsWith('data: ') || line === 'data: [DONE]') continue;
-
-    let data: Record<string, unknown>;
-    const event = currentEvent;
-    currentEvent = '';
-    try {
-      data = JSON.parse(line.slice(6).trimEnd()) as Record<string, unknown>;
-    } catch {
-      continue;
-    }
-
+  for (const { payload: data, type: event } of parts) {
     if (event === 'response.created' || event === 'response.completed') {
       if (data.id) id = data.id as string;
       if (data.model) model = data.model as string;
@@ -283,21 +241,10 @@ export function parseSSEResponse(
   sseBytes: Uint8Array,
   format: RequestFormat,
 ): Record<string, unknown> {
-  // SSE lines may end in CRLF, LF or CR; normalize so the parsers can split on LF.
-  const text = decoder.decode(sseBytes).replace(/\r\n?/g, '\n');
-
-  // If the body looks like plain JSON (no SSE markers), parse it directly.
-  // This handles cases where the provider returns a non-streaming response
-  // from a streaming endpoint (e.g. error responses, or testing mocks).
-  if (!text.split('\n').some(l => l.startsWith('data: ') || l.startsWith('event: '))) {
-    try {
-      return JSON.parse(text) as Record<string, unknown>;
-    } catch {
-      // Fall through to SSE parsing
-    }
-  }
-
-  if (format === 'openai-responses') return parseOpenAIResponsesSSE(text);
-  return format === 'openai' ? parseOpenAISSE(text) : parseAnthropicSSE(text);
+  const { parts, isJson } = read(decoder.decode(sseBytes));
+  // A provider can return plain JSON from a streaming endpoint (an error, a test mock).
+  const [first] = parts;
+  if (isJson && first) return first.payload;
+  if (format === 'openai-responses') return parseOpenAIResponsesSSE(parts);
+  return format === 'openai' ? parseOpenAISSE(parts) : parseAnthropicSSE(parts);
 }
-

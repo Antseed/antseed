@@ -7,6 +7,7 @@ import { SellerRequestHandler } from '../src/seller-request-handler.js';
 import { MessageType } from '../src/types/protocol.js';
 import type { Provider } from '../src/interfaces/seller-provider.js';
 import { VerificationMux } from '../src/verification/index.js';
+import { sellerConnection } from './helpers/seller-connection.js';
 
 const HOUR = 3_600_000;
 const START = Date.parse('2026-11-05T10:00:00Z');
@@ -174,7 +175,7 @@ describe('seller buyer limits', () => {
       announcer: null,
       emit: () => false,
     });
-    const conn = { send: vi.fn(), hasRemoteCapability: vi.fn(() => false) };
+    const conn = sellerConnection();
     const { mux } = handler.handleConnection(conn as any, '22'.repeat(20), { sendNeedAuth: vi.fn(), sendPaymentRequired: vi.fn() } as any, new VerificationMux(conn as any));
     return { mux, conn };
   }

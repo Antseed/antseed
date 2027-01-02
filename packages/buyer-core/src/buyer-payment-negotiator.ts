@@ -37,7 +37,7 @@ import { debugLog, debugWarn } from './debug.js';
 import type { SellerAddressResolver } from './seller-address-resolver.js';
 import { SellerAuthorizationError } from './seller-address-resolver.js';
 import { parseResponseUsage } from './response-usage.js';
-import { boundedUsage, chatOutputLimit, usageForBilling } from './estimated-usage.js';
+import { boundedUsage, requestedMaxOutputTokens, usageForBilling } from './estimated-usage.js';
 import { computeCostUsdc, estimateTokensFromBytesSampled, type ServicePricing } from './pricing.js';
 import { formatUsdc } from './usdc-utils.js';
 import { parseJsonObject, tryParseJsonObject } from '@antseed/protocol/json-codec';
@@ -137,16 +137,6 @@ export interface SelectedBillingRoute {
 
 /** Reported usage this many times its bound gets the seller flagged. */
 const FLAG_USAGE_FACTOR = 10;
-
-/** The output limit a chat, messages or responses request sets for itself, or 0. */
-function requestedMaxOutputTokens(body: Uint8Array): number {
-  const parsed = tryParseJsonObject(body);
-  const responsesLimit = parsed?.max_output_tokens;
-  if (typeof responsesLimit === 'number' && Number.isFinite(responsesLimit) && responsesLimit >= 1) {
-    return Math.floor(responsesLimit);
-  }
-  return chatOutputLimit(parsed ?? null);
-}
 
 function parsePaymentRequiredBody(body: Uint8Array): Record<string, unknown> | null {
   return tryParseJsonObject(body);
