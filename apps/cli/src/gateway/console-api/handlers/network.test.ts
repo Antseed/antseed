@@ -379,15 +379,18 @@ test('TEE snapshot: only current passing attestations count', () => {
   assert.deepEqual([...verified], [PEER_A])
 })
 
-test('TEE snapshot: full only when the provider TEE claim passes too', () => {
+test('TEE snapshot: full only when the provider TEE is genuine and runs an approved image', () => {
   const node = [{ claim: 'antseed-verifier:seller-node-tee-genuine', ok: true }, { claim: 'antseed-verifier:seller-bound', ok: true }]
+  const genuine = { claim: 'antseed-verifier:seller-provider-tee-genuine', ok: true }
+  const measured = 'antseed-verifier:seller-provider-measured-image'
   const scopes = teeScopes({
     evidence: [
-      { peerId: PEER_A, verifierId: 'antseed-verifier', sellerNodeVerified: true, expiresAt: NOW + 1, claims: [...node, { claim: 'antseed-verifier:seller-provider-tee-genuine', ok: true }] },
+      { peerId: PEER_A, verifierId: 'antseed-verifier', sellerNodeVerified: true, expiresAt: NOW + 1, claims: [...node, genuine, { claim: measured, ok: true }] },
       { peerId: PEER_B, verifierId: 'antseed-verifier', sellerNodeVerified: true, expiresAt: NOW + 1, claims: node },
+      { peerId: PEER_C, verifierId: 'antseed-verifier', sellerNodeVerified: true, expiresAt: NOW + 1, claims: [...node, genuine, { claim: measured, ok: false }] },
     ],
   }, NOW)
-  assert.deepEqual([...scopes], [[PEER_A, 'end-to-end'], [PEER_B, 'seller-node']])
+  assert.deepEqual([...scopes], [[PEER_A, 'end-to-end'], [PEER_B, 'seller-node'], [PEER_C, 'seller-node']])
 })
 
 test('TEE snapshot: a verified seller node reports the upstream hosts of its attested config', () => {
