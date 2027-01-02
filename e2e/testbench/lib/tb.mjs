@@ -457,7 +457,8 @@ export function createTestbenchApi({ manifest, control, eventsPath, chain, stric
      * Concurrent paid load through the buyer proxy, as in the payment stress harness. Shape: { concurrency,
      * requests, streamRatio, abortRatio, imageRatio, minInTokens, maxInTokens }. `model` defaults to the first
      * seller's first model, `sellerId` pins it, `imageModel` serves the image share. `restart: { who: 'buyer' |
-     * 'seller', sellerId, atFraction }` restarts a peer once that share is done. `restart: { who: 'seller', on:
+     * 'seller', sellerId, atFraction }` restarts a peer once that share is done; with `crash: true` the seller is killed
+     * (crashSeller) instead of stopped, and `restart.crashed` says whether one was running. `restart: { who: 'seller', on:
      * 'top-up', settleMs }` instead has the seller's Base-like RPC link hold its first topUp() transaction and restarts
      * the seller `settleMs` after it is held; the held transaction is dropped unsent, and a load during which no
      * topUp() was held fails a check. `gate` (a GATES entry) is evaluated
@@ -471,6 +472,7 @@ export function createTestbenchApi({ manifest, control, eventsPath, chain, stric
       let settled = null;
       const onTopUp = restart?.on === 'top-up';
       if (restart?.on !== undefined && !(onTopUp && restart.who === 'seller')) throw new Error(`restart.on supports only 'top-up' with who: 'seller', got ${restart.on}`);
+      if (restart?.crash && (restart.who !== 'seller' || onTopUp)) throw new Error('restart.crash needs who: \'seller\' and atFraction');
       const restartSellerId = restart?.sellerId ?? sellerId ?? tb.sellers[0].id;
       let loadDone = false;
       let topUpHeld = null;
@@ -493,11 +495,13 @@ export function createTestbenchApi({ manifest, control, eventsPath, chain, stric
           if (restart.who === 'buyer') { await tb.stopBuyer(); await tb.startBuyer(); }
           else if (restart.who === 'seller') {
             if (onTopUp) await sleep(restart.settleMs ?? 0);
-            await tb.stopSeller(restartSellerId);
+            const crashed = restart.crash ? (await tb.crashSeller(restartSellerId)).crashed : undefined;
+            if (!restart.crash) await tb.stopSeller(restartSellerId);
             // Only now, with the seller gone: it must never learn the transaction failed.
             const dropped = onTopUp ? (await control.dropHeldTopUp(restartSellerId)).dropped : undefined;
             await tb.startSeller(restartSellerId);
             if (onTopUp) return { who: restart.who, trigger: 'top-up-held', heldTopUpDropped: dropped };
+            if (restart.crash) return { who: restart.who, crash: true, crashed };
           } else throw new Error(`restart.who must be buyer or seller, got ${restart.who}`);
           return { who: restart.who };
         },
