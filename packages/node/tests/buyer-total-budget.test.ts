@@ -802,6 +802,46 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
     expect(await manager.reserveBudgetLeft()).toBe(CAP - 100_000n - 50_000n - STEP);
   });
 
+  describe('with one live channel that was closed without this buyer noticing', () => {
+    const whole = { maxTotalBudgetUsdc: 1_000_000n, maxReserveAmountUsdc: 1_000_000n };
+    let channelId: string;
+    beforeEach(async () => {
+      startBuyer(whole);
+      channelId = await open(SELLER_A, 1_000_000n);
+      chain.set(channelId, { status: CLOSED, deposit: 1_000_000n, settled: 100_000n });
+    });
+
+    it.each([['known', 1_000_000n], ['uncertain', 3_000_000n]])('counts it with what it settled before it refuses another reserve, its own being %s', async (reserve, maxTotalBudgetUsdc) => {
+      if (reserve === 'uncertain') store.upsertChannel({ ...store.getChannel(channelId)!, reserveUncertain: true });
+      startBuyer({ ...whole, maxTotalBudgetUsdc });
+      // The close is not final yet.
+      finalized.set(channelId, { status: OPEN, deposit: 1_000_000n });
+      await expectRefused(() => open(SELLER_B, 900_000n));
+      finalized.clear();
+      await open(SELLER_B, 900_000n);
+      expect(await manager.reserveBudgetLeft()).toBe(maxTotalBudgetUsdc - 1_000_000n);
+      expect(store.getChannel(channelId)).toMatchObject({ status: CHANNEL_STATUS.ACTIVE, finalCost: { settledAmount: '100000' } });
+      expect(manager.getActiveSession(SELLER_A)?.sessionId).toBe(channelId);
+    });
+
+    it('opens the next channel with what it left after a 402', async () => {
+      const negotiator = startNegotiator();
+      vi.spyOn(negotiator, 'getOrCreatePaymentMux').mockReturnValue(mux);
+      expect(await negotiate(SELLER_B, {}, negotiator)).toMatchObject({ action: 'retry' });
+      expect(sent.at(-1)).toMatchObject({ reserveMaxAmount: '900000' });
+    });
+  });
+
+  it('reads no live channel while the next reserve fits', async () => {
+    const live = await open(SELLER_A, 100_000n);
+    const reads: string[] = [];
+    beforeRead = (id) => { reads.push(id); };
+    await open(SELLER_B);
+    expect(reads).toEqual([]);
+    await expectRefused(() => open(toPeerId('cc'.repeat(20))));
+    expect(reads).toContain(live);
+  });
+
   it('frees nothing on the word of a fallback RPC that has another block at the finalized height', async () => {
     const a = await open(SELLER_A);
     manager.retireSession(SELLER_A, CHANNEL_STATUS.SETTLED, 0n);
@@ -1768,6 +1808,23 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
       expect(requests).toHaveLength(1);
     });
 
+    it.each([
+      ['of less than is signed', 2n * STEP, STEP, '300000', 2],
+      ['of less than the one it was capped at', STEP, 200_000n, '200000', 2],
+      ['that still covers what is signed', 2n * STEP, 500_000n, '400000', 1],
+    ])('closes with the deposit %s that a newer block shows while the close is signed', async (_what, held, now, closedAt, signatures) => {
+      if (held > STEP) await land();
+      const requests = closeRequests();
+      const { signing, finish } = holdSigning();
+      const closing = expect(negotiator.requestChannelClose(SELLER_B, conn, { maxCumulative: held, raiseToDeposit: true })).rejects.toThrow('not connected');
+      await signing;
+      manager.lowerChannelDeposit(store.getChannel(channelId)!, now, Math.floor(Date.now() / 1000) + 2);
+      finish();
+      await closing;
+      expect(requests.map((request) => request.cumulativeAmount)).toEqual([closedAt]);
+      expect(wallet.signTypedData).toHaveBeenCalledTimes(signatures);
+    });
+
     it('keeps a limit given to the payment manager when a deposit is seen while the close is signed', async () => {
       const { signing, finish } = holdSigning();
       const request = manager.buildCloseChannelRequest(SELLER_B, { maxCumulative: STEP });
@@ -2441,6 +2498,42 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
     expect(settledOf([reserve, spend(301)], 300n)).toBe(0n);
   });
 
+  /**
+   * The seller runs reserve() for a channel the chain does not have, or topUp()
+   * for an open one once enough is settled, with a ReserveAuth that still holds.
+   * The deposit only grows. Neither runs on a closed channel.
+   */
+  const landReserve = (channelId: string, pick: <T>(items: readonly T[]) => T = (items) => items.at(-1)!): 'reserved' | 'topped up' | 'refused' | null => {
+    const now = Math.floor(Date.now() / 1000);
+    const { deposit = 0n, settled = 0n, status } = chain.get(channelId) ?? {};
+    if (status === CLOSED) return null;
+    const auths = sent.filter((auth) => auth.channelId === channelId);
+    const usable = reservesIn(auths).filter((auth) => auth.deadline >= now && auth.amount > deposit);
+    if (usable.length === 0) return null;
+    const settledNow = status === OPEN ? settledByTopUp(auths, { deposit, settled }) : 0n;
+    if (settledNow === null) return 'refused';
+    chain.set(channelId, { status: OPEN, deposit: pick(usable).amount, settled: settledNow });
+    return status === OPEN ? 'topped up' : 'reserved';
+  };
+
+  it('models a closed channel as closed for good, also when a top-up was waiting for a signature', async () => {
+    startBuyer({ maxTotalBudgetUsdc: 3n * STEP });
+    const channelId = await open(SELLER_A);
+    expect(landReserve(channelId)).toBe('reserved');
+    await manager.topUpReserve(SELLER_A, mux);
+    expect(landReserve(channelId)).toBe('refused');
+    const { signing, finish } = holdSigning();
+    const filling = prompt(SELLER_A, channelId, STEP);
+    await signing;
+    manager.retireSession(SELLER_A, CHANNEL_STATUS.SETTLED);
+    const closed = { status: CLOSED, deposit: STEP, settled: 10_000n };
+    chain.set(channelId, { ...closed });
+    finish();
+    await filling;
+    expect(landReserve(channelId)).toBeNull();
+    expect(chain.get(channelId)).toEqual(closed);
+  });
+
   /** More seeds: BUDGET_FUZZ_SEEDS=600, from BUDGET_FUZZ_FROM. */
   it('never has more signed than the cap, whatever happens in which order', async () => {
     const seeds = Number(process.env.BUDGET_FUZZ_SEEDS ?? 40);
@@ -2481,20 +2574,10 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
           return sum + most(limit === 'spend' ? spendsIn(auths) : [chain.get(id)?.deposit ?? 0n, ...reservesIn(auths).map((auth) => auth.amount)]);
         }, 0n);
       };
-      /** The seller runs reserve(), or topUp() once enough is settled, with a ReserveAuth that still holds. The deposit only grows, and the channel stays open. */
       const land = (channelId: string): void => {
-        const now = Math.floor(Date.now() / 1000);
-        const { deposit = 0n, settled = 0n, status } = chain.get(channelId) ?? {};
-        const auths = sent.filter((auth) => auth.channelId === channelId);
-        const usable = reservesIn(auths).filter((auth) => auth.deadline >= now && auth.amount > deposit);
-        if (usable.length === 0) return;
-        const settledNow = status === OPEN ? settledByTopUp(auths, { deposit, settled }) : 0n;
-        if (settledNow === null) {
-          topUpsRefused += 1;
-          return;
-        }
-        toppedUp += status === OPEN ? 1 : 0;
-        chain.set(channelId, { status: OPEN, deposit: pick(usable).amount, settled: settledNow });
+        const landed = landReserve(channelId, pick);
+        toppedUp += landed === 'topped up' ? 1 : 0;
+        topUpsRefused += landed === 'refused' ? 1 : 0;
       };
       const opening = new Set<string>();
       const step = async (): Promise<unknown> => {
@@ -2525,8 +2608,8 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
             return manager.retireSession(seller, CHANNEL_STATUS.GHOST);
           case 'close': {
             land(channelId);
-            const deposit = chain.get(channelId)?.deposit;
-            if (deposit === undefined) return;
+            if (chain.get(channelId)?.status !== OPEN) return;
+            const deposit = chain.get(channelId)!.deposit!;
             const settled = most([chain.get(channelId)!.settled!, settledOf(sent.filter((auth) => auth.channelId === channelId), deposit)]);
             manager.retireSession(seller, CHANNEL_STATUS.SETTLED);
             chain.set(channelId, { status: CLOSED, deposit, settled });

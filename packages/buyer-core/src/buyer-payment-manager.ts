@@ -1382,8 +1382,9 @@ export class BuyerPaymentManager {
    * `includeAuth: false` to send a bare request and let the seller close using
    * whatever auth it already holds. With `channelId`, fails without signing
    * when another channel is live once it is this call's turn. With
-   * `raiseToDeposit`, `maxCumulative` is a deposit read earlier: a higher one
-   * the chain has shown by then counts instead. Zero still sends a bare request.
+   * `raiseToDeposit`, `maxCumulative` is a deposit read earlier: what the chain
+   * has shown the channel to hold by then, also while the close is signed,
+   * counts instead. Zero still sends a bare request.
    */
   buildCloseChannelRequest(
     sellerPeerId: string,
@@ -1414,13 +1415,16 @@ export class BuyerPaymentManager {
     const depositCap = (): bigint | undefined => (maxCumulative && raiseToDeposit
       ? this._loweredDeposits.get(session.sessionId) ?? maxOf([maxCumulative, this.getChannelDeposit(session)])
       : maxCumulative);
-    const cap = depositCap();
     const signedCumulative = this._cumulativeAmount.get(sellerPeerId) ?? BigInt(session.authMax);
     // The contract rejects a close above the channel's deposit, so a close
     // authorization above it could never settle. Capping it there still covers
     // everything the seller could claim.
-    const capped = cap != null && signedCumulative > cap;
-    const cumulativeAmount = capped ? cap : signedCumulative;
+    const closeAmount = (): bigint => {
+      const cap = depositCap();
+      return cap != null && signedCumulative > cap ? cap : signedCumulative;
+    };
+    const cumulativeAmount = closeAmount();
+    const capped = cumulativeAmount < signedCumulative;
     if (!includeAuth || cumulativeAmount <= 0n) {
       return { version: 1, channelId: session.sessionId };
     }
@@ -1447,8 +1451,8 @@ export class BuyerPaymentManager {
       }, currentMeta);
     });
     if (outcome !== 'committed') throw writeDropped(sellerPeerId);
-    // A higher deposit was seen while this one was signed.
-    if (capped && depositCap()! > cap!) {
+    // Another deposit was seen while this one was signed: a top-up landed, or was reorganized away.
+    if (closeAmount() !== cumulativeAmount) {
       return this._buildCloseChannelRequest(sellerPeerId, { includeAuth, maxCumulative, channelId, raiseToDeposit });
     }
     if (!capped && credit.metadata.workers !== this._metadata.get(sellerPeerId)?.workers) {
@@ -2203,7 +2207,7 @@ export class BuyerPaymentManager {
       } catch (cause) {
         throw depositsUnreadable(cause);
       }
-      await this._budget.refresh();
+      await this._budget.refresh({ channelId, amount });
       // What is being stored for the channel may make this one obsolete.
       await this._commitQueues.get(channelId);
       if (obsolete()) return run();
@@ -3485,7 +3489,7 @@ export class BuyerPaymentManager {
     }
 
     // A load-sized step also shrinks to the total budget. The configured step is refused when it does not fit.
-    const budgetLeft = additionalReserve > step ? await this.reserveBudgetLeft(session.sessionId) : null;
+    const budgetLeft = additionalReserve > step ? await this.reserveBudgetLeft(session.sessionId, prevCeiling + additionalReserve) : null;
     if (budgetLeft !== null && budgetLeft < prevCeiling + additionalReserve) {
       additionalReserve = budgetLeft > prevCeiling + step ? budgetLeft - prevCeiling : step;
     }
@@ -3532,11 +3536,11 @@ export class BuyerPaymentManager {
   /**
    * The most the total budget lets `channelId`, or a new channel, reserve in
    * total. Null without a budget. Throws while a channel whose reserve is not
-   * known for sure is not closed for good.
+   * known for sure is not closed for good. `wanted` is what it is asked for.
    */
-  async reserveBudgetLeft(channelId?: string): Promise<bigint | null> {
+  async reserveBudgetLeft(channelId?: string, wanted = this._config.maxReserveAmountUsdc): Promise<bigint | null> {
     if (!this._budget) return null;
-    await this._budget.refresh();
+    await this._budget.refresh({ channelId, amount: wanted });
     return this._budget.reserveRoom(channelId);
   }
 

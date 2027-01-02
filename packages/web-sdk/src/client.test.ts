@@ -8,7 +8,7 @@ import {
   toPeerId,
   type PeerMetadata,
 } from '@antseed/protocol';
-import { BuyerRequestHandler, CHANNEL_ROLE, CHANNEL_STATUS, type StoredChannel } from '@antseed/buyer-core';
+import { BuyerPaymentManager, BuyerRequestHandler, CHANNEL_ROLE, CHANNEL_STATUS, type StoredChannel } from '@antseed/buyer-core';
 import { AntseedWebClient, SellerSession, sellerSummaryFromMetadata } from './client.js';
 import { SellerConnection } from './connection.js';
 import { MemoryChannelStore } from './channel-store.js';
@@ -51,6 +51,34 @@ describe('AntseedWebClient.create', () => {
     expect(successor.peerId).toBe(wallet.address.slice(2).toLowerCase());
     await successor.close();
     await deleteDatabase(databaseName);
+  });
+
+  it('frees a reused channel store for a buyer with a total budget when it closes', async () => {
+    const wallet = Wallet.createRandom();
+    const store = Object.assign(new MemoryChannelStore(), { getBuyerPaymentChannels: () => [] });
+    const openCapped = (): BuyerPaymentManager => new BuyerPaymentManager({ peerId: toPeerId(wallet.address.slice(2).toLowerCase()), wallet }, {
+      rpcUrl: 'http://127.0.0.1:1',
+      depositsContractAddress: `0x${'dd'.repeat(20)}`,
+      channelsContractAddress: `0x${'cc'.repeat(20)}`,
+      usdcAddress: `0x${'ee'.repeat(20)}`,
+      identityRegistryAddress: `0x${'00'.repeat(20)}`,
+      chainId: 31337,
+      defaultAuthDurationSecs: 900,
+      maxPerRequestUsdc: 100_000n,
+      maxReserveAmountUsdc: 300_000n,
+      maxTotalBudgetUsdc: 500_000n,
+      dataDir: '',
+    }, store);
+    const client = AntseedWebClient.ephemeral({
+      relayUrl: 'http://relay.invalid',
+      wallet,
+      payment: { rpcUrl: '' },
+      channelStore: store,
+      env: { RTCPeerConnection: class {} as unknown as typeof RTCPeerConnection, WebSocket: class {} as never },
+    });
+    expect(openCapped).toThrow('Another payment manager is open on this channel store');
+    await client.close();
+    openCapped().close();
   });
 
   it('single-flights concurrent connection attempts to one seller', async () => {

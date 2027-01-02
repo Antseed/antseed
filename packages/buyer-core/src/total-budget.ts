@@ -81,16 +81,21 @@ export class TotalBudget {
   /**
    * Read how channels ended, all as of the finalized block and by its own time.
    * One that cannot be read keeps counting with its whole reserve. Of the active
-   * ones only those a seller has several of: a closed one stays active as long
-   * as an older one is open (see `reconcileStoredChannels`).
+   * ones those a seller has several of: a closed one stays active as long as an
+   * older one is open (see `reconcileStoredChannels`). The others only when
+   * `reserve` would be refused otherwise: one may have closed unnoticed.
    */
-  async refresh(): Promise<void> {
+  async refresh(reserve?: { channelId?: string; amount: bigint }): Promise<void> {
     await this.storeSeen();
     if (!this._reader) return;
     const rows = this._channels();
     const active = rows.filter((row) => row.status === CHANNEL_STATUS.ACTIVE);
-    await this._readEndings(this._reader, rows.filter((row) => this._finalCost(row) === undefined
-      && (row.status !== CHANNEL_STATUS.ACTIVE || active.some((other) => other !== row && other.peerId === row.peerId))));
+    const unread = rows.filter((row) => this._finalCost(row) === undefined);
+    const live = unread.filter((row) => row.status === CHANNEL_STATUS.ACTIVE && !active.some((other) => other !== row && other.peerId === row.peerId));
+    await this._readEndings(this._reader, unread.filter((row) => !live.includes(row)));
+    if (reserve && (this._uncertainChannel(this._channels()) || reserve.amount > this.room('reserve', reserve.channelId))) {
+      await this._readEndings(this._reader, live);
+    }
     // Again what could not be stored just now: the next step may need the chain.
     await this.storeSeen();
   }

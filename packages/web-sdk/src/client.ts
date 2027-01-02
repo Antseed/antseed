@@ -720,6 +720,8 @@ export class AntseedWebClient {
     await this.negotiator.drainPendingNeedAuth();
     this.closeAll();
     this.negotiator.cleanup();
+    // Or a reused channel store still counts this buyer as open.
+    this.negotiator.bpm.close();
     try {
       await this.store.flush?.();
       await this.store.close?.();
