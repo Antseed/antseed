@@ -29,6 +29,8 @@ The console shows organization owners and admins a banner while the gateway has 
 
    The bundle holds the wallet keys: keep the password apart from the file.
 
+   If the gateway [sells requests without a key](/docs/gateway/api#x402-requests), stop it before you export it. Otherwise, a client that pays after the export and loses its answer can't get it again from the server.
+
 2. **Copy it to the server:**
 
    ```bash
