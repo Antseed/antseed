@@ -30,7 +30,11 @@ interface IAntseedSellerPools {
         uint256 secondAmount
     );
     event StakesMerged(
-        uint256[] positionIds, uint256 indexed newPositionId, address indexed staker, uint256 amount, uint256 weightAmount
+        uint256[] positionIds,
+        uint256 indexed newPositionId,
+        address indexed staker,
+        uint256 amount,
+        uint256 weightAmount
     );
     event StakeWithdrawn(
         uint256 indexed positionId, address indexed staker, uint256 returnedAmount, uint256 slashedAmount
@@ -53,10 +57,7 @@ interface IAntseedSellerPools {
         uint256 indexed positionId, address indexed staker, uint256 effectiveEpoch, uint256 stakeEndEpoch
     );
     event PoolConfigSet(
-        uint256 minStakeEpochs,
-        uint256 stakeActivationDelay,
-        uint256 maxSlashBps,
-        uint256 minEarlyExitSlashBps
+        uint256 minStakeEpochs, uint256 stakeActivationDelay, uint256 maxSlashBps, uint256 minEarlyExitSlashBps
     );
     event RestakedRewardWeightBonusSet(uint256 bonusBps);
     event MoveWeightPenaltySet(uint256 penaltyBps);
@@ -109,6 +110,7 @@ interface IAntseedSellerPools {
     function stakingSource() external view returns (address);
 
     function antsToken() external view returns (IERC20);
+    function MAX_STAKE_EPOCHS() external view returns (uint256);
     function currentEpoch() external view returns (uint256);
     function stakeActivationDelay() external view returns (uint256);
     function agentIdForSeller(address seller) external view returns (uint256);
@@ -135,10 +137,7 @@ interface IAntseedSellerPools {
     function stakerAgentActiveStake(address staker, uint256 agentId) external view returns (uint256);
     function stakerPositionCount(address staker) external view returns (uint256);
     function stakerPositionIdAt(address staker, uint256 index) external view returns (uint256);
-    function stakerPositionIds(address staker, uint256 offset, uint256 limit)
-        external
-        view
-        returns (uint256[] memory);
+    function stakerPositionIds(address staker, uint256 offset, uint256 limit) external view returns (uint256[] memory);
     function poolActiveStakeAtEpoch(uint256 agentId, uint256 epoch) external view returns (uint256 activeStake);
     function poolActiveStakeAtEpoch(address seller, uint256 epoch) external view returns (uint256 activeStake);
     function totalActiveStakeAtEpoch(uint256 epoch) external view returns (uint256 activeStake);

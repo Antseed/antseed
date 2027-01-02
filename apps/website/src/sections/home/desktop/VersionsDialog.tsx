@@ -1,8 +1,8 @@
 import type {JSX, MouseEvent, RefObject} from 'react';
-import {OS_NAMES} from '../../../../parts/DownloadButton/useDesktopDownload';
-import {BUILDS, OLDER_BUILDS} from '../data';
+import {OS_NAMES} from '../../../parts/DownloadButton/useDesktopDownload';
+import {BUILDS, OLDER_BUILDS} from './builds';
 import {OsIcon} from './OsIcon';
-import styles from './InstallPanel.module.css';
+import styles from './Versions.module.css';
 
 type Props = {dialogRef: RefObject<HTMLDialogElement | null>; detected: string | null};
 

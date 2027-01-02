@@ -4,6 +4,7 @@ export { detectProviderFromHeaders, detectProviderFromPath, resolveProvider } fr
 export {
   createStreamingAdapter,
   detectRequestServiceApiProtocol,
+  errorEventStreamAsJson,
   inferProviderDefaultServiceApiProtocols,
   selectTargetProtocolForRequest,
   transformRequest,

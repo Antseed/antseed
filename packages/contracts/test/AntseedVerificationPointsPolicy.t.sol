@@ -5,38 +5,7 @@ import { Test } from "forge-std/Test.sol";
 import { AntseedPointsPolicyRegistry } from "../policies/AntseedPointsPolicyRegistry.sol";
 import { AntseedVerificationPointsPolicy } from "../policies/AntseedVerificationPointsPolicy.sol";
 import { AntseedWashTradingPointsPolicy } from "../policies/AntseedWashTradingPointsPolicy.sol";
-import { IAntseedVerificationResults } from "../interfaces/IAntseedVerificationResults.sol";
-
-contract VerificationResultsForPoints {
-    mapping(uint256 => IAntseedVerificationResults.AgentStatus) private _status;
-    bool public reverts;
-
-    function set(uint256 agentId, uint16 verifiedCount, uint16 diffCount) external {
-        _status[agentId] = IAntseedVerificationResults.AgentStatus(verifiedCount, diffCount);
-    }
-
-    function setReverts(bool value) external {
-        reverts = value;
-    }
-
-    function status(uint256 agentId) external view returns (IAntseedVerificationResults.AgentStatus memory) {
-        return _status[agentId];
-    }
-}
-
-/// @dev Routes `agentStatus` through a switch so the policy can be tested against a reverting source.
-contract SwitchableVerificationResults {
-    VerificationResultsForPoints public immutable source;
-
-    constructor(VerificationResultsForPoints source_) {
-        source = source_;
-    }
-
-    function agentStatus(uint256 agentId) external view returns (IAntseedVerificationResults.AgentStatus memory) {
-        if (source.reverts()) revert("score source down");
-        return source.status(agentId);
-    }
-}
+import { MockVerificationResults } from "./mocks/MockVerificationResults.sol";
 
 contract SellerPoolsForVerificationPoints {
     mapping(address => uint256) public agentIdForSeller;
@@ -63,7 +32,7 @@ contract WashStatusForResultsPoints {
 }
 
 contract AntseedVerificationPointsPolicyTest is Test {
-    VerificationResultsForPoints scores;
+    MockVerificationResults scores;
     SellerPoolsForVerificationPoints pools;
     UsageAccountingForVerificationPoints accounting;
     AntseedVerificationPointsPolicy policy;
@@ -72,20 +41,17 @@ contract AntseedVerificationPointsPolicyTest is Test {
 
     function setUp() public {
         vm.warp(1_800_000_000);
-        scores = new VerificationResultsForPoints();
+        scores = new MockVerificationResults();
         pools = new SellerPoolsForVerificationPoints();
         accounting = new UsageAccountingForVerificationPoints();
         accounting.setSellerPools(address(pools));
         pools.set(seller, 7);
-        policy = new AntseedVerificationPointsPolicy(
-            address(new SwitchableVerificationResults(scores)), address(accounting), 100, address(this)
-        );
+        policy = new AntseedVerificationPointsPolicy(address(scores), address(accounting), 100, address(this));
     }
 
     function test_ratesApplyAsSoonAsTheOwnerSetsThem() public {
-        AntseedVerificationPointsPolicy fresh = new AntseedVerificationPointsPolicy(
-            address(new SwitchableVerificationResults(scores)), address(accounting), 0, address(this)
-        );
+        AntseedVerificationPointsPolicy fresh =
+            new AntseedVerificationPointsPolicy(address(scores), address(accounting), 0, address(this));
         assertEq(fresh.bonusBps(), 0, "bonus off by default");
         assertEq(fresh.penaltyBps(), 0, "penalty off by default");
         scores.set(7, 10, 1);
@@ -275,7 +241,7 @@ contract AntseedVerificationPointsPolicyTest is Test {
     }
 
     function test_constructorValidates() public {
-        address results = address(new SwitchableVerificationResults(scores));
+        address results = address(scores);
         assertEq(address(policy.usageAccounting()), address(accounting));
         vm.expectRevert(AntseedVerificationPointsPolicy.InvalidAddress.selector);
         new AntseedVerificationPointsPolicy(address(0x1234), address(accounting), 0, address(this));

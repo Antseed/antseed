@@ -3,6 +3,7 @@
 export {
   createStreamingAdapter,
   detectRequestServiceApiProtocol,
+  errorEventStreamAsJson,
   inferProviderDefaultServiceApiProtocols,
   renderRequestBodyAsOpenAIChat,
   selectTargetProtocolForRequest,

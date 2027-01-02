@@ -23,6 +23,7 @@ const sidebars: SidebarsConfig = {
       items: [
         'gateway/overview',
         'gateway/server',
+        'gateway/docker',
         'gateway/migrate',
         'gateway/sign-in',
         'gateway/models',

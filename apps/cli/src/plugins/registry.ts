@@ -85,7 +85,7 @@ export const TRUSTED_PROVIDER_PLUGINS: TrustedPlugin[] = [
   {
     name: 'colony-pool',
     type: 'provider',
-    description: 'Serve buyers from a pool of worker machines (Macs running local models) that connect to this seller',
+    description: 'Serve buyers from a pool of attested Macs and sealed machines that connect to this seller',
     package: '@antseed/provider-colony-pool',
   },
   {
@@ -123,7 +123,7 @@ export const TRUSTED_VERIFIER_PLUGINS: TrustedPlugin[] = [
     type: 'verifier',
     description: 'TEE attestation verifier + prover (Intel TDX, DCAP)',
     package: '@antseed/antseed-verifier',
-    version: '0.1.13',
+    version: '0.1.17',
   },
 ]
 

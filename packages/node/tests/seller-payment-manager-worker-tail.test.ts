@@ -13,12 +13,12 @@ import { bytesToHex } from '../src/utils/hex.js';
 import { toPeerId } from '../src/types/peer.js';
 import { signSpendingAuth, signReserveAuth, makeChannelsDomain } from '../src/payments/evm/signatures.js';
 import { attributedPayment, envelopePayment, sealedResponseWorker } from '../src/colony-pool/worker-payment.js';
+import { CHAIN_CONFIGS } from '../src/payments/chain-config.js';
 
 // A buyer must not be able to show a worker one attribution and have the pool
 // settle another (docs/protocol/colony-pool.md, "Paid before served").
 
-const CHAIN_ID = 31337;
-const CONTRACT_ADDR = '0x' + 'dd'.repeat(20);
+const { evmChainId: CHAIN_ID, channelsContractAddress: CONTRACT_ADDR } = CHAIN_CONFIGS['base-local'];
 const WORKER_A = '0x1000000000000000000000000000000000000001';
 const WORKER_B = '0x3000000000000000000000000000000000000003';
 const SYBIL = '0x5000000000000000000000000000000000000005';
@@ -33,7 +33,7 @@ function ident(): Identity {
 const head = (requests: bigint) => AbiCoder.defaultAbiCoder().encode(
   ['uint256', 'uint256', 'uint256', 'uint256', 'uint256', 'uint256', 'uint256',
     'tuple(bytes32 serviceId,uint256 cumulativeAmount,uint256 cumulativeInputTokens,uint256 cumulativeCachedInputTokens,uint256 cumulativeOutputTokens,uint256 cumulativeRequestCount,uint256 cumulativeOutputImages,uint256 cumulativeVideoGenerations,uint256 cumulativeVideoSeconds)[]'],
-  [4n, 100n * requests, 50n * requests, requests, 0n, 0n, 0n, []],
+  [4n, 0n, 0n, requests, 0n, 0n, 0n, []],
 );
 
 describe('seller payment manager: worker attribution', () => {

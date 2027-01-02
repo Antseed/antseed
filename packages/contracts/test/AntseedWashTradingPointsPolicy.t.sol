@@ -10,7 +10,7 @@ import { AntseedPositionInit } from "../sellers/AntseedPositionInit.sol";
 import { AntseedSellerPools } from "../sellers/AntseedSellerPools.sol";
 import { AntseedSellerRegistry } from "../sellers/AntseedSellerRegistry.sol";
 import { MockERC8004Registry } from "./mocks/MockERC8004Registry.sol";
-import { MockLegacySellerStaking } from "./AntseedPositionInit.t.sol";
+import { MockLegacySellerStaking } from "./mocks/MockLegacySellerStaking.sol";
 
 contract WashTradingStatusForPoints {
     mapping(address => bool) public isProvenWashTrader;

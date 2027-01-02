@@ -272,15 +272,20 @@ test('usage uses ledger tokens when the spend has them, else the response tokens
   assert.deepEqual([rows.get('gw_c')!.inputTokens, rows.get('gw_c')!.spentUsdc, rows.get('gw_c')!.costPending], [50, null, true])
 })
 
-test('only model requests that did not fail wait for a cost', (context) => {
-  const { store, key, start } = storeWithRequest(context)
+test('only model requests that did not fail, or whose 200 said so, wait for a cost', (context) => {
+  const { store, key, start, spend } = storeWithRequest(context)
   start('gw_flight', 1)
   start('gw_failed', 2)
   store.finishRequest('gw_failed', { status: 502, buyerRequestId: null })
+  for (const tag of ['gw_failed_200', 'gw_failed_200_spent']) {
+    start(tag, 4)
+    store.finishRequest(tag, { status: 424, buyerRequestId: null })
+  }
+  spend('gw_failed_200_spent', 'spend:x:1', 10, [5, 0, 2], 5)
   start('gw_nomodel', 3, null)
   store.finishRequest('gw_nomodel', { status: 200, buyerRequestId: null })
   const pending = Object.fromEntries(store.listRequests({ keyIds: null, keyId: key.id, limit: 10 }).map((row) => [row.tag, row.costPending]))
-  assert.deepEqual(pending, { gw_flight: true, gw_failed: false, gw_nomodel: false })
+  assert.deepEqual(pending, { gw_flight: true, gw_failed: false, gw_failed_200: true, gw_failed_200_spent: false, gw_nomodel: false })
 })
 
 /** A fake buyer answering every request with `pricing` headers and never reporting spend (as for a free seller). */

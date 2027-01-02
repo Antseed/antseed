@@ -163,6 +163,22 @@ describe('detectRequestServiceApiProtocol', () => {
     expect(detectRequestServiceApiProtocol(makeRequest())).toBe('anthropic-messages');
   });
 
+  it('does not take the retired legacy text completion as anthropic messages', () => {
+    expect(detectRequestServiceApiProtocol(makeRequest({ path: '/v1/complete', headers: {} }))).toBeNull();
+  });
+
+  it('does not take the retired legacy text completion as anthropic messages by its anthropic-version header', () => {
+    const legacy = makeRequest({ path: '/v1/complete?beta=true', headers: { 'Anthropic-Version': '2023-06-01' } });
+    const protocol = detectRequestServiceApiProtocol(legacy);
+    expect(protocol).toBeNull();
+    // Unrecognized, so no route translates it to a protocol a seller speaks.
+    expect(selectTargetProtocolForRequest(protocol, ['anthropic-messages', 'openai-chat-completions', 'openai-responses'])).toBeNull();
+  });
+
+  it('still takes another path with an anthropic-version header as anthropic messages', () => {
+    expect(detectRequestServiceApiProtocol(makeRequest({ path: '/v1/custom', headers: { 'anthropic-version': '2023-06-01' } }))).toBe('anthropic-messages');
+  });
+
   it('detects openai chat completions from path', () => {
     expect(
       detectRequestServiceApiProtocol(makeRequest({ path: '/v1/chat/completions' })),
@@ -1476,6 +1492,7 @@ describe('transformRequest anthropic to responses', () => {
         },
         required: ['path'],
       },
+      strict: false,
     }]);
 
     // The system prompt opens the input as a developer message, not `instructions`, which some
@@ -1733,7 +1750,7 @@ describe('transformResponse', () => {
     const body = JSON.parse(new TextDecoder().decode(transformed!.body)) as Record<string, unknown>;
     expect(body).toEqual({
       type: 'error',
-      error: { type: 'api_error', message: 'Rate limit exceeded' },
+      error: { type: 'rate_limit_error', message: 'Rate limit exceeded' },
     });
   });
 
@@ -1815,7 +1832,7 @@ describe('createStreamingAdapter chat to anthropic', () => {
     });
   });
 
-  it('reports cache reads in message_delta like the non-streamed answer when the prompt count is zero', () => {
+  it('caps cache reads at a zero prompt count in message_delta like the non-streamed answer', () => {
     const usage = { prompt_tokens: 0, completion_tokens: 7, prompt_tokens_details: { cached_tokens: 50 } };
     const adapter = createStreamAdapterForTest('openai-chat-completions', 'anthropic-messages', '');
     const chunks = adapter.adaptChunk({
@@ -1841,9 +1858,12 @@ describe('createStreamingAdapter chat to anthropic', () => {
         usage,
       })),
     }, { streamRequested: false, fallbackModel: 'claude-sonnet' });
+    const whole = (JSON.parse(new TextDecoder().decode(nonStreamed.body)) as { usage: Record<string, unknown> }).usage;
 
-    expect(streamed).toEqual({ input_tokens: 0, output_tokens: 7, cache_read_input_tokens: 50 });
-    expect((JSON.parse(new TextDecoder().decode(nonStreamed.body)) as { usage: unknown }).usage).toEqual(streamed);
+    // prompt_tokens includes its cache hits, so a zero prompt count has none.
+    expect(streamed).toEqual({ output_tokens: 7 });
+    expect(whole.cache_read_input_tokens ?? 0).toBe(0);
+    expect(whole.output_tokens).toBe(7);
   });
 
   it('does not invent input tokens in message_delta when the chat stream reports no usage', () => {
@@ -3024,7 +3044,7 @@ describe('transformResponse chat to responses', () => {
     });
   });
 
-  it('returns SSE error frames when streamRequested is true', () => {
+  it('returns a JSON error, as the standard API does, when streamRequested is true', () => {
     const errorResponse = makeOpenAIResponse({
       statusCode: 429,
       headers: { 'content-type': 'application/json' },
@@ -3036,12 +3056,13 @@ describe('transformResponse chat to responses', () => {
       streamRequested: true,
     });
     expect(result.statusCode).toBe(429);
-    expect(result.headers['content-type']).toBe('text/event-stream');
-    expect(result.headers['cache-control']).toBe('no-cache');
-    const text = new TextDecoder().decode(result.body);
-    expect(text).toContain('event: error');
-    expect(text).toContain('"message":"Rate limit exceeded"');
-    expect(text).toContain('"type":"rate_limit_error"');
+    expect(result.headers['content-type']).toBe('application/json');
+    expect(result.headers['cache-control']).toBeUndefined();
+    const body = JSON.parse(new TextDecoder().decode(result.body)) as Record<string, unknown>;
+    expect(body.error).toEqual({
+      message: 'Rate limit exceeded',
+      type: 'rate_limit_error',
+    });
   });
 });
 
@@ -3328,7 +3349,7 @@ describe('transformResponse responses to anthropic', () => {
     expect(body).toEqual({
       type: 'error',
       error: {
-        type: 'api_error',
+        type: 'rate_limit_error',
         message: 'Rate limit exceeded',
       },
     });
@@ -3822,7 +3843,7 @@ describe('createStreamingAdapter responses to anthropic', () => {
     expect((JSON.parse(messageDelta!.data) as { usage: unknown }).usage).toEqual({ output_tokens: 0 });
   });
 
-  it('reports cache reads from response.completed like the non-streamed answer when the input count is zero', () => {
+  it('caps cache reads at a zero input count from response.completed like the non-streamed answer', () => {
     const usage = { input_tokens: 0, input_tokens_details: { cached_tokens: 50 }, output_tokens: 7 };
     const output = [{ type: 'message', id: 'msg_1', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'Hi', annotations: [] }] }];
     const adapter = createStreamAdapterForTest('openai-responses', 'anthropic-messages', '');
@@ -3847,9 +3868,12 @@ describe('createStreamingAdapter responses to anthropic', () => {
       headers: { 'content-type': 'application/json' },
       body: new TextEncoder().encode(JSON.stringify({ id: 'resp_co', model: 'gpt-4.1', status: 'completed', output, usage })),
     }, { streamRequested: false, fallbackModel: 'claude-sonnet' });
+    const whole = (JSON.parse(new TextDecoder().decode(nonStreamed.body)) as { usage: Record<string, unknown> }).usage;
 
-    expect(streamed).toEqual({ input_tokens: 0, output_tokens: 7, cache_read_input_tokens: 50 });
-    expect((JSON.parse(new TextDecoder().decode(nonStreamed.body)) as { usage: unknown }).usage).toEqual(streamed);
+    // input_tokens includes its cache hits in the Responses shape, so a zero input count has none.
+    expect(streamed).toEqual({ output_tokens: 7 });
+    expect(whole.cache_read_input_tokens ?? 0).toBe(0);
+    expect(whole.output_tokens).toBe(7);
   });
 
   it('takes the input split from response.completed when response.created also carried usage', () => {

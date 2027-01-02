@@ -59,7 +59,7 @@ describe('connection capabilities', () => {
 
   it('records response-auth support from new clients', async () => {
     const seller = trackManager(new ConnectionManager());
-    const buyer = trackManager(new ConnectionManager());
+    const buyer = trackManager(new ConnectionManager(undefined, { allowPrivateAddresses: true }));
     seller.setLocalIdentity(sellerIdentity);
     buyer.setLocalIdentity(buyerIdentity);
     await seller.startListening({ peerId: sellerIdentity.peerId, host: '127.0.0.1', port: 0 });

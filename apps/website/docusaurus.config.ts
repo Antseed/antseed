@@ -16,7 +16,7 @@ import desktopPkg from '../desktop/package.json';
 const IS_PREVIEW = process.env.SITE_PREVIEW === '1';
 
 /** Google Tag Manager container for antseed.com; none on previews. */
-const GTM_CONTAINER_ID = IS_PREVIEW ? undefined : (process.env.GTM_CONTAINER_ID ?? 'GTM-NHCLBQQK');
+const GTM_CONTAINER_ID = IS_PREVIEW ? undefined : (process.env.GTM_CONTAINER_ID ?? 'GTM-W3BD395F');
 
 const config: Config = {
   title: 'Antseed',
@@ -89,6 +89,9 @@ const config: Config = {
           {from: ['/lightpaper', '/docs/lightpaper'], to: '/docs/overview'},
           // The $ANTS page moved with the site redesign (a 301 in static/_redirects too).
           {from: '/ants-token', to: '/ants'},
+          // The AI VPN post was removed (301s in static/_redirects too); so were the two tags only it had.
+          {from: '/blog/virtual-private-router-vpr', to: '/blog/anonymous-vs-private-ai'},
+          {from: ['/blog/tags/ai-vpn', '/blog/tags/vpn-for-ai'], to: '/blog'},
           // Docs restructure: the apps, CLI and older posts link to these.
           {from: '/docs/guides/gateway-console', to: '/docs/gateway'},
           {from: '/docs/guides/gateway-server', to: '/docs/gateway/server'},

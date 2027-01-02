@@ -3,7 +3,10 @@ pragma solidity ^0.8.24;
 
 import "forge-std/Script.sol";
 
+import { IAntseedEmissionsGate } from "../../../interfaces/IAntseedEmissionsGate.sol";
+import { IAntseedPointsPolicyRegistry } from "../../../interfaces/IAntseedPointsPolicyRegistry.sol";
 import { IAntseedRegistry } from "../../../interfaces/IAntseedRegistry.sol";
+import { IAntseedUsageAccounting } from "../../../interfaces/IAntseedUsageAccounting.sol";
 import { AntseedLegacyRewardsPoolRegistry } from "../../../rewards/AntseedLegacyRewardsPoolRegistry.sol";
 
 interface IAntseedRegistryFlipAdmin is IAntseedRegistry {
@@ -12,22 +15,12 @@ interface IAntseedRegistryFlipAdmin is IAntseedRegistry {
     function setStaking(address staking) external;
 }
 
-interface IUsageAccountingLike {
-    function emissionsGate() external view returns (address);
-    function pointsPolicy() external view returns (address);
+interface IEmissionsGateClock is IAntseedEmissionsGate {
+    function owner() external view returns (address);
 }
 
-interface IEmissionsGateClock {
-    function currentEpoch() external view returns (uint256);
-    function effectiveEpoch() external view returns (uint256);
+interface IPointsPolicyRegistryLike is IAntseedPointsPolicyRegistry {
     function owner() external view returns (address);
-    function minters(bytes32 id) external view returns (address controller, uint32 shareBps, bool editable);
-}
-
-interface IPointsPolicyRegistryLike {
-    function owner() external view returns (address);
-    function policyCount() external view returns (uint256);
-    function policyAt(uint256 index) external view returns (address policy);
 }
 
 interface ISellerRewardsPoolAdmin {
@@ -145,9 +138,9 @@ contract M001CutoverRecognizedUsage is Script {
         bool emissionsDone = currentEmissions == usageAccounting;
         bool stakingDone = registry.staking() == sellerRegistry;
 
-        IUsageAccountingLike accounting = IUsageAccountingLike(usageAccounting);
-        IEmissionsGateClock gate = IEmissionsGateClock(accounting.emissionsGate());
-        IPointsPolicyRegistryLike pointsPolicyRegistry = IPointsPolicyRegistryLike(accounting.pointsPolicy());
+        IAntseedUsageAccounting accounting = IAntseedUsageAccounting(usageAccounting);
+        IEmissionsGateClock gate = IEmissionsGateClock(address(accounting.emissionsGate()));
+        IPointsPolicyRegistryLike pointsPolicyRegistry = IPointsPolicyRegistryLike(address(accounting.pointsPolicy()));
         (address verificationController, uint32 verificationShareBps, bool verificationEditable) =
             gate.minters(VERIFICATION_MINTER_ID);
         require(verificationController == verificationWallet, "unexpected verification controller");

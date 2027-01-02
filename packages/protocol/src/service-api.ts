@@ -1,4 +1,5 @@
-export const ANTSEED_MODEL_CONTEXT_WINDOW = 280_000;
+/** Context window for generated tool configs and wrappers, and the desktop chat fallback when no window is known. */
+export const ANTSEED_MODEL_CONTEXT_WINDOW = 200_000;
 export const ANTSEED_MODEL_MAX_OUTPUT_TOKENS = 8_192;
 
 /** Appended only: billing metadata encodes protocols by list position. */

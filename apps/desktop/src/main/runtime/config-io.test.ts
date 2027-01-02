@@ -61,7 +61,45 @@ test('ensureConfig creates config with desktop buyer max pricing defaults', asyn
   );
 });
 
-test('ensureConfig clamps buyer max pricing above desktop defaults', async (t) => {
+test('ensureConfig preserves buyer max pricing above desktop defaults across restarts', async (t) => {
+  const { dir, configPath } = await makeTempConfigPath();
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  // First launch creates default config (5 / 30).
+  await ensureConfig(configPath);
+
+  // User raises buyer maxPricing caps (e.g., via Gateway Settings or CLI).
+  const saved = await readConfig(configPath);
+  const buyer = saved.buyer as Record<string, unknown>;
+  const updatedMaxPricing = {
+    defaults: {
+      inputUsdPerMillion: 15,
+      outputUsdPerMillion: 75,
+      cachedInputUsdPerMillion: 7,
+    },
+    services: {
+      'example-model': {
+        inputUsdPerMillion: 20,
+        outputUsdPerMillion: 80,
+      },
+    },
+  };
+  const rawBefore = `${JSON.stringify({
+    ...saved,
+    buyer: {
+      ...buyer,
+      maxPricing: updatedMaxPricing,
+    },
+  }, null, 2)}\n`;
+  await writeFile(configPath, rawBefore);
+
+  // Full Desktop relaunch runs ensureConfig again and should not rewrite or clamp saved caps.
+  await ensureConfig(configPath);
+
+  assert.equal(await readFile(configPath, 'utf-8'), rawBefore);
+});
+
+test('ensureConfig preserves buyer max pricing above desktop defaults while migrating other legacy fields', async (t) => {
   const { dir, configPath } = await makeTempConfigPath();
   t.after(() => rm(dir, { recursive: true, force: true }));
 
@@ -83,35 +121,75 @@ test('ensureConfig clamps buyer max pricing above desktop defaults', async (t) =
 
   const config = await readConfig(configPath);
   const pricing = readBuyerMaxPricing(config);
-  assert.equal(pricing.input, DESKTOP_DEFAULT_MAX_INPUT_USD_PER_MILLION);
-  assert.equal(pricing.output, DESKTOP_DEFAULT_MAX_OUTPUT_USD_PER_MILLION);
+  assert.equal(pricing.input, 100);
+  assert.equal(pricing.output, 100);
   assert.equal((config.buyer as { minPeerReputation?: number }).minPeerReputation, DESKTOP_DEFAULT_MIN_PEER_REPUTATION);
   assert.equal((config.buyer as { peerRefreshIntervalMs?: number }).peerRefreshIntervalMs, DESKTOP_DEFAULT_PEER_REFRESH_INTERVAL_MS);
   assert.equal((config.identity as { displayName?: string }).displayName, 'Existing User');
 });
 
-test('ensureConfig clamps only buyer max pricing values above desktop defaults', async (t) => {
-  const { dir, configPath } = await makeTempConfigPath();
-  t.after(() => rm(dir, { recursive: true, force: true }));
+const priceCases: Array<{
+  name: string;
+  input: unknown;
+  output: unknown;
+  expected: { input: number; output: number };
+}> = [
+  {
+    name: 'preserves output above desktop default',
+    input: 4,
+    output: 90,
+    expected: { input: 4, output: 90 },
+  },
+  {
+    name: 'preserves input above desktop default',
+    input: 12,
+    output: 20,
+    expected: { input: 12, output: 20 },
+  },
+  {
+    name: 'replaces negative and non-numeric values with desktop defaults',
+    input: -1,
+    output: 'invalid',
+    expected: {
+      input: DESKTOP_DEFAULT_MAX_INPUT_USD_PER_MILLION,
+      output: DESKTOP_DEFAULT_MAX_OUTPUT_USD_PER_MILLION,
+    },
+  },
+  {
+    name: 'preserves valid input above default when output is negative',
+    input: 15,
+    output: -5,
+    expected: { input: 15, output: DESKTOP_DEFAULT_MAX_OUTPUT_USD_PER_MILLION },
+  },
+  {
+    name: 'preserves zero pricing caps',
+    input: 0,
+    output: 0,
+    expected: { input: 0, output: 0 },
+  },
+];
 
-  await writeFile(configPath, JSON.stringify({
-    buyer: {
-      maxPricing: {
-        defaults: {
-          inputUsdPerMillion: 4,
-          outputUsdPerMillion: 90,
+for (const { name, input, output, expected } of priceCases) {
+  test(`ensureConfig buyer max pricing: ${name}`, async (t) => {
+    const { dir, configPath } = await makeTempConfigPath();
+    t.after(() => rm(dir, { recursive: true, force: true }));
+
+    await writeFile(configPath, JSON.stringify({
+      buyer: {
+        maxPricing: {
+          defaults: {
+            inputUsdPerMillion: input,
+            outputUsdPerMillion: output,
+          },
         },
       },
-    },
-  }, null, 2));
+    }, null, 2));
 
-  await ensureConfig(configPath);
+    await ensureConfig(configPath);
 
-  const config = await readConfig(configPath);
-  const pricing = readBuyerMaxPricing(config);
-  assert.equal(pricing.input, 4);
-  assert.equal(pricing.output, DESKTOP_DEFAULT_MAX_OUTPUT_USD_PER_MILLION);
-});
+    assert.deepEqual(readBuyerMaxPricing(await readConfig(configPath)), expected);
+  });
+}
 
 test('ensureConfig fills missing buyer max pricing defaults for existing configs', async (t) => {
   const { dir, configPath } = await makeTempConfigPath();

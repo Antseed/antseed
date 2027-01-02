@@ -8,7 +8,7 @@ rewards. See the [protocol guide](../../apps/website/docs/protocol/recognized-us
 and [contract addresses](#deployed-contracts).
 
 Looking for the pre-migration system? See
-[Legacy emissions and claims](../../apps/website/docs/protocol/legacy-emissions.md).
+[Legacy emissions and claims](../../apps/website/docs/archive/legacy-emissions.md).
 Deployment/cutover procedures are in the M001 operator runbook.
 
 ## Contract Architecture
@@ -849,7 +849,7 @@ Pre-migration V2 settings (historical epochs use their own snapshots):
 #### Base Mainnet (Production)
 
 Protocol addresses for the **September 10, 2026** start date are listed below.
-See [legacy addresses](../../apps/website/docs/protocol/legacy-emissions.md#legacy-contract-addresses)
+See [legacy addresses](../../apps/website/docs/archive/legacy-emissions.md#legacy-contract-addresses)
 for pre-migration staking and claims.
 
 | Contract | Address |

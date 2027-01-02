@@ -6,6 +6,602 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+## 2027-01-02 — CLI 0.1.295, Node 0.2.217, Desktop 0.2.123
+
+### Packages
+
+- `@antseed/cli@0.1.295`
+- `@antseed/node@0.2.217`
+- `@antseed/ants@0.1.103`
+- `@antseed/buyer-core@0.1.78`
+- `@antseed/payments@0.1.144`
+- `@antseed/provider-colony-pool@0.1.11`
+- `@antseed/web-sdk@0.1.72`
+
+### Desktop
+
+- `@antseed/desktop@0.2.123`
+
+### Added
+
+- provider-colony-pool: `antseed-pool-worker --sealed-service <host:port>` relays requests to a sealed
+  inference service that holds the decryption key, so the worker passes prompts and answers on without
+  being able to read them. The service must be on the worker's machine (reach another through an SSH
+  tunnel). (#2345, @kotevcode)
+- provider-colony-pool: `antseed-pool-worker --compute-windows` serves only within configured local-time
+  windows. New work, the pool's checks included, is refused the moment a window ends, and work still in
+  flight is aborted 2 minutes after it. (#2347, @kotevcode)
+
+### Changed
+
+- Node and provider-colony-pool: colony pools admit, and buyers encrypt to, only a worker that passes a
+  proof both check for themselves. The pool checks it before a worker joins, and the buyer challenges the
+  worker itself before encrypting anything. (#2347, @kotevcode)
+  - A sealed DGX Spark proves through its TPM that it is locked, on a chip a reference names. Antseed's
+    published boot records are empty so far, so configure your own to use one: `COLONY_POOL_SEALED_SPARKS`
+    on a pool, `buyer.colonyPoolSealedSparksFile` in the CLI's config (`colonyPoolSealedSparks` in the SDK).
+  - A Mac needs Apple's device attestation (SIP on, full Secure Boot), through the pool operator's MDM, and
+    its app's report that it is hardened. Both are mandatory. This proves the Mac, not which app runs on it.
+- Node and provider-colony-pool: a sealed service signs a usage receipt for each answer. Its worker is paid
+  from it without reading the answer, and the buyer pays only when it verifies, and never more than the
+  receipt's counts. (#2347, @kotevcode)
+- Node and provider-colony-pool: a pool that relays buyers' challenges announces `colony-pool-proof.v1`. A
+  buyer on this release asks nothing of a pool without it and reports that the pool has to be upgraded.
+  A buyer on an earlier release keeps working with an upgraded pool's Macs: the pool still honors its
+  `teamIds` and `appleVerifiedBoundMacs` policy and sends each Mac's verified attestations with the
+  assignment, and assigns it Macs only: a sealed Spark goes only to a buyer that says it can challenge one. Upgrade pools before buyers, and a pool's Mac apps with it: an earlier app that has no
+  model loaded yet is refused with a message telling its owner to update it, and this app does not join
+  an earlier pool. A pool with neither an MDM nor a Spark boot record no longer starts. (#2347, @kotevcode)
+- Node: a buyer renews a worker's proof a few minutes before it runs out, and keeps using the one it holds
+  when a renewal fails, so requests no longer wait on a new round of challenges every ten minutes. (#2347, @kotevcode)
+- provider-colony-pool: a pool whose MDM did not answer uses the attestation it holds and asks again after
+  ten minutes, not at every proof round. (#2347, @kotevcode)
+- Node: the per-buyer limit on free provider control routes is 120 calls a minute (was 30), since a colony
+  pool assignment now takes one call for each worker it challenges. (#2347, @kotevcode)
+- Website: each `skill_fetch` event sent to Google Analytics now carries the fetching agent's User-Agent as a `ua` parameter (its first 100 characters), so fetches can be told apart by agent in the reports. Nothing else about the agent is sent, and no fetch is dropped. (#2323, @kotevcode)
+- Website: /coding opens with the line to paste into a coding app, `Set up Antseed for me: https://antseed.com/skill.md`, instead of the Desktop download and Install the CLI buttons, and its FAQ starts with "How do I set up Antseed for my coding app?" answered by that line. The line wraps instead of being cut off on narrow screens. (#2242, @leonid-antseed)
+- Website: /llms-connect.txt, the file agents read to connect a tool, now opens with the setup line "Set up Antseed for me: https://antseed.com/skill.md" and says the setup skill does the universal setup; the gateway, buyer proxy and per-tool steps stay below as the manual. (#2102, @leonid-antseed)
+
+### Removed
+
+- provider-colony-pool: `antseed-pool-worker` no longer serves from a local model server or a
+  TensorFold binary (`--base-url`, `--tensorfold-*`, `--ram-only`, `--allow-paid-channels`,
+  `--readiness-url`); it needs `--sealed-service`. (#2347, @kotevcode)
+- provider-colony-pool: the `COLONY_POOL_ATTESTED_TEAMS` and `COLONY_POOL_REQUIRE_DEVICE_ATTESTATION`
+  settings. (#2347, @kotevcode)
+- Node: the `requireAppleVerifiedBoundMacs` and `colonyPoolAllowedTeamIds` options. A buyer that still passes
+  one refuses to start, as does `NodeWorkerE2EClient` given `allowedTeamIds` or `requireAppleVerifiedBoundMacs`. (#2347, @kotevcode)
+- provider-colony-pool: buyers' challenges beyond the eight a worker takes at once wait their turn instead of being refused. (#2347, @kotevcode)
+- Desktop: Antseed Colony picks its first model from the pool's list without downloading the built-in one first, and keeps showing why a model failed to load. (#2347, @kotevcode)
+
+### Fixed
+
+- provider-colony-pool: a pool keeps waiting to run a service's join check while the worker's slots are busy, so a service offered again during a long answer is no longer left unrouted. (#2332, @kotevcode)
+- provider-colony-pool: the drain runs from when a compute window ends, even when the worker notices that late,
+  and paid answers it cuts off don't count against the buyer's channel. (#2347, @kotevcode)
+- CLI: Automatic conversation affinity now applies only when a follow-up request matches the model that created it, so switching models in the same conversation ranks sellers for the new model by price and policy instead of carrying over the previous model's seller. (#2327, @alexanderludwig)
+- Mac worker: The Setup card now shows when the local endpoint is waiting for the model to load. (#2357, @krushnarout)
+- Node and CLI: a buyer that runs for days on Node 20 or 22 no longer uses more memory with every seller address it
+  asks for metadata. The connection for that request now closes with the answer. (#2294, @alexanderludwig)
+- Node: verifying a sealed worker's platform evidence now tells executed files from read ones, so
+  a file the reference lists only as read is refused when executed, and the reverse. (#2344, @kotevcode)
+  - Migration: each entry of a reference's `files` is now `[path, digest, executed]`, and a
+    reference with a two-element entry is refused. Old entries can't be converted, since they don't
+    say what was executed. Record them again from the `imaLog` of a boot you trust: `executed` is
+    `true` for a line of PCR 12 and `false` for PCR 10, listing a pair logged under both twice. Keep
+    only the path and digest pairs the old reference listed, unless you mean to approve more.
+    The new reference also works with the earlier version, so it can be in place before upgrading.
+    See "Recording a reference again" in `docs/protocol/colony-pool.md`.
+
+## 2026-12-31 — CLI 0.1.294, Node 0.2.216, Desktop 0.2.122
+
+### Packages
+
+- `@antseed/cli@0.1.294`
+- `@antseed/node@0.2.216`
+- `@antseed/ants@0.1.102`
+- `@antseed/api-adapter@0.1.83`
+- `@antseed/buyer-core@0.1.77`
+- `@antseed/connected-apps@0.1.25`
+- `@antseed/gateway-console@0.1.48`
+- `@antseed/payments@0.1.143`
+- `@antseed/protocol@0.1.30`
+- `@antseed/provider-alibaba-video@0.1.33`
+- `@antseed/provider-anthropic@0.1.73`
+- `@antseed/provider-claude-code@0.1.73`
+- `@antseed/provider-claude-oauth@0.1.79`
+- `@antseed/provider-colony-pool@0.1.10`
+- `@antseed/provider-core@0.2.79`
+- `@antseed/provider-fal-image@0.1.29`
+- `@antseed/provider-fal-video@0.1.45`
+- `@antseed/provider-local-llm@0.1.73`
+- `@antseed/provider-openai@0.2.72`
+- `@antseed/provider-openai-responses@0.1.68`
+- `@antseed/provider-runware-image@0.1.15`
+- `@antseed/provider-runware-video@0.1.14`
+- `@antseed/provider-typesafe@0.1.25`
+- `@antseed/provider-venice-video@0.1.46`
+- `@antseed/relay@0.1.5`
+- `@antseed/web-sdk@0.1.71`
+
+### Desktop
+
+- `@antseed/desktop@0.2.122`
+
+### Added
+
+- Contracts: the pool power cap policy (AIP-8) is deployed on Base mainnet. M006 deployed `AntseedPoolPowerCapPolicy` with a share of 10,000, which caps nothing, and the protocol Safe as its owner.
+  - No reward weight changes until the Safe sets the policy on usage accounting and then sets the announced share, which applies from the next epoch.
+- Node: a buyer-side library to verify a sealed DGX Spark colony worker from its TPM evidence
+  (`makeCredential` and `verifyPlatformEvidence` in `@antseed/node/worker-e2e`), against a reference
+  the buyer chooses. It does not prove when the key was recorded. Nothing routes on it yet.
+- Peer metadata v21 (`@antseed/protocol`, `@antseed/node`, `@antseed/provider-core`, `@antseed/provider-local-llm`, `@antseed/provider-openai`, CLI): a service's `capabilities` may announce `maxPromptTokens`, the largest prompt the seller accepts (often far below `contextWindow` on a free or size-limited tier), and `quantization`, a lowercase label for the served weights such as `bf16`, `fp8` or `q4_k_m`. Both are optional hints, set in the service config or in `antseed seller setup`. When `quantization` is unset, the `local-llm` plugin fills it from Ollama and the `openai` plugin from the upstream's `/v1/models`, where they report one. With text endpoints rewritten to another prefix, set it yourself. Documents for older buyers keep the service and leave both fields out. Nothing routes on them yet. Docs: **Provide → Config**, protocol spec **Discovery**.
+- Sellers (CLI): when providers that share a name read different capabilities from their upstreams at start, only the fields that differ go back to their configured values. Before, the whole entry did.
+- CLI: `antseed verifier run`, `watch` and `submit` now accept `--ipfs-gateway <url>` to read other auditors' evidence through a gateway of your choice.
+- CLI and gateway-console: verifier alerts. A gateway configured for a verifier or running on the same host as `antseed verifier watch` can now alert by webhook, Telegram or email when the watch stops, the buyer's deposit or the auditor wallet's ETH runs short, a run or submit fails, or results or a confirmation are close to a deadline. The console's **Alerts** page shows the verifier's status (including before `watch` starts). Organization admins set reminders for verifier alerts apart from the workspace's. Gateways without a verifier are unchanged. A verifier with its own data directory is found through `ANTSEED_VERIFIER_DATA_DIR`.
+
+### Changed
+
+- buyer-core: When a seller asks the buyer to catch up, the buyer signs at most one overdraft window past what it received, however many requests to that seller are in flight.
+- web-sdk: `connect()` with a seller ID prices requests at the price the relay lists for that seller. Without a known price (such as a static seller without `providerPricing`), per-request charges are refused and catch-ups are signed only within the overdraft window before retiring the channel; the client warns once on the first request.
+- Website: the blog post "How to use an LLM API without an account" ends on one next step, the prompt to paste into a coding agent (`Set up Antseed for me: https://antseed.com/skill.md`), instead of also linking the Quickstart there (the link in the middle of the post stays). Its FAQ opens with "Can I use Antseed without an account?", in the page and in its structured data.
+- Website: the docs introduction (/docs/) answers "What is Antseed?" in its first two sentences: a peer-to-peer AI inference network and open market where independent providers sell directly to buyers, paid per request with no account. It then shows the prompt to paste into a coding agent (`Set up Antseed for me: https://antseed.com/skill.md`) before the manual paths.
+- Website: every integration guide (/integrations/<tool>/) now opens with the fastest setup: a box with the prompt to paste into a coding agent, `Set up Antseed for me: https://antseed.com/skill.md`, which installs a gateway and shows a free model answering when one is available. For the tools the skill connects by name (Claude Code, Codex, Hermes, OpenClaw, curl) the prompt names the tool; for the rest the box points to the guide's own steps. The manual steps follow unchanged.
+- Website: /agents and each guide's "For agents" section show that paste line instead of the `gh skill install` command, which stays on /agents as the second option.
+
+### Fixed
+
+- `@antseed/provider-local-llm`: at seller start, a failed read of Ollama's `/api/show` is now logged also when the server answers `/props` with JSON that is not llama.cpp's. Before, the services stayed unfilled without a word.
+- provider-core: a JSON file a plugin saves (Codex `auth.json`, Venice video download links, Runware failed video jobs) whose name is close to the file system's 255-byte limit is written again. Its temporary file was named after it plus 17 bytes, so such a write failed with a name too long; the temporary file now has a short name of its own in the same directory.
+- buyer-core: The buyer counts at most 2,000,000 input tokens on top of the request it sent, cached input included.
+- buyer-core: When the caller gives up a request, its output is capped by the same request limit as a full answer (a few times the limit the request set, or the default limit when it sets none).
+- buyer-core: Each answer is priced at the price announced for its request when the request was sent, and the seller's charge for it is checked at that price.
+- Node: a seller now acts on a buyer's on-chain close request for a channel whose id the buyer sent in uppercase hex. The chain reports the id in lowercase, so the seller missed the request and could keep serving without settling before the buyer withdrew the reserve.
+- Node: adaptive routing no longer takes a seller's own reported speed or first-token time as-is for a seller the buyer has not measured. A reported speed counts as at most twice the network's typical speed, and a reported first-token time as at least half of it, as the reported success rate already was capped. This limits how much optimistic timing reports can improve a seller's ranking before the buyer has its own measurements.
+- CLI: staking views show the counted power of a pool over the pool power cap (AIP-8), and warn that added stake there lowers the APR if the pool's reward stays the same.
+- buyer-core: closing a channel no longer fails with `Insufficient buyer deposits for reserve top-up` when the buyer has little free deposit left. The close goes on with the reserve the channel already holds.
+- provider-openai-responses: refreshed Codex tokens are written to `auth.json` with mode 0600 (readable by the owner only) on systems with POSIX permissions, through a temporary file of each write's own, so two refreshes at once no longer share one. On Windows the file gets the access list of the auth directory.
+- Node: a seller keeps its stored channels when the RPC cannot tell at startup whether its configured channels contract is a seller contract in front of the real one, including when the RPC answers with an error such as a rate limit. It no longer takes its own wallet for the channels' seller and marks them settled, which left payments its buyers had signed unclaimed. Until the RPC answers it defers payment work that depends on that answer; once it answers, the seller verifies payments and restores the signed details of stored payments before settling them. Each periodic check closes channels whose buyer asked on-chain to close without waiting for them to go idle: it stops taking new requests on them, lets the ones being served bill, and closes at the buyer's latest authorization, or at the amount already settled on-chain when that is higher. It also submits a stored top-up that waited for the RPC, unless the top-up expired meanwhile. A buyer's close request during the outage gets a retryable answer instead of an invalid-authorization one.
+- Buyer core: an RPC that answers a contract read with an error, such as a rate limit, no longer stops the read from trying the fallback RPCs; only a revert does.
+- Node: a malformed first line on the signaling port (a JSON value that is not an object, or an auth envelope whose nonce or signature is not a string) or an encrypted-transport key that cannot produce a shared secret now closes that connection instead of ending the process. This applies to sellers accepting connections and to buyers dialing a seller.
+- Node, CLI and gateway console: the model registry is up to date with the public catalogs.
+  - Many models with public weights, such as `glm-5.3` and `deepseek-v4.1-flash`, were missing the **Open weights** tag, so the filter on the Models page left them out. The tag now also comes from the public weights repository the catalogs name, not only from the wording of a description.
+  - Added `arlen-1`, `hy4.1-flash`, `kimi-k3.2-flash`, `kling-v4-5-preview-reference-to-video` and `toolcall-fast`.
+- Payments and ants: the local payments portal and the ANTS dashboard check the session token against the route a request reaches, so every `/api/*` route except the payments `GET /api/config` needs the token however its path is written. Both servers now also refuse requests whose Host is not a loopback name or IP address, and requests from pages that are not on this machine, as the buyer proxy already does.
+- CLI: a plugin with native modules, such as the `colony-pool` provider, loads again. Plugins install with `--ignore-scripts`, so `better-sqlite3` and `node-datachannel` in the plugins folder have no compiled binding and `antseed seller start` failed with `Could not locate the bindings file`. A plugin now uses the CLI's own copy of those two modules, also after a plugin update or a Node upgrade with the CLI reinstalled, and nothing is built at startup. On Node older than 22.15, or when the versions do not match, the CLI prints the command to run instead.
+- Node and api-adapter: OpenAI-compatible chat probes now count explicit errors in HTTP 2xx replies and streams as failures. A buyer request with an error in any choice no longer clears the model’s failure count or counts as a success in the seller’s performance metrics.
+- relay: a request whose target is not a parsable URL (such as `//`) gets a 400 answer instead of ending the relay process. This covers plain HTTP requests and WebSocket upgrades.
+- Node: until a buyer signs its first SpendingAuth on a payment channel, a seller counts the estimated cost of the paid requests still running on it against its reserve. A request that would take that unpaid work past the reserve waits only a few seconds, for a first payment already on its way or for an earlier request to end, and otherwise gets a short `429 channel_reserve_in_flight` with `retry-after`; the channel stays open. When it is admitted after that wait, the usual payment checks run with the new spend, so it is served only when the buyer has paid for what it was sent and the reserve has room. Requests whose output limit the seller cannot read, such as multipart forms, count at the default output reservation. Once the buyer has paid on the channel, and for a request with nothing else in flight, admission is unchanged.
+- buyer-core: a request a seller answers with `429 channel_reserve_in_flight` is retried on the same seller after its `retry-after`, on pinned and automatic routes alike, with a fresh response deadline for each attempt, while the request's time budget lasts (counted from the first such 429), the buyer has other requests running on that seller and the caller has not given it up. A streaming caller sees only the start of the answer it gets, never a 429 that was retried. A request the caller gives up is now cancelled at the seller too, so one still waiting there never starts; a provider call already running goes on as before, and sellers on older releases ignore the cancel. A buyer without this release passes the 429 to the client on a pinned route; on an automatic route it already retries the same seller a few times, then tries another.
+- CLI: on an automatic route, a `429 channel_reserve_in_flight` the buyer already retried on a seller goes to the next seller at once, or is returned when none is left, instead of being retried on the same seller again. Other 429s are retried as before.
+- Node: a seller now accepts a buyer's ReserveAuth, SpendingAuth and free usage signatures only in the form the contracts verify (`v` of 27 or 28 and a low `s`) on every payment path, including one-off channels, reserve batches, top-ups and channel recovery. Before, a signature the contracts would refuse could be counted as paid and never settle. A stored signature in that form no longer counts as an accepted amount after a restart.
+- Node: an answer the channel billed nothing for (it arrived without a usage figure and no estimate applies) is now recorded in the seller's request log with no tokens and a zero-cost receipt. The log no longer counts its bytes, stream framing included, as hundreds of thousands of output tokens that were never charged.
+- Node: a seller passes a request to its provider only on an endpoint of a protocol the service is offered through (for example `POST /v1/chat/completions` or `POST /v1/messages`). A request on any other method or path, such as another part of the upstream's API or another protocol's endpoint the buyer did not translate, is refused before payment, without calling the upstream and without a charge. A Responses compaction (`POST /v1/responses/compact`) is still served, and is refused with 502 `usage_missing` when its answer reports no usage, since nothing else can price it. Anthropic's retired text completion API (`POST /v1/complete`) is no longer taken as Anthropic Messages, even with an `anthropic-version` header, so it is neither translated nor served: its answers carry no usage a seller could bill.
+- api-adapter: Usage that reports `input_tokens` with `prompt_tokens_details.cached_tokens` reads the cached tokens as part of the input, as in every other OpenAI shape, so they are no longer added on top of it. The verifier's reader of signed usage reads it the same way.
+  - Mixed versions keep working: a seller bills the lower, corrected count, which an older buyer accepts. A buyer judges an older seller's charge for such an answer by the older count, including an answer the corrected count prices at zero, and an older colony-pool seller's charge by the worker's authenticated usage read the older way, so neither is refused with HTTP 402 once the overdraft window is used up.
+  - Verifier evidence stored before the change, with the cached tokens added, still validates and can be submitted when every count in it was read the same way. The audit rules move to verifier compat 6.
+- Verifiers (CLI): a seller that lists an audited model under two spellings, such as `gpt-6.2-sol` and `gpt-6-2-sol`, is no longer `UNDETERMINED` with `response_auth_invalid`. The buyer may send the audit's request under the seller's other spelling, and the seller signs the name it was sent. The signature check now accepts any spelling of the audited model, by the same rule that finds its sellers.
+- Desktop: chat answers hide Nano addresses (`nano_...` and the older `xrb_...`) until you click them, on screen and in a copy, as they do for other wallet addresses. (#2289, @alexanderludwig)
+- Desktop: chat answers show git commits and MD5, SHA-1 and SHA-256 checksums in hex. About 1 in 13 commits and 1 in 8 MD5 checksums were shown and copied as `[address hidden]`. (#2292, @alexanderludwig)
+- Desktop: in manual approval mode, chat runs a shell or git command without asking only when it is read-only, judged on the arguments the program receives (however they are quoted). A read-only pipeline, such as `git log --format='%h %s' | head` or `grep 'a|b' f | wc -l`, still runs without asking. A pipeline with a stage that is not read-only or not recognized, a chained command, a redirect, an env prefix, a computed word, a shell glob that may expand to an option, a git glob outside pathspecs after `--`, and forms that write or run a program (`sed -i`, `awk` pipes, `rg --pre`, `find -exec`) ask every time, and no saved grant covers them. `git log --output` and `git diff --ext-diff` are not treated as git reads. (#2266, @kotevcode)
+- Desktop: a git command that changes something (a `git config` write, `git branch <name>`, `git remote add`, a commit or a push) is no longer auto-approved as a read. It asks first, and a saved "always allow git changes" still covers it when it runs on its own. A recognized transport command (clone, fetch, pull, push, ls-remote, archive, `remote add -f`, `submodule add`) with an explicit ssh destination falls under the network grant instead; a named remote is not resolved, so it stays a git change. A git command with an option the policy can't read, or given twice or with its opposite, asks every time. A plain `git config <key>` read no longer asks, and a Telegram approval offers "Always allow" only when it can be saved. (#2266, @kotevcode)
+
+## 2026-12-28 — CLI 0.1.293, Node 0.2.215
+
+### Packages
+
+- `@antseed/cli@0.1.293`
+- `@antseed/node@0.2.215`
+- `@antseed/ants@0.1.101`
+- `@antseed/antseed-verifier@0.1.17`
+- `@antseed/api-adapter@0.1.82`
+- `@antseed/buyer-core@0.1.76`
+- `@antseed/payments@0.1.142`
+- `@antseed/provider-alibaba-video@0.1.32`
+- `@antseed/provider-fal-image@0.1.28`
+- `@antseed/provider-fal-video@0.1.44`
+- `@antseed/provider-runware-image@0.1.14`
+- `@antseed/provider-runware-video@0.1.13`
+- `@antseed/provider-venice-video@0.1.45`
+- `@antseed/web-sdk@0.1.70`
+
+### Added
+
+- Buyer and TEE verifier (`@antseed/cli`, `@antseed/node`, `@antseed/antseed-verifier`): the buyer proxy now honors `x-antseed-require-tee` on direct loopback requests without an `Origin` header (always stripping the header before forwarding, narrowing any routing policy to require passing seller-node TEE attestation, and failing closed when the header cannot be honored or verification fails). A passing seller-node attestation can now carry a fixed list of fields of the seller's attested config (`sellerConfig`: platform; per provider its plugin, the origin of its configured address (absent when the seller uses the plugin's default) and of its fallback upstreams, and per service the upstream model names, extra protocols and whether it is enabled; and `OPENAI_BODY_INJECT_JSON` when within bounds, with `bodyInjectOmitted: true` when it exceeds 8,192 characters). The buyer proxy returns it only for one seller: from `GET /_antseed/verification?peerId=<peerId>` and from `POST /_antseed/verification/check` for the checked seller, never from a plain `GET /_antseed/verification`. Verification evidence now comes from the last check to start among those that reached a verdict, under any buyer identity, so a newer rejection hides an older config, also while a retry of it cannot finish. When the pass shown for a seller is dropped, because a reconnect forces a new check or a refresh of it cannot finish, no older result takes its place: the seller shows no result until a newer check finishes.
+
+### Changed
+
+- Docs: Install and Quickstart open with the fastest setup, the line to paste into a coding agent, `Set up Antseed for me: https://antseed.com/skill.md`, before the manual steps.
+- Setup skill (`join-buyer`, `antseed.com/skill.md`): the first free request, the first picture and the check of each tool send fixed prompts straight to the gateway, so setup no longer sends details of the user's project to a seller. They use a temporary key with a $0 spend limit, which the gateway sends to free sellers only, so they cost nothing on a wallet with funds. Running setup again keeps the saved API keys and their limits instead of replacing them. Codex gets its own `codex-antseed` command, so plain `codex` and its config stay as they were. API keys stay out of the agent's chat: the agent says where the key is saved, and masks the server installer's `admin` key. Setup asks before it switches Hermes or OpenClaw to Antseed, and sets Cursor up only on a gateway with a public HTTPS address, because Cursor cannot reach `localhost`.
+- Website: the blog post "LLM APIs Without an Account" now describes Antseed as it works today: free models answer with no funds, setup starts from the paste line for a coding agent or the manual steps in the Quickstart, the gateway runs at `localhost:8379` (with the base URL for OpenAI and for Anthropic clients), and card funding is through the Gateway Console or Antseed Desktop. Its closing link goes to the setup skill and the Quickstart instead of /get-started.
+
+### Fixed
+
+- api-adapter and buyer-core: a usage report whose cached input count is larger than its prompt count (OpenAI `prompt_tokens` with `cached_tokens`, `input_tokens_details.cached_tokens` or `prompt_cache_hit_tokens`) now counts at most the prompt as cached, so fresh plus cached input always equals the input. The buyer also never prices more cached or fresh input than the input it counts, whatever usage an answer reports.
+
+## 2026-12-28 — CLI 0.1.292, Node 0.2.214
+
+### Packages
+
+- `@antseed/cli@0.1.292`
+- `@antseed/node@0.2.214`
+- `@antseed/ants@0.1.100`
+- `@antseed/buyer-core@0.1.75`
+- `@antseed/payments@0.1.141`
+- `@antseed/relay@0.1.4`
+- `@antseed/web-sdk@0.1.69`
+
+### Added
+
+- Website: the setup skill is also served at `antseed.com/r/<tag>/skill.md`. A visitor who reaches the homepage from a link with `utm_campaign` (and optionally `utm_content`) copies a prompt with that tag in the skill link, for example `https://antseed.com/r/free-pie/skill.md`, so skill fetches can be counted per campaign. Each fetch of a tagged link is sent to Google Analytics as a `skill_fetch` event with its `skill_tag`, when the site's host has a GA4 measurement id and API secret set, with the tag also as the `ad_tag` user property, so GA4's Realtime report can show fetches per ad. Everyone else still copies `https://antseed.com/skill.md`.
+
+### Changed
+
+- Website: blog posts call the app Antseed Desktop. The August post "What Is an AI VPN?" is removed, and its address redirects to "Anonymous AI vs Private AI".
+
+### Fixed
+
+- Buyer core (through `@antseed/node`, the CLI and the web SDK): a buyer no longer signs for a stream that opened with a 200, reported usage and then failed, when the seller reports that it bills nothing for it: a provider that fails mid-stream, or an agent whose later tool round ends in a streamed 429. The buyer kept its own cost for the request and signed it when it closed the channel, and the seller refused that close. A failed stream the seller does bill is still paid.
+- CLI: `antseed buyer channels request-close` now goes by the channel's status on-chain instead of the one stored locally. A channel stored as settled whose close never landed, as can happen after a provider refuses a video, was refused, so its reserve stayed locked.
+- `@antseed/relay`: `RELAY_STATIC_SELLERS` accepts IPv6 sellers, as `peerId@[2001:db8::1]:7000` or, on the default port, `peerId@2001:db8::1`. Before, the relay refused to start with a `bad port` error.
+- Buyer core (through `@antseed/node`, the CLI and the web SDK): a request to close a payment channel closes only the channel that was live when buyer-core got the call. If it waited behind another signature for the same seller, it could close the channel opened in its place meanwhile. It now fails and sends nothing, as it already did when the channel was replaced earlier in the wait.
+- Buyer core (through `@antseed/node`, the CLI and the web SDK): while the connection to a seller stays up, parallel calls to close the same channel in the same way send one request and all get its answer. Each sent its own, and all but the last got no answer and failed 60 seconds after sending. A parallel call that differs, for example in whether it attaches an authorization, fails at once with `A channel close request is already in flight`. A close whose connection dropped before it was sent fails, and no longer goes out over the connection that replaced it.
+- Web SDK: after `withdrawTimedOutChannel`, the browser buyer can send that seller requests again. When the channel's opening reserve or a top-up was still unconfirmed, every later request to the seller failed with `Unable to reconcile pending reserve` until the page was reloaded.
+- Verifier: a question set pinned to OpenRouter's `google-vertex` provider builds again. OpenRouter reports that provider as `Google`, which the CLI took for a different provider, so every build failed and the model was not audited. `claude-on-aws`, `mancer` and `sakana`, whose reported names also differ from their tags, are recognised too.
+
+## 2026-12-27 — CLI 0.1.291, Node 0.2.213, Desktop 0.2.121
+
+### Packages
+
+- `@antseed/cli@0.1.291`
+- `@antseed/node@0.2.213`
+- `@antseed/antseed-verifier@0.1.16`
+- `@antseed/buyer-core@0.1.74`
+- `@antseed/connected-apps@0.1.24`
+- `@antseed/web-sdk@0.1.68`
+- `@antseed/payments@0.1.140`
+- `@antseed/ants@0.1.99`
+- `@antseed/provider-irp-router@0.1.2`
+
+### Desktop
+
+- `@antseed/desktop@0.2.121`
+
+### Added
+
+- `@antseed/antseed-verifier` and the TEE seller image: a seller on Google Confidential Space may set its config gzipped and base64 encoded in `ANTSEED_SELLER_CONFIG_JSON_GZ`, for a config past the 128 KiB one env variable can hold. Buyers decode it (up to 4 MiB) and check it against the same seller config rules; a token setting both it and `ANTSEED_SELLER_CONFIG_JSON` fails.
+
+### Changed
+
+- Website: the home page figures show "Spent on AI" (lifetime USDC settled to providers, live from Antscan) instead of "Saved".
+
+### Fixed
+
+- `@antseed/antseed-verifier`: a TEE seller logs what it could and could not attest once, and again when that changes, instead of several lines on every buyer's attestation request.
+- `@antseed/desktop`: Copy response, and the copy buttons on code and quotes, no longer copy a wallet address that is still hidden on screen. It is copied as `[address hidden]` until you click to reveal it, and Copy response no longer asks before copying.
+- `@antseed/antseed-verifier`: a buyer accepts attestation responses up to 2 MiB instead of 512 KiB, so the genuine evidence of a seller in Google Confidential Space is no longer rejected as too large.
+- CLI buyer: when discovery finds no sellers and the last validly signed seller announcement it checked was rejected only for its timestamp, the `No sellers available` error adds a hint that a clock that is off, on this machine or on the sellers', can cause this. Acceptance is unchanged: freshness is still judged against the local clock only.
+- Node and CLI: a TCP dial to a seller that is closed or fails while its socket is still connecting now destroys that socket. Before, a socket that connected later still sent the signed intro, and the seller took it as a reconnect and closed the buyer's working replacement connection.
+- Buyer core (through `@antseed/node`, the CLI and the web SDK): a paid live stream is now metered from its opening frame and its chunks together. Usage in the opening frame, such as the input and cache tokens of an Anthropic `message_start`, was left out, so the buyer recorded a lower cost than the seller billed for the same answer. The body returned to the caller is unchanged.
+- Web SDK: `onChunk` now also gets the bytes a stream carries in its opening frame, before its chunks. They were dropped.
+- Buyer proxy (CLI, desktop, gateway): a seller's translated, non-streamed reply that says it failed (a Responses `failed` or `cancelled` status, or a 200 whose body is an error) now counts as a failure when sellers are ranked, also when it holds partial output or comes from a pinned seller. It counted as a success, which cleared the seller's earlier failures and its cooldown. Which replies are asked of another seller is unchanged.
+- Node and CLI seller health: a service that failed account checks marked failing recovers once the account check passes again, even when the model check can only say `unknown` for it (for example a private Runware model missing from the public model list). Below the failure threshold, a passing account check drops the failures of earlier account checks, so separate short outages no longer add up to a failing status. Model checks and buyer requests that failed keep counting. A buyer request answered with out of credit still needs a successful request to clear, whatever balance the account reports.
+
+## 2026-12-26 — CLI 0.1.290, Node 0.2.212, Desktop 0.2.120
+
+### Packages
+
+- `@antseed/cli@0.1.290`
+- `@antseed/node@0.2.212`
+- `@antseed/ants@0.1.98`
+- `@antseed/buyer-core@0.1.73`
+- `@antseed/payments@0.1.139`
+- `@antseed/provider-core@0.2.78`
+- `@antseed/web-sdk@0.1.67`
+- `@antseed/provider-alibaba-video@0.1.31`
+- `@antseed/provider-anthropic@0.1.72`
+- `@antseed/provider-claude-code@0.1.72`
+- `@antseed/provider-claude-oauth@0.1.78`
+- `@antseed/provider-colony-pool@0.1.9`
+- `@antseed/provider-fal-image@0.1.27`
+- `@antseed/provider-fal-video@0.1.43`
+- `@antseed/provider-local-llm@0.1.72`
+- `@antseed/provider-openai@0.2.71`
+- `@antseed/provider-openai-responses@0.1.67`
+- `@antseed/provider-runware-image@0.1.13`
+- `@antseed/provider-runware-video@0.1.12`
+- `@antseed/provider-typesafe@0.1.24`
+- `@antseed/provider-venice-video@0.1.44`
+
+### Desktop
+
+- `@antseed/desktop@0.2.120`
+
+### Fixed
+
+- Signed token counts now match what was paid for and served. Buyers leave reported token counts out of SpendingAuth metadata when their cost at the service's price exceeds the seller's charge beyond the configured cost tolerance, and still pay the charge. Sellers refuse a SpendingAuth or close authorization whose signed counts exceed twice the token counts they metered, counting each delivered output image and an image prompt's estimated tokens as the buyer does. Before, either side could put any token count into the stats a channel records on-chain.
+- A buyer no longer owes more for an answer than it agreed to: reported output is counted up to four times the output limit the request set (128,000 tokens when it sets none), the room a seller-side agent's several calls need. As a second bound, output is counted up to 32,768 tokens plus 20,000 per second the buyer waited, and input up to the request's own bytes plus 32,768 tokens and 200,000 per second for what the seller adds to it. Before, a usage figure in the answer alone set what the buyer owed and signed.
+- Buyers and sellers flag a peer caught cheating on usage and stop dealing with it. A buyer whose seller reports ten times the usage its request allowed saves the seller in `flagged-sellers.json` in its data directory and no longer routes to it; a seller whose buyer signs a hundred times the tokens it served (and at least a million over) saves the buyer in `flagged-buyers.json` and refuses its requests. Both are printed when they happen; deleting an entry from the file, with the node stopped, lifts the flag.
+- Fixed links to the protocol docs that pointed to a page that had moved.
+- A seller no longer opens a free-usage channel on-chain, or records or closes it, while every free request on it failed, so failed free requests cost the seller no gas.
+- `@antseed/provider-core`: stop reading video download streams once all declared `Content-Length` bytes have been forwarded for HTTP-framed responses from `fetchVideoFile` (or when `trustContentLength` is enabled), avoiding trailing EOF `TypeError: terminated` failures on Node 24 while keeping cancellation checks and EOF validation for custom `Response` bodies.
+
+## 2026-12-25 — CLI 0.1.289, Node 0.2.211, Desktop 0.2.119
+
+### Packages
+
+- `@antseed/cli@0.1.289`
+- `@antseed/node@0.2.211`
+- `@antseed/ants@0.1.97`
+- `@antseed/api-adapter@0.1.81`
+- `@antseed/buyer-core@0.1.72`
+- `@antseed/connected-apps@0.1.23`
+- `@antseed/gateway-console@0.1.47`
+- `@antseed/payments@0.1.138`
+- `@antseed/protocol@0.1.29`
+- `@antseed/provider-alibaba-video@0.1.30`
+- `@antseed/provider-colony-pool@0.1.8`
+- `@antseed/provider-fal-image@0.1.26`
+- `@antseed/provider-fal-video@0.1.42`
+- `@antseed/provider-runware-image@0.1.12`
+- `@antseed/provider-runware-video@0.1.11`
+- `@antseed/provider-venice-video@0.1.43`
+- `@antseed/web-sdk@0.1.66`
+
+
+### Desktop
+
+- `@antseed/desktop@0.2.119`
+
+### Added
+
+- Relayed transfers: a buyer can send a third party's signed USDC transfer into its wallet (`TransferRequest`, `0xA2`) to sellers that announce `payments.relays-transfers.v1`, which submit it; the buyer's ordinary sweep then deposits it. Sellers announce the capability only when their capability list has room, so no seller's discovery metadata grows past its limit.
+
+### Changed
+
+- The `join-buyer` setup skill first checks where the agent runs. On the user's computer, a remote-controlled session or an agent's own server it sets up as before. In a chat app on a phone, or a temporary cloud sandbox, it installs nothing: it offers the prompt to paste into a coding agent on a computer later, or guides the user step by step through renting a small server and installing the gateway there with HTTPS. On a phone, antseed.com's hero now leads with the same prompt to copy into an agent, with the Telegram guide into Antseed Desktop as a link under it.
+- The gateway accepts x402 top-ups by default and settles them through the Antseed network, with no facilitator or account: a seller submits the payment into the key's wallet, and the buyer deposits it into the credits like any deposit, usually within a minute. `--x402-facilitator cdp|payai|<url>` picks a facilitator instead, and `off` turns top-ups off. Top-ups still need **Allow top-ups** on the key, and a top-up below the deposit minimum, or past the wallet's credit limit counting top-ups still on their way, is refused before anything moves. The gateway records each payment before handing it on and decides its answer from the chain alone: `200` once the payment is on-chain, `402` once it can never land, and `202` with `Retry-After` while it is still open, so the payer sends the same payment again for the result. A payment is booked once, to the key it was first sent for, even if nobody asks again. A new payment must stay valid for at least 60 seconds after it reaches the gateway, and at most a minute longer than the 402's `maxTimeoutSeconds` (300).
+- Keys paid from the `default` wallet can now allow x402 top-ups, which fund that wallet. The setup skill creates its first key with top-ups allowed, so an agent with an x402 wallet (such as Coinbase AgentKit) can add funds when its user asks.
+- The setup skill's funding step: after the free answer it tells the user more models are available at discounted prices once they add funds. An agent with its own x402 wallet tops up the key itself; otherwise the user picks USDC on Base (the agent shows the deposit QR code in the chat) or a card (the console link).
+
+### Fixed
+
+- x402 top-ups: a payment sent again with a malformed signature is refused as invalid instead of failing with a server error; payments already handed to the network are still settled after the gateway restarts with a facilitator or with top-ups off, and only from the chain they were made on, and one of them sent again through another key after a switch to a facilitator is still booked to its first key; two payers who choose the same nonce are both credited when a facilitator settles them; top-ups are admitted one at a time, so none can use credit room another still needs; a seller keeps its sweep slots while transfers wait to mine, and no longer announces the transfer capability twice when its config spells it differently. The docs say which refusals may still have moved the payment.
+- `antseed buyer deposit` prints its QR code as plain Unicode blocks, without terminal color codes, when its output is not a terminal, so an agent can paste it into a chat and a phone wallet still scans it.
+- The setup skill's network summary (Step 5) read the model list wrongly and failed, and its free-model check skipped free sellers that have no trust score yet.
+
+## 2026-12-24 — CLI 0.1.288, Node 0.2.210
+
+### Packages
+
+- `@antseed/cli@0.1.288`
+- `@antseed/node@0.2.210`
+- `@antseed/protocol@0.1.28`
+- `@antseed/api-adapter@0.1.80`
+- `@antseed/buyer-core@0.1.71`
+- `@antseed/connected-apps@0.1.22`
+- `@antseed/web-sdk@0.1.65`
+- `@antseed/payments@0.1.137`
+- `@antseed/ants@0.1.96`
+- `@antseed/gateway-console@0.1.46`
+- `@antseed/provider-alibaba-video@0.1.29`
+- `@antseed/provider-colony-pool@0.1.7`
+- `@antseed/provider-fal-image@0.1.25`
+- `@antseed/provider-fal-video@0.1.41`
+- `@antseed/provider-runware-image@0.1.11`
+- `@antseed/provider-runware-video@0.1.10`
+- `@antseed/provider-venice-video@0.1.42`
+
+### Added
+
+- Pool power cap policy (contracts): `AntseedPoolPowerCapPolicy` is an opt-in pool weight policy that caps a seller pool's power, for its reward weight, at an owner-set share of the network's total pool power (`maxPoolShareBps`). The ceiling is computed from the other pools' power, so stake added to a pool at the ceiling does not raise it: past it, more stake no longer raises the pool's share of rewards for its seller, its buyers or its stakers, and stakers, who split the pool's share by raw position power, are diluted. The ceiling moves with total stake, and a change to the share applies from the next epoch. A share of 10,000 caps nothing, so the policy can be installed switched off and switched on from the next epoch. With the cap on, a settlement costs about 15,000 to 30,000 more gas. USDC settlement does not change. Deployment migration M006 deploys the policy; it does not install it.
+- Node and CLI seller: `seller.meteringRetentionDays` keeps metering records (requests, receipts and sessions in `metering.db`, each naming the buyer) only this many days. Finished sessions older than that are deleted whole, in the background shortly after start and once a day. A session the seller is serving, those of a buyer whose payment channel is not known to have ended (a channel whose close attempts ran out counts until a settlement is recorded), and those from before the local payment channel store are kept whatever their age. `antseed seller start` warns when records are left for a reason the seller should know: that store cannot be opened or is newer than they are, or a run failed. The all-time totals of `antseed metrics serve` keep counting deleted records; the seller dashboard's daily usage does not. Unset, nothing changes: records are kept as before. Set it with `antseed config seller set meteringRetentionDays 30`.
+
+### Fixed
+
+- Node seller: the seller no longer sends an on-chain transaction when a buyer asks to open a free usage channel. Instead, it opens the channel on-chain just before writing the first buyer-signed usage record on-chain. Opening a channel uses no free-tier quota, so a stream of open requests from new keys made the seller pay gas for each, with or without free services. Signed usage left unrecorded when a buyer disconnects keeps retrying until the channel expires.
+- Gateway console sign-up: a sign-up started from an invite link can only finish with that invite. Once the link is used, replaced or cancelled, a sign-up already under way from it is refused and adds no sign-in method. Single sign-on uses up its sign-up ticket in the same step that activates the member. A member an admin enabled before upgrading to CLI 0.1.287 now counts as joined (a new migration), so they can be enabled again instead of being treated as an invitee.
+- Node: the `deposit` field of a seller's NeedAuth now always carries the channel's reserve ceiling, as its name says. Five of the six places that send a NeedAuth put the buyer's accepted amount there, which `currentAcceptedCumulative` already carries. Antseed buyers do not read the field.
+- Desktop: a Telegram reply whose code block runs past one message keeps its formatting. The rest of the block was sent as plain text without its first line's indentation, and the text after it as code; each message now shows its part of the block as code. A split also no longer cuts an emoji in half.
+- Gateway (CLI): the console chat's command tool no longer garbles accented, Cyrillic, Chinese, Japanese or emoji text in a command's output when a character falls between two reads or at the output limit.
+- Sellers (`@antseed/node`, CLI): a seller restarted during a reserve top-up now also collects what the buyer signed when the top-up it stored cannot help, because it was mined just before the seller stopped or expired while it was down. It used to answer `channel_exhausted` and close the channel at the last amount it had stored. It now answers an ordinary 402 for up to 60 seconds from the first request, so the buyer sends its top-up and its latest authorization again and the channel goes on. Clients can get a retryable 503 meanwhile, and the recovery can need them to retry. Otherwise the channel is closed as before, on the next request or periodic check after the 60 seconds.
+- CLI buyer: an image generation or edit (`/v1/images/*`) is no longer abandoned by the adaptive attempt timeout when another seller is available. It waits for the normal request timeout, as video generation already did, so a slow image is not generated a second time by the next seller while the first seller still pays its upstream for it.
+- Desktop: a text file attached to a chat, alone or inside a ZIP, is now readable when it is saved as UTF-16 with a byte order mark, as PowerShell's `>` and Excel's "Unicode Text" do on Windows. The model used to get garbled text with a stray character after every letter.
+- Model registry (`@antseed/node`, CLI, gateway, desktop): 281 more public models (for example `kimi-k3.1-pro` and `glm-5.3`) are listed, so opt-in telemetry names them instead of `custom_or_unknown`. The gateway console shows tags for 190 of them; the public catalogs give nothing to tag the other 91 with.
+- Buyer proxy (CLI, desktop, gateway): three sellers answering with a server error within a minute are no longer read as the buyer being offline, which cleared their cooldowns and stopped counting seller failures for a minute. When the buyer really is offline, a seller keeps the cooldown its own errors earned before that.
+- Connected apps (`@antseed/connected-apps`, CLI, desktop): an app whose config file starts with a byte order mark, which some Windows tools add, can be connected and disconnected. Apps with a JSON config (Claude Code, OpenCode, Droid and others) refused to connect with a parse error. goose ended up with `GOOSE_PROVIDER` in its config twice, and Codex with a config that is no longer valid TOML when the file began with a table.
+- API adapter and buyer proxy: when a translated, non-streamed reply says it failed (a Responses `failed` or `cancelled` status, or a 200 whose body is an error with a message, code or type), the client now gets an error (424, which clients do not repeat by themselves) instead of an empty or partial successful answer. The error is always the same and holds nothing the seller wrote.
+- API adapter (`@antseed/api-adapter`) and buyer proxy (`@antseed/cli`): a translated request keeps image-only Responses turns, the image `detail` setting (toward Chat Completions only `auto`, `low` and `high`), and the text inside tool results. Toward Responses and Messages it also keeps the images inside tool results with the adapter's new `toolResultImages: true`, which the buyer proxy sets only for a seller that announces `image` among the service's inputs.
+- Buyer proxy (`@antseed/cli`, `@antseed/api-adapter`): a request translated for a seller of another API keeps the choice of one tool call at a time, and keeps its JSON output format and strict tools when the seller announces `structuredOutput: true` for the service. Between Anthropic Messages and the OpenAI APIs those two also need a simple schema: every object closed, every property required and only basic keywords. Otherwise the setting is left out or sent as not strict, and the request still goes through.
+
+## 2026-12-23 — CLI 0.1.287, Node 0.2.209, Desktop 0.2.118
+
+### Packages
+
+- `@antseed/cli@0.1.287`
+- `@antseed/node@0.2.209`
+- `@antseed/buyer-core@0.1.70`
+- `@antseed/gateway-console@0.1.45`
+- `@antseed/web-sdk@0.1.64`
+- `@antseed/payments@0.1.136`
+- `@antseed/ants@0.1.95`
+
+### Desktop
+
+- `@antseed/desktop@0.2.118`
+
+### Changed
+
+- Website: the number of models on the homepage and the Antseed Gateway page is read live from AntSeedStats' total of models on sale, instead of a fixed figure. The hero band shows the exact count, and titles and sentences round it down to the hundred.
+- Stake-backed usage policy (contracts): the commitment window is now an owner setting, `commitmentEpochs` (`setCommitmentEpochs`), instead of a fixed 10 epochs. It starts at 10, must stay below the seller pools' max lock, and a change applies to the next settlement. Migration M005 now also requires `STAKE_BACKED_COMMITMENT_EPOCHS` and sets it when it differs from 10. The policy is not deployed yet, so nothing on chain changes.
+- Stake-backed usage policy (AIP-7) is live on Base mainnet. M005 deployed `AntseedStakeBackedUsagePolicy` with `pointsPerAnts` 45,000 ($0.045 of rewarded usage per committed ANTS per epoch), `buyerBpsAboveCap` 1,000 and the default 10-epoch commitment window; the protocol Safe accepted its ownership and registered it as the last points modifier. Each seller pool now earns seller points per epoch on at most the usage its committed stake backs; usage above that still settles in USDC. The deployment record is in `packages/contracts/deployments/base-mainnet`.
+
+### Fixed
+
+- Gateway console and CLI: someone invited who never joined can now be removed or sent a new invite link. Before, they could only be disabled, which kept their email taken, so a new invite to the same address failed with "A member with this email already exists". The member panel shows **Resend invite** and **Remove** for them, next to **Disable member** while their invite is open and instead of Enable once they were disabled (`POST /members/:id/invite`, `DELETE /members/:id`, `antseed gateway member reinvite` and `member remove`). Enabling a disabled member who never joined is refused, since it would mark them active with no way to sign in. Anyone who joined, or whom a key or request names, can still only be disabled. The gateway database now records when each member joined (a new migration fills it in from used invites and the member's own sign-ins in the audit log), so a member who joined and later lost every sign-in method is never treated as an invitee.
+- Node: a seller asked to close a channel cooperatively after its in-memory state for that channel was dropped now restores its stored signed SpendingAuth before comparing it with the buyer's, so a lower auth from the buyer can no longer replace the higher signed one in the store and close the channel below what the buyer signed.
+- CLI: a TEE seller (`ANTSEED_VERIFIER_NODE_TEE` set) now runs from its config file and environment alone. Settings saved in its data directory (`config.overrides.json`, `seller-alerts.json`, `secrets/seller-alerts.json`) are neither applied nor written, its dashboard stays off, its startup alert settings are kept without hot-reloading, and a derived display name is kept in memory instead of saved. A running TEE seller records `teeSeller: true` in `daemon.state.json`, so `antseed seller settings`, `antseed seller alerts`, and the gateway console from another process show its settings as read-only, refuse saves, ignore saved alert channels, and note that alert views and test alerts reflect the current config file (applied on restart). Deleting leftover overrides (`antseed seller settings reset`) stays allowed; ignored data-dir files are named at start.
+- Telemetry: buyers started by Antseed Desktop's local gateway now report `buyer_host: desktop`, not `gateway`.
+- Sellers (`@antseed/node`, CLI): a seller settles and closes idle channels it reloaded after a restart. The idle settle (10 minutes) and idle close (12 hours) timers were kept only for buyers that had sent a request since the seller started, so a channel whose buyer never came back after a restart stayed open on-chain with the buyer's reservation locked, and work delivered shortly before the restart was never settled. The seller now also judges idleness from each stored channel's last payment activity, at startup and every minute, so the timeouts hold across restarts; a channel with nothing left to collect is closed at the amount already settled. On its first start with this version, a seller settles and closes its whole backlog of old idle channels, one transaction per channel, and pays the gas; startup doesn't wait for it. Fixes #1509.
+- Sellers and buyers (`@antseed/buyer-core`, through `@antseed/node`, the CLI and the web SDK): one stale receipt check no longer makes a mined transaction count as dropped or replaced, which could fail a seller's channel reserve or close that had landed on chain. It now takes two such checks in a row, about 4 seconds apart, so a real drop is reported about 12 seconds after sending instead of 8.
+- Buyer proxy (CLI, desktop, gateway): remembers the seller, pin and router choice of up to 10,000 chats, up from 50, so a busy buyer is less likely to move a chat to another seller between turns and miss its prompt cache. The 7-day idle limit is unchanged, and `/_antseed/conversations` still lists the 50 most recent chats.
+- CLI buyer and gateway: ordinary requests for an unknown model can now return `404 model_not_found` immediately when the seller list is fresh, instead of `502` after a network lookup. The buyer refreshes the list in the background.
+
+## 2026-12-22 — CLI 0.1.286, Node 0.2.208, Desktop 0.2.117
+
+### Packages
+
+- `@antseed/antseed-verifier@0.1.15`
+- `@antseed/api-adapter@0.1.79`
+- `@antseed/buyer-core@0.1.69`
+- `@antseed/connected-apps@0.1.21`
+- `@antseed/node@0.2.208`
+- `@antseed/protocol@0.1.27`
+- `@antseed/web-sdk@0.1.63`
+- `@antseed/provider-alibaba-video@0.1.28`
+- `@antseed/provider-colony-pool@0.1.6`
+- `@antseed/provider-fal-image@0.1.24`
+- `@antseed/provider-fal-video@0.1.40`
+- `@antseed/provider-runware-image@0.1.10`
+- `@antseed/provider-runware-video@0.1.9`
+- `@antseed/provider-venice-video@0.1.41`
+- `@antseed/ants@0.1.94`
+- `@antseed/cli@0.1.286`
+- `@antseed/payments@0.1.135`
+- `@antseed/relay@0.1.3`
+
+### Desktop
+
+- `@antseed/desktop@0.2.117`
+
+### Added
+
+- Contracts deployment: migration M005 (`pnpm contracts:deploy -- M005 --network <network> --dry-run`, then `--broadcast`) deploys the AIP-7 `AntseedStakeBackedUsagePolicy` and sets `pointsPerAnts` and `buyerBpsAboveCap` (both required). It does not register the policy: the points policy registry owner appends it as the last modifier, a manual step, and it must stay last when other modifiers are added or replaced. The M005 README gives the Safe batches.
+- Gateway Docker image: `ghcr.io/antseed/gateway` runs the gateway and its buyer in one container, for linux/amd64 and linux/arm64, tagged with the CLI version inside. `deploy/gateway` adds a Docker Compose file that serves it over HTTPS through Caddy. See [Run a gateway with Docker](https://antseed.com/docs/gateway/docker/).
+- Buyer proxy: a translated stream that fails midway ends with `x-antseed-stream-error` and `x-antseed-stream-error-message` HTTP trailers, announced in a `Trailer` header, so the gateway and other HTTP clients can tell it from a complete answer.
+- Web SDK (`@antseed/web-sdk`): browser buyers sign their WebRTC SDP offers, verify seller-signed SDP answers, and advertise `transport.signed-sdp.v1` by default.
+  - A seller whose answer was verified once must sign every later answer for the life of the client. Sellers that don't sign yet still connect, unless signed SDP is required.
+  - A seller's `transport.signed-sdp.v1` capability from discovery applies to new connections. An open or pending unsigned session is not interrupted, but a caller that requires signed SDP gets an error from it, not the unsigned session.
+  - New connection options: `requireSignedSdp`, `requireSecureTransport`, `sellerPeerId` (rejects connecting to any other seller), `sellerCapabilities`, `helloAuthVersion`, `replayGuard`, `signal`, and `setupTimeoutMs` (local offer and hello signing). `connectTimeoutMs` now applies separately to the relay WebSocket upgrade and to the WebRTC negotiation.
+
+### Changed
+
+- Connected-app configs that set a context window (Codex, OpenCode, Pi-format tools, Crush, Goose, Hermes and Zed) and the `antseed codex` and `antseed opencode` wrappers now use 200,000 tokens, down from 280,000. Desktop chat uses the same default when no seller announces a window.
+- CLI: `network.noOfficialBootstrap` and `network.allowPrivateIPs` can be set with `antseed config set`. Setting both lets buyers and sellers connect over private addresses on an isolated local network, as the local seller testing guide (`/docs/provide/test-locally`) now shows. With `network.noOfficialBootstrap`, a buyer no longer adds the local seller's DHT port as a bootstrap node.
+
+### Fixed
+
+- `@antseed/antseed-verifier`: a TEE seller config may set `seller.metadataRequestsPerIpPerMinute`, as `deploy/tee-seller/README.md` tells a forwarded seller to, instead of failing attestation with `seller.metadataRequestsPerIpPerMinute is not allowed in a TEE seller config`.
+- Desktop: preserve saved buyer `maxPricing` defaults above the initial `$5` input / `$30` output per 1M tokens across app restarts instead of resetting them on startup.
+- Buyer proxy, API adapter and buyer core (so browser buyers on the web SDK too): a seller's error before any answer (such as a 400 `context_length_exceeded` or a 404 `model_not_found`) now reaches a streaming client as a JSON error, as the OpenAI and Anthropic APIs send it (a translated Anthropic error takes the error type the Messages API gives its status), instead of as SSE frames that coding agents and the official SDKs could not parse. A seller error sent as an event stream is read the same way, so a request that is too long stays the client's to fix, a missing model still moves to the next seller (also when the client speaks Anthropic Messages) and a free-tier refusal keeps its limit.
+- Node, CLI and relay: buyers and the relay no longer connect to private, loopback or other internal addresses that a seller advertises or that its hostname resolves to. This covers peer connections, metadata fetches and relay bridges, including IPv4 addresses hidden in IPv6 forms. `@antseed/relay` now needs `@antseed/node` 0.2.208 or later.
+- Node and CLI: when a seller's advertised address is blocked, the buyer connects to the address the DHT saw the seller at instead. The relay does not, and refuses the bridge.
+- Node and CLI: concurrent requests to the same seller share one connection attempt, and request and payment messages stay on the connection they started on, so a reconnect no longer mixes them up.
+- Buyer core and buyer proxy: each streamed response is held within `maxStreamBufferBytes`, with separate limits for a sealed stream's encrypted and decrypted bytes. A translated stream that hits the limit ends with an error in the client's own protocol.
+- Buyer proxy: a native stream that fails before its first byte now returns an HTTP error instead of an empty 200.
+- Gateway: a stream that breaks off midway is recorded as a failed request and is no longer kept for resume. Accepted video jobs are kept.
+- System proxy: a stream that breaks off midway now aborts the client's transfer, and a seller's error reaches conversation clients as an error instead of a successful end.
+
+### Changed
+
+- Website: the October funding post opens with a dated update line that gives the $5.7M total from the December announcement and links to it, so readers and search answers quoting the older post see the current total.
+
+## 2026-12-19 — CLI 0.1.285, Desktop 0.2.116
+
+### Packages
+
+- `@antseed/cli@0.1.285`
+
+### Desktop
+
+- `@antseed/desktop@0.2.116`
+
+### Added
+
+- Stake-backed usage policy (contracts): `AntseedStakeBackedUsagePolicy` is an opt-in points modifier that caps the seller points each pool earns per epoch at `pointsPerAnts x` the pool's committed stake, scaled by what the modifiers before it do to the seller's points, so a verification bonus raises the cap and a penalty lowers it. Committed stake is a lower bound, from the pool's power and active stake this epoch, on the stake active now with more than 10 epochs of lock left: max lock counts in full, shorter locks count less, and stake that has not activated, a position moving in, or stake with 10 epochs or fewer left counts nothing. Usage above the cap still settles in USDC and earns no seller or staker points; buyers keep `buyerBpsAboveCap` of their points above it (0 by default). The owner sets both (`pointsPerAnts` 0 turns the policy off), and a change applies to the next settlement. It applies only while it is the last points modifier; anywhere else it passes points through unchanged until it is moved back to the end. A settlement costs about 20,000 more gas with it enabled, plus the earlier modifiers' cost. This change does not deploy or enable the policy.
+
+### Fixed
+
+- Desktop and CLI: private (TEE) inference works again. The desktop bundled `@antseed/antseed-verifier@0.1.14` while its CLI accepted only 0.1.13, so every request that required verification failed with "verifier not prepared", whichever seller was picked. The CLI now uses 0.1.14.
+
+## 2026-12-19 — CLI 0.1.284, Node 0.2.207, Desktop 0.2.115
+
+### Packages
+
+- `@antseed/api-adapter@0.1.78`
+- `@antseed/buyer-core@0.1.68`
+- `@antseed/connected-apps@0.1.20`
+- `@antseed/node@0.2.207`
+- `@antseed/protocol@0.1.26`
+- `@antseed/web-sdk@0.1.62`
+- `@antseed/provider-alibaba-video@0.1.27`
+- `@antseed/provider-colony-pool@0.1.5`
+- `@antseed/provider-fal-image@0.1.23`
+- `@antseed/provider-fal-video@0.1.39`
+- `@antseed/provider-runware-image@0.1.9`
+- `@antseed/provider-runware-video@0.1.8`
+- `@antseed/provider-venice-video@0.1.40`
+- `@antseed/ants@0.1.93`
+- `@antseed/cli@0.1.284`
+- `@antseed/gateway-console@0.1.44`
+- `@antseed/payments@0.1.134`
+
+### Desktop
+
+- `@antseed/desktop@0.2.115`
+
+### Added
+
+- Gateway console: organization admins can put their company's name and logo (and an optional dark-mode logo) in place of Antseed's, in the top bar, on the sign-in page and in the browser tab, under **Settings → General → Branding**.
+
+### Fixed
+
+- Node (`@antseed/node`): `PeerLookup` now evaluates signed metadata freshness strictly against the buyer's local clock and rejects timestamps more than `maxClientServerClockSkewMs` (5 min) in the future, so an unauthenticated HTTP `Date` header can no longer make stale replayed announcements appear fresh.
+- Node (`@antseed/node`): connection and SDP auth verification now checks the nonce replay guard read-only before signature verification and records a nonce only after its signature verifies, so forged envelopes cannot fill the replay cache or evict accepted nonces.
+- Website: on a phone, the homepage hero again offers the Telegram guide into Antseed Desktop ("Get Antseed Desktop →"); computers keep the prompt for a coding agent.
+
+## 2026-12-17 — CLI 0.1.283, Node 0.2.206
+
+### Packages
+
+- `@antseed/api-adapter@0.1.77`
+- `@antseed/buyer-core@0.1.67`
+- `@antseed/connected-apps@0.1.19`
+- `@antseed/node@0.2.206`
+- `@antseed/protocol@0.1.25`
+- `@antseed/provider-core@0.2.77`
+- `@antseed/web-sdk@0.1.61`
+- `@antseed/provider-alibaba-video@0.1.26`
+- `@antseed/provider-anthropic@0.1.71`
+- `@antseed/provider-claude-code@0.1.71`
+- `@antseed/provider-claude-oauth@0.1.77`
+- `@antseed/provider-colony-pool@0.1.4`
+- `@antseed/provider-fal-image@0.1.22`
+- `@antseed/provider-fal-video@0.1.38`
+- `@antseed/provider-local-llm@0.1.71`
+- `@antseed/provider-openai@0.2.70`
+- `@antseed/provider-openai-responses@0.1.66`
+- `@antseed/provider-runware-image@0.1.8`
+- `@antseed/provider-runware-video@0.1.7`
+- `@antseed/provider-typesafe@0.1.23`
+- `@antseed/provider-venice-video@0.1.39`
+- `@antseed/cli@0.1.283`
+- `@antseed/payments@0.1.133`
+- `@antseed/ants@0.1.92`
+
+### Added
+
+- Buyer and video sellers (`@antseed/cli`, `@antseed/node`, `@antseed/protocol`, `@antseed/buyer-core`, `@antseed/provider-core`, `@antseed/provider-venice-video`, `@antseed/provider-fal-video`, `@antseed/provider-alibaba-video`, `@antseed/provider-runware-video`): finished video downloads now negotiate their maximum size via `x-antseed-video-max-bytes` and can be configured up to `4 GiB - 1` via `buyer.maxVideoDownloadBytes` (`ANTSEED_BUYER_MAX_VIDEO_DOWNLOAD_BYTES`) on the buyer and `ANTSEED_MAX_VIDEO_DOWNLOAD_BYTES` on video sellers. Oversized finished videos now return a distinct non-retryable HTTP `413 video_too_large` error with `bytes`, `max_bytes`, and `seller_max_bytes`.
+- Node and buyer (`@antseed/protocol`, `@antseed/buyer-core`, `@antseed/node`, `@antseed/cli`): video downloads now negotiate a sliding flow-control window (`x-antseed-download-window`, default 16 chunks, up to 32) instead of stop-and-wait, keeping multi-hundred-megabyte transfers fast over high-latency links while remaining backwards compatible with older peers.
+
+### Changed
+
+- Video downloads (`@antseed/protocol`, `@antseed/buyer-core`, `@antseed/node`, `@antseed/provider-core`, `@antseed/cli`): raised the default finished video download limit from 64 MiB to 512 MiB (falling back to 64 MiB for older buyers that omit `x-antseed-video-max-bytes`), and replaced the fixed 5-minute download timeout with a 60-second idle timeout and a 30-minute total duration ceiling.
+
+### Fixed
+
+- Buyer, gateway, and video sellers (`@antseed/node`, `@antseed/provider-core`, `@antseed/cli`): when a finished video exceeds the seller's own download size limit (`413 video_too_large` with `bytes > seller_max_bytes`), the seller now closes the one-off payment channel at its already-settled amount and the buyer durably retires the job so the gateway releases its budget hold immediately instead of holding it for 30 days.
+
 ## 2026-12-16 — CLI 0.1.282, Desktop 0.2.114
 
 ### Packages
@@ -41,6 +637,8 @@ This project uses selective package publishing. Each release entry lists the pub
 - Website: /llms-full.txt is now served. It holds every docs page as plain markdown in one file, built from docs/ on each build, for AI agents and coding tools that want the whole documentation in one read.
 - Website: the March 2026 blog post on private AI infrastructure no longer calls Antseed censorship-resistant, a claim Antseed does not make.
 - Website: the /coding hero and FAQ and the /agents lead and description say the best available price, replacing price superlatives the rules ban.
+- Website: the homepage hero's main action is a prompt to copy into a coding agent, which sets Antseed up with the `join-buyer` skill; the Antseed Desktop section below now links to every build ("All versions").
+- Skills: the `join-buyer` setup skill (antseed.com/skill.md) shows a free answer before anything else, then what the network offers, hands over the base URL and key and sets up the user's tools; the console comes in only for funding, after which the agent asks whether cost, quality or speed matters most and sets routing to match.
 
 ### Fixed
 

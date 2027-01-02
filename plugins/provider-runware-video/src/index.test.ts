@@ -907,6 +907,40 @@ describe('retrieve', () => {
     await first;
   });
 
+  it('enforces ANTSEED_MAX_VIDEO_DOWNLOAD_BYTES and negotiates buyer x-antseed-video-max-bytes', async () => {
+    expect(plugin.configSchema?.some(field => field.key === 'ANTSEED_MAX_VIDEO_DOWNLOAD_BYTES')).toBe(true);
+    expect(() => provider({ ANTSEED_MAX_VIDEO_DOWNLOAD_BYTES: '0' })).toThrow('ANTSEED_MAX_VIDEO_DOWNLOAD_BYTES');
+
+    const bytes = 70 * 1024 * 1024;
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => url === `${RUNWARE_DEFAULT_BASE_URL}/v1`
+      ? runware({ data: [{ taskType: 'videoInference', taskUUID: TASK, status: 'success', videoURL: 'https://vm.runware.ai/v.mp4' }] })
+      : new Response(new ReadableStream<Uint8Array>({}), {
+          status: 200,
+          headers: { 'content-type': 'video/mp4', 'content-length': String(bytes) },
+        })));
+
+    const p = provider({ ANTSEED_MAX_VIDEO_DOWNLOAD_BYTES: String(100 * 1024 * 1024) });
+    const legacy = await stream(p, retrieve());
+    expect(legacy.statusCode).toBe(413);
+    expect(parse(legacy.body)).toMatchObject({
+      error: { code: 'video_too_large', bytes, max_bytes: 64 * 1024 * 1024, seller_max_bytes: 100 * 1024 * 1024 },
+      retryable: false,
+    });
+
+    const capped = provider({ ANTSEED_MAX_VIDEO_DOWNLOAD_BYTES: '100' });
+    const reqWithHeader = request('/fal/v1/video/retrieve', { model: SERVICE, request_id: jobId() }, {
+      'x-antseed-service': SERVICE,
+      'x-antseed-video-download': 'video-stream-v1',
+      'x-antseed-video-max-bytes': String(200 * 1024 * 1024),
+    });
+    const tooLarge = await stream(capped, reqWithHeader);
+    expect(tooLarge.statusCode).toBe(413);
+    expect(parse(tooLarge.body)).toMatchObject({
+      error: { code: 'video_too_large', bytes, max_bytes: 100, seller_max_bytes: 100 },
+      retryable: false,
+    });
+  });
+
   it('refuses a result that is not https', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => runware({ data: [{ taskUUID: TASK, status: 'success', videoURL: 'http://vm.runware.ai/video.mp4' }] })));
     expect((await stream(provider())).statusCode).toBe(502);

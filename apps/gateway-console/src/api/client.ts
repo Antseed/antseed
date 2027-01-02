@@ -1,5 +1,5 @@
 import type {
-  AdminToken, AlertDelivery, AlertDestination, AlertDestinationCreated, AlertDestinationInput, AlertsConfig, AlertSettings, AlertSettingsInput, AlertTestResult, ApiKey, ApiKeyInput, AuditEntry, AuthConfig, BillingProfile, BillingProfileInput, BuyerLimits, BuyerSettingsInput, Channel, ChainInfo, DepositConfirmation, DepositWatch, Enrollment,
+  AdminToken, AlertDelivery, AlertDestination, AlertDestinationCreated, AlertDestinationInput, AlertsConfig, AlertSettings, AlertSettingsInput, AlertTestResult, ApiKey, ApiKeyInput, AuditEntry, AuthConfig, BillingProfile, BillingProfileInput, Branding, BuyerLimits, BuyerSettingsInput, Channel, ChainInfo, DepositConfirmation, DepositWatch, Enrollment,
   GatewayStatus, GatewayUpdate, Invite, InviteInput, Member, MemberInput, MeResponse, ObservabilitySettings, OperatorAuthorization, OperatorState, WorkspaceOperatorSummary, ChatContext, ChatModel, ChatThread, ChatThreadDetail, FavoriteModels, NetworkModel, NetworkRouter, Peer, PeerList, Preset,
   FreeTierSharing, FreeTierStake, PurchaseStatement, RequestDetail, RequestLogEntry, Rewards, RoutePreview, RoutingPolicy, SellerAlertSettings, SellerAlertsPatch, SellerEventView, SellerLogDetail, SellerLogPage, SellerLogQuery, SellerMarket, SellerPromote, SellerReputation, SellerRestartView, SellerSettings, SellerVerificationsInput, SellerSettingsPatch, SellerStatus, SellerUsage, SellerWorkers, Settings, TelegramChat, SpendLimits, StatementSummary, UsageGroupBy, UsageReport, Wallet, Workspace,
   WorkspaceInput, WorkspaceRole,
@@ -160,6 +160,8 @@ export function createApiClient(fetchImpl: FetchLike = (input, init) => fetch(in
       update: (memberId: string, input: Partial<MemberInput>, options?: SaveOptions) => patch<Member>(`/members/${id(memberId)}`, withConfirm(input, options)),
       disable: (memberId: string) => post<Member>(`/members/${id(memberId)}/disable`),
       enable: (memberId: string) => post<Member>(`/members/${id(memberId)}/enable`),
+      resendInvite: (memberId: string) => post<Invite>(`/members/${id(memberId)}/invite`),
+      remove: (memberId: string) => del(`/members/${id(memberId)}`),
       removeCredential: (memberId: string, credentialId: string) => del(`/members/${id(memberId)}/credentials/${id(credentialId)}`),
     },
     invites: {
@@ -336,6 +338,9 @@ export function createApiClient(fetchImpl: FetchLike = (input, init) => fetch(in
       updateBuyer: (input: BuyerSettingsInput) => patch<SettingsResult>('/settings/buyer', input),
       setObservability: (input: ObservabilitySettings) => put<SettingsResult>('/settings/observability', input),
       setTelemetry: (enabled: boolean) => put<SettingsResult>('/settings/telemetry', { enabled }),
+      /** Public: the sign-in page shows it too. */
+      branding: () => get<Branding>('/branding'),
+      setBranding: (input: Branding) => put<Branding>('/settings/branding', input),
     },
     update: {
       get: () => get<GatewayUpdate>('/update'),

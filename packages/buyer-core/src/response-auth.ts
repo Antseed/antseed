@@ -1,9 +1,13 @@
 import { createMp4Inspector } from '@antseed/api-adapter';
-import { VIDEO_DOWNLOAD_MAX_BYTES } from '@antseed/protocol/http';
+import {
+  ANTSEED_STREAMING_RESPONSE_HEADER,
+  VIDEO_DOWNLOAD_MAX_BYTES,
+  clampVideoDownloadMaxBytes,
+  type SerializedHttpRequest,
+  type SerializedHttpResponse,
+} from '@antseed/protocol/http';
 import type { Wallet } from 'ethers';
 import type { ResponseAuthPayload } from '@antseed/protocol/messages';
-import type { SerializedHttpRequest, SerializedHttpResponse } from '@antseed/protocol/http';
-import { ANTSEED_STREAMING_RESPONSE_HEADER } from '@antseed/protocol/http';
 import { bytesToHex, hexToBytes, signData, verifySignature } from '@antseed/protocol/signing';
 import { encodeHttpRequestPrefix, encodeHttpResponsePrefix } from '@antseed/protocol/request-codec';
 import { createIncrementalKeccak256, keccak256HexOfParts } from './keccak.js';
@@ -123,11 +127,12 @@ export function hashResponse(response: SerializedHttpResponse): string {
   return keccak256HexOfParts([encodeHttpResponsePrefix(responseWithoutBody, body.length), body]);
 }
 
-export function createStreamingResponseHash(response: SerializedHttpResponse) {
+export function createStreamingResponseHash(response: SerializedHttpResponse, maxBytes: number = VIDEO_DOWNLOAD_MAX_BYTES) {
+  const limit = clampVideoDownloadMaxBytes(maxBytes, VIDEO_DOWNLOAD_MAX_BYTES);
   const rawLength = response.headers['content-length'];
   if (rawLength !== undefined) {
     const declaredLength = Number(rawLength);
-    if (!/^[1-9][0-9]*$/.test(rawLength) || !Number.isSafeInteger(declaredLength) || declaredLength > VIDEO_DOWNLOAD_MAX_BYTES) {
+    if (!/^[1-9][0-9]*$/.test(rawLength) || !Number.isSafeInteger(declaredLength) || declaredLength > limit) {
       throw new Error('Invalid video content length');
     }
   }
@@ -141,7 +146,7 @@ export function createStreamingResponseHash(response: SerializedHttpResponse) {
   return {
     update(data: Uint8Array): void {
       received += data.length;
-      if (received > VIDEO_DOWNLOAD_MAX_BYTES || (byteLength !== undefined && received > byteLength)) throw new Error('Video exceeds content length');
+      if (received > limit || (byteLength !== undefined && received > byteLength)) throw new Error('Video exceeds content length');
       hash.update(data);
       mp4.update(data);
     },

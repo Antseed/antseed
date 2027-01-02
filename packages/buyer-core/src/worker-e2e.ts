@@ -1,4 +1,4 @@
-import { isStreamError, parseSseBlock, SseBlockScanner } from '@antseed/api-adapter';
+import { isStreamError, isStreamErrorType, parseJsonObject, parseSseBlock, SseBlockScanner } from '@antseed/api-adapter';
 import type { SerializedHttpRequest, SerializedHttpResponse } from '@antseed/protocol/http';
 import type { BuyerPeerView } from './interfaces.js';
 
@@ -10,6 +10,12 @@ import type { BuyerPeerView } from './interfaces.js';
  */
 
 export const WORKER_E2E_CAPABILITY = 'colony-pool-e2e.v2';
+/**
+ * Announced by a pool that relays a buyer's challenge to its workers, beside
+ * WORKER_E2E_CAPABILITY. A pool without it cannot show a buyer that a worker's
+ * key is on a locked machine, so nothing is encrypted to its workers.
+ */
+export const WORKER_PROOF_CAPABILITY = 'colony-pool-proof.v1';
 /** Free control route that assigns a worker; body `{ "model": <service> }`. */
 export const WORKER_ASSIGN_PATH = '/_antseed/provider/colony-pool/assign';
 /** Status and error code a pool answers when the worker a request names cannot take it. */
@@ -70,6 +76,11 @@ export interface WorkerUsage {
   inputTokens: bigint;
   cachedInputTokens: bigint;
   outputTokens: bigint;
+  /**
+   * The same authenticated usage as a pool seller on an older release bills it (`extractUsageBeforeDetailsSubset`),
+   * only where that differs: such a seller's charge is judged against it. Never the pool's clear usage.
+   */
+  beforeDetailsSubset?: { inputTokens: bigint; cachedInputTokens: bigint; outputTokens: bigint };
 }
 
 /** The buyer's latest SpendingAuth on a channel: a worker checks it pays for its earlier answers there. */
@@ -156,6 +167,11 @@ export function peerAnnouncesWorkerE2E(peer: BuyerPeerView): boolean {
   return (peer.capabilities ?? []).includes(WORKER_E2E_CAPABILITY);
 }
 
+/** True when the seller's pool lets a buyer challenge its workers (WORKER_PROOF_CAPABILITY). */
+export function peerAnnouncesWorkerProof(peer: BuyerPeerView): boolean {
+  return (peer.capabilities ?? []).includes(WORKER_PROOF_CAPABILITY);
+}
+
 /** True when the peer announces `provider` as a colony-pool provider. */
 export function isWorkerE2EProvider(peer: BuyerPeerView, provider: string): boolean {
   return (peer.capabilities ?? []).includes(workerE2EProviderCapability(provider));
@@ -216,22 +232,27 @@ export function isWorkerReassign(response: SerializedHttpResponse): boolean {
   return workerErrorCode(response) === WORKER_REASSIGN_CODE;
 }
 
+function isTerminalSseEventType(type: unknown): boolean {
+  return type === 'message_stop'
+    || type === 'response.completed'
+    || type === 'response.incomplete'
+    || isStreamErrorType(type);
+}
+
 /** Whether an SSE event ends its stream: `[DONE]`, a finish or stop reason, `message_stop`, the Responses API's last event, or an error. */
 function endsStream(block: string): boolean {
   const event = parseSseBlock(block);
   if (!event) return false;
-  if (event.data.trim() === '[DONE]' || event.event === 'message_stop' || event.event === 'error') return true;
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(event.data);
-  } catch {
-    return false;
+  if (event.data.trim() === '[DONE]' || isTerminalSseEventType(event.event)) return true;
+  const data = parseJsonObject(event.data);
+  if (!data) return false;
+  // Holding too much only delays frames until the stream verifies; missing an end would release it early. So a string `error` counts too.
+  if (isStreamError(data) || typeof data.error === 'string' || isTerminalSseEventType(data.type)) return true;
+  const type = typeof data.type === 'string' ? data.type : event.event;
+  if (type === 'message_delta') {
+    const stopReason = (data.delta as { stop_reason?: unknown } | undefined)?.stop_reason;
+    return typeof stopReason === 'string' && stopReason.length > 0;
   }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
-  const data = parsed as Record<string, unknown>;
-  if (isStreamError(data)) return true;
-  if (data.type === 'message_stop' || data.type === 'response.completed' || data.type === 'response.incomplete') return true;
-  if (data.type === 'message_delta') return typeof (data.delta as { stop_reason?: unknown } | undefined)?.stop_reason === 'string';
   return Array.isArray(data.choices) && data.choices.some((choice) =>
     typeof (choice as { finish_reason?: unknown } | null)?.finish_reason === 'string' && (choice as { finish_reason: string }).finish_reason.length > 0);
 }
