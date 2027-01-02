@@ -142,7 +142,8 @@ console.log(`[prepare-dist] Copied gateway console -> ${consoleDestDir}`);
 // --- 3. Check the better-sqlite3 build the app ships ---
 // The app has its own better-sqlite3 (13), in apps/desktop/node_modules: its Node-API builds come
 // inside the npm package and load in any Electron. The CLI and @antseed/node, which also run on
-// Node 20, stay on 12 in the root node_modules. electron-builder.yml packs only the build below.
+// Node 20, stay on 12 in the root node_modules, and so does the copy for the shared plugins folder
+// (step 4): 13 crashes Node 20. electron-builder.yml packs only the build below.
 
 // Honors ANTSEED_PACK_ARCH, so scripts/before-pack.js can pack arm64 + x64 from one host.
 const targetArch = process.env.ANTSEED_PACK_ARCH || process.arch;
@@ -241,8 +242,7 @@ function copyDepTree(name, parentSourceDir, parentDestDir, topDestRoot, visited)
   if (NODE_BUILTINS.has(name)) return;
 
   const parentRequire = createRequire(path.join(parentSourceDir, 'package.json'));
-  // @antseed/node finds the CLI's better-sqlite3 from its own folder; the app ships its own.
-  const sourceDir = name === 'better-sqlite3' ? betterSqlite3Dir : findPackageDirFromRequire(parentRequire, name);
+  const sourceDir = findPackageDirFromRequire(parentRequire, name);
   if (!sourceDir) {
     console.warn(`[prepare-dist] WARNING: could not resolve "${name}" from ${parentSourceDir}`);
     return;

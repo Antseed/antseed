@@ -134,7 +134,9 @@ extraResources:
     to: bundled-plugins/
     filter:
       - "**/*"
-      - "!better-sqlite3/prebuilds/!(${platform}-${arch}).node"
+      # Only CLIs open a database from this copy, each on its own Node: without a build the CLI says
+      # how to get one (npm rebuild).
+      - "!better-sqlite3/build/**"
       # Sourcemaps/type declarations are never read by installed plugins.
       - "!**/*.map"
       - "!**/*.d.ts"
