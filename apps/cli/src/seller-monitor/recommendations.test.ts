@@ -19,15 +19,16 @@ const run = (announced: AnnouncedService[] | null, models: SellerModelHealth[] =
 const find = (items: ReturnType<typeof run>, id: string) => items.find((item) => item.id === id)
 
 test('a complete, healthy seller has nothing to do', () => {
-  const items = run([chat('model-a', complete), image('image-a', { inputs: ['text'] })], [health('model-a', 'healthy')])
-  assert.deepEqual(items.map((item) => [item.id, item.group]), [['health', 'ok'], ['json-output', 'ok'], ['listing', 'ok']])
+  const reasoner = chat('model-b', { ...complete, reasoning: true, reasoningEfforts: ['low'] })
+  const images = [image('image-a', { inputs: ['text'] }), image('image-b', { inputs: ['image'], supportedParameters: ['image'] })]
+  assert.deepEqual(run([chat('model-a', complete), reasoner, ...images], [health('model-a', 'healthy')]), [])
 })
 
 test('failing models come first; the log command only when a buyer request failed', () => {
   const probe = run(null, [health('model-a', 'failing', { lastStatusCode: 402, lastDetail: 'HTTP 402: no credit' }), health('model-b', 'healthy')])
   assert.equal(probe.length, 1)
   assert.deepEqual([probe[0]!.group, probe[0]!.title, probe[0]!.summary, probe[0]!.snippet], ['fix', 'model-a is failing its health check', 'HTTP 402: no credit', null])
-  assert.match(probe[0]!.detail!, /Top up your upstream account/)
+  assert.match(probe[0]!.detail, /Top up your upstream account/)
   const traffic = run([chat('model-b')], [health('model-a', 'failing', { source: 'traffic' }), health('model-b', 'failing')])
   assert.equal(traffic[0]!.title, '2 models are failing their health checks')
   assert.equal(traffic[0]!.snippet, 'antseed seller logs --errors --model model-a')
@@ -47,11 +48,21 @@ test('image edits: only image models that take images and do not list the parame
   assert.equal(find(items, 'image-edits')!.snippet, '"supportedParameters": ["image", "size", "n"]')
   const different = run([image('a', { inputs: ['image'], supportedParameters: ['size'] }), image('b', { inputs: ['image'], supportedParameters: ['seed'] })])
   assert.equal(find(different, 'image-edits')!.snippet, null, 'one model\'s list is not suggested for another')
-  assert.equal(find(run([image('fine', { inputs: ['image'], supportedParameters: ['image'] })]), 'image-edits')!.group, 'ok')
+})
+
+test('image edits: a model that lists no parameters gets no line to copy, since a list in config.json replaces the ones its plugin finds', () => {
+  const unlisted = image('a', { inputs: ['image'] })
+  const empty = image('b', { inputs: ['image'], supportedParameters: [] })
+  const edits = (...services: AnnouncedService[]) => find(run(services), 'image-edits')!
+  assert.equal(edits(unlisted).snippet, null)
+  assert.equal(edits(empty).snippet, '"supportedParameters": ["image"]')
+  assert.equal(edits(empty, unlisted).snippet, null)
+  assert.match(edits(unlisted).detail, /with every other parameter the model takes/)
+  assert.match(edits(empty).detail, /keep the parameters you already list/)
 })
 
 test('a failed account check without a status still gets the right advice, from its reason', () => {
-  const detail = (reason: string) => run(null, [health('model-a', 'failing', { reason, lastStatusCode: null })])[0]!.detail!
+  const detail = (reason: string) => run(null, [health('model-a', 'failing', { reason, lastStatusCode: null })])[0]!.detail
   assert.match(detail('out_of_credit'), /Top up your upstream account/)
   assert.match(detail('auth'), /API key/)
   assert.match(detail('model_unavailable'), /model id/)
@@ -72,7 +83,7 @@ test('image edits: a full parameter list gets no line to copy, since one more wo
   const edits = (count: number) => find(run([image('edits', { inputs: ['image'], supportedParameters: parameters(count) })]), 'image-edits')!
   assert.equal(edits(31).snippet!.split(',').length, 32)
   assert.equal(edits(32).snippet, null)
-  assert.match(edits(32).detail!, /drop one where the list already has 32/)
+  assert.match(edits(32).detail, /drop one where the list already has 32/)
 })
 
 test('reasoning levels: asked of reasoning models only, and an empty list is an answer', () => {
@@ -85,9 +96,9 @@ test('reasoning levels: a known reasoning model counts when the seller says noth
   const listed = chat('model-a', { reasoning: true, reasoningEfforts: ['low'] })
   const item = find(run([listed, chat('claude-opus-4.6')]), 'reasoning-levels')!
   assert.deepEqual([item.group, item.models], ['new', ['claude-opus-4.6']])
-  assert.match(item.detail!, /reasoning to true/)
-  assert.equal(find(run([listed, chat('claude-opus-4.6', { reasoning: false })]), 'reasoning-levels')!.group, 'ok')
-  assert.doesNotMatch(find(run([chat('model-b', { reasoning: true })]), 'reasoning-levels')!.detail!, /reasoning to true/)
+  assert.match(item.detail, /reasoning to true/)
+  assert.equal(find(run([listed, chat('claude-opus-4.6', { reasoning: false })]), 'reasoning-levels'), undefined)
+  assert.doesNotMatch(find(run([chat('model-b', { reasoning: true })]), 'reasoning-levels')!.detail, /reasoning to true/)
 })
 
 test('JSON output, precision and limits: per model, once per name, text models only', () => {
@@ -108,7 +119,7 @@ test('values only the upstream knows are never offered to copy, and the fields a
   assert.deepEqual(items.map((item) => item.id), Object.keys(fields))
   for (const item of items) {
     assert.equal(item.snippet, null, item.id)
-    for (const field of fields[item.id as keyof typeof fields]) assert.ok(item.detail!.includes(field), `${item.id} names ${field}`)
+    for (const field of fields[item.id as keyof typeof fields]) assert.ok(item.detail.includes(field), `${item.id} names ${field}`)
   }
 })
 
@@ -123,6 +134,19 @@ test('the seller records what the checks read, and an older state file is unknow
   ])
   assert.deepEqual(parseAnnouncedServices(JSON.parse(JSON.stringify(services))), services)
   assert.equal(parseAnnouncedServices(undefined), null)
+})
+
+test('malformed capabilities in the state file count as not stated and never break the checks', () => {
+  const parsed = parseAnnouncedServices([
+    { provider: 'fal', service: 'image-a', protocols: ['openai-images'], capabilities: { inputs: ['image', null], outputs: 7, supportedParameters: [5, 'size', null] } },
+    { provider: 'fal', service: 'image-b', protocols: ['openai-images'], capabilities: { inputs: ['image'], supportedParameters: 'image' } },
+    { provider: 'openai', service: 'model-a', protocols: 'x', capabilities: { outputs: { text: true }, contextWindow: '128000', maxOutputTokens: null, quantization: 8, reasoning: 'yes', reasoningEfforts: 'low', toolUse: 1, structuredOutput: 'true' } },
+    { provider: 'openai', service: 'model-b', capabilities: 'none' },
+  ])!
+  assert.deepEqual(parsed.map((entry) => entry.capabilities), [{ inputs: ['image'], supportedParameters: ['size'] }, { inputs: ['image'] }, {}, {}])
+  const items = run(parsed)
+  assert.deepEqual(find(items, 'image-edits')!.models, ['image-a', 'image-b'])
+  assert.deepEqual(find(items, 'listing')!.models, ['model-a', 'model-b'])
 })
 
 test('the log command reads the seller it was given for', async () => {

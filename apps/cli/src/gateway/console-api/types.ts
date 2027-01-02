@@ -1500,15 +1500,15 @@ export type SellerStatus =
       recommendations?: SellerRecommendation[]
     }
 
-/** One check of the seller's own health and listing: something to act on, or (`ok`) something that already works. */
+/** Something to act on, from one check of the seller's own health and listing. */
 export interface SellerRecommendation {
   /** The check it comes from, stable across refreshes. */
   id: string
-  group: 'fix' | 'new' | 'improve' | 'ok'
+  group: 'fix' | 'new' | 'improve'
   title: string
   summary: string
-  /** Why it matters and what to do; null when there is nothing to do. */
-  detail: string | null
+  /** Why it matters and what to do. */
+  detail: string
   /** A command or config.json line to copy, only when it comes from the seller's own data: never an example value. */
   snippet: string | null
   /** The models it is about. */

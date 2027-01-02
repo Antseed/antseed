@@ -82,13 +82,16 @@ test('the status carries recommendations from what the running seller announces 
   const failing = { provider: 'openai', service: 'model-b', status: 'failing', consecutiveFailures: 3, lastStatusCode: 402, lastDetail: 'HTTP 402: no credit' }
   const state = {
     modelHealth: [failing],
-    announcedServices: [{ provider: 'openai', service: 'model-a', protocols: ['openai-chat-completions'], capabilities: { contextWindow: 128_000, toolUse: true, structuredOutput: true } }],
+    announcedServices: [
+      { provider: 'openai', service: 'model-a', protocols: ['openai-chat-completions'], capabilities: { contextWindow: 128_000, toolUse: true, structuredOutput: true } },
+      { provider: 'fal', service: 'malformed', protocols: ['openai-images'], capabilities: { inputs: 'image', supportedParameters: 5 } },
+    ],
   }
   try {
     writeSellerFixture(dir, { state: { ...state, updatedAt: Date.now() } })
     const running = (await call('GET', '/seller/status')).json!
     assert.deepEqual(running.recommendations?.map((item: { id: string; group: string; models: string[] }) => [item.id, item.group, item.models]), [
-      ['health', 'fix', ['model-b']], ['listing', 'improve', ['model-a']], ['json-output', 'ok', ['model-a']],
+      ['health', 'fix', ['model-b']], ['listing', 'improve', ['model-a']],
     ])
     assert.equal(running.recommendations[1].summary, 'Not stated: maximum output')
 

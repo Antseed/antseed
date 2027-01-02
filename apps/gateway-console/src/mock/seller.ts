@@ -36,7 +36,7 @@ const MOCK_RECOMMENDATIONS: SellerRecommendation[] = [
   {
     id: 'precision', group: 'new', models: ['kimi-k3'],
     title: 'Say which precision kimi-k3 runs at', summary: 'Optional. Only if you know it',
-    detail: 'Only state a precision if you run the weights or your upstream documents it. Set quantization in the model’s capabilities in config.json to that exact label, in lowercase, then restart. If you don’t know it, hide this.',
+    detail: 'Only state a precision if you run the weights or your upstream documents it. Set quantization in the model’s capabilities in config.json to that exact label, in lowercase, then restart. If you don’t know it, leave it unset.',
     snippet: null,
   },
   {

@@ -3,10 +3,11 @@ import { modelTagsFor } from '@antseed/node/model-metadata'
 import type { SellerModelHealth, SellerRecommendation } from '../gateway/console-api/types.js'
 import { shellArg } from './shell-arg.js'
 
-/** The announced capabilities the checks read; voices, video options and the rest stay out of the state file. */
-const CHECKED_CAPABILITIES = [
-  'contextWindow', 'maxOutputTokens', 'quantization', 'inputs', 'outputs', 'reasoning', 'reasoningEfforts', 'toolUse', 'structuredOutput', 'supportedParameters',
-] as const satisfies ReadonlyArray<keyof ServiceCapabilities>
+/** The announced capabilities the checks read and their types; voices, video options and the rest stay out of the state file. */
+const CHECKED_CAPABILITIES = {
+  contextWindow: 'number', maxOutputTokens: 'number', quantization: 'string', inputs: 'strings', outputs: 'strings', reasoning: 'boolean',
+  reasoningEfforts: 'strings', toolUse: 'boolean', structuredOutput: 'boolean', supportedParameters: 'strings',
+} as const satisfies Partial<Record<keyof ServiceCapabilities, 'number' | 'string' | 'boolean' | 'strings'>>
 
 /** One service as the seller announces it to buyers. */
 export interface AnnouncedService {
@@ -15,15 +16,18 @@ export interface AnnouncedService {
   service: string
   /** Wire APIs it is announced on; empty when the provider names none. */
   protocols: string[]
-  capabilities: Pick<ServiceCapabilities, (typeof CHECKED_CAPABILITIES)[number]>
+  capabilities: Pick<ServiceCapabilities, keyof typeof CHECKED_CAPABILITIES>
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> => Boolean(value) && typeof value === 'object' && !Array.isArray(value)
 const strings = (value: unknown): string[] => (Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === 'string') : [])
 
+/** A field of the wrong type is left out, like one that is not stated: the state file may be malformed. */
 function checkedCapabilities(value: unknown): AnnouncedService['capabilities'] {
   const source = isRecord(value) ? value : {}
-  return Object.fromEntries(CHECKED_CAPABILITIES.filter((key) => source[key] !== undefined).map((key) => [key, source[key]]))
+  return Object.fromEntries(Object.entries(CHECKED_CAPABILITIES)
+    .filter(([key, type]) => (type === 'strings' ? Array.isArray(source[key]) : typeof source[key] === type))
+    .map(([key, type]) => [key, type === 'strings' ? strings(source[key]) : source[key]]))
 }
 
 /** What the running seller announces per service, for daemon.state.json; `names[i]` is the config name of `providers[i]`. */
@@ -87,59 +91,51 @@ function healthCheck(health: readonly SellerModelHealth[], dataDir: string | nul
   // The name in the seller's config, which is also the one services are announced under.
   const models = health.map((model) => ({ ...model, provider: model.providerId }))
   const failing = models.filter((model) => model.status === 'failing')
-  if (failing.length > 0) {
-    const names = namesOf(failing, models)
-    const one = names.length === 1
-    const first = failing[0]!
-    const hints = [...new Set(failing.map(upstreamHint))]
-    // Only buyer requests are in the log, not the seller's own probes.
-    const logged = failing.find((model) => model.source === 'traffic')
-    return {
-      id: 'health', group: 'fix', models: names,
-      title: one ? `${names[0]} is failing its health check` : `${names.length} models are failing their health checks`,
-      summary: one && first.lastDetail ? first.lastDetail : `Buyers skip ${one ? 'it' : 'them'}`,
-      detail: `Buyers skip ${one ? 'it' : 'them'} until a check or a request succeeds. ${hints.length === 1 ? hints[0] : 'The Models table shows the last result of each.'}`,
-      snippet: logged ? `antseed ${dataDir === null ? '' : `--data-dir ${shellArg(dataDir)} `}seller logs --errors --model ${shellArg(logged.service)}` : null,
-    }
+  if (failing.length === 0) return null
+  const names = namesOf(failing, models)
+  const one = names.length === 1
+  const first = failing[0]!
+  const hints = [...new Set(failing.map(upstreamHint))]
+  // Only buyer requests are in the log, not the seller's own probes.
+  const logged = failing.find((model) => model.source === 'traffic')
+  return {
+    id: 'health', group: 'fix', models: names,
+    title: one ? `${names[0]} is failing its health check` : `${names.length} models are failing their health checks`,
+    summary: one && first.lastDetail ? first.lastDetail : `Buyers skip ${one ? 'it' : 'them'}`,
+    detail: `Buyers skip ${one ? 'it' : 'them'} until a check or a request succeeds. ${hints.length === 1 ? hints[0] : 'The Models table shows the last result of each.'}`,
+    snippet: logged ? `antseed ${dataDir === null ? '' : `--data-dir ${shellArg(dataDir)} `}seller logs --errors --model ${shellArg(logged.service)}` : null,
   }
-  const healthy = namesOf(models.filter((model) => model.status === 'healthy'), models)
-  if (healthy.length === 0) return null
-  return passed('health', healthy, `${subject(healthy)} ${healthy.length === 1 ? 'passes its' : 'pass their'} health checks`, 'Buyers can use everything that was checked')
 }
-
-const passed = (id: string, models: string[], title: string, summary: string): SellerRecommendation => ({ id, group: 'ok', models, title, summary, detail: null, snippet: null })
 
 function imageEditCheck(services: readonly AnnouncedService[]): SellerRecommendation | null {
   const editable = services.filter((entry) => kindOf(entry) === 'image' && entry.capabilities.inputs?.includes('image'))
-  if (editable.length === 0) return null
   const missing = editable.filter((entry) => !entry.capabilities.supportedParameters?.some((name) => name.trim().toLowerCase() === 'image'))
-  if (missing.length === 0) return passed('image-edits', namesOf(editable), `${subject(namesOf(editable))} can get image edits`, 'Image input is listed as a parameter')
+  if (missing.length === 0) return null
   const names = namesOf(missing, editable)
-  // One line fits every model only when they list the same parameters.
-  const lists = new Set(missing.map((entry) => JSON.stringify(entry.capabilities.supportedParameters ?? [])))
-  const parameters = ['image', ...(missing[0]!.capabilities.supportedParameters ?? [])]
+  // One line fits every model only when they list the same parameters. None for a model without a list: one in
+  // config.json would replace the parameters its plugin finds at the next start.
+  const lists = new Set(missing.map((entry) => JSON.stringify(entry.capabilities.supportedParameters)))
+  const current = missing[0]!.capabilities.supportedParameters
+  const unlisted = missing.some((entry) => entry.capabilities.supportedParameters === undefined)
   const full = missing.some((entry) => (entry.capabilities.supportedParameters?.length ?? 0) >= MAX_CAPABILITY_SUPPORTED_PARAMETERS)
+  const others = full
+    ? `drop one where the list already has ${MAX_CAPABILITY_SUPPORTED_PARAMETERS}, the most it can hold`
+    : unlisted ? 'with every other parameter the model takes, since your list replaces any found automatically' : 'keep the parameters you already list'
   return {
     id: 'image-edits', group: 'fix', models: names,
     title: `Buyers skip ${subject(names)} for image edits`,
     summary: 'Image input isn’t listed as a parameter',
-    detail: `Automatic routing only sends edits to sellers that list image as a supported parameter. If edits work, add image to supportedParameters in the model’s capabilities in config.json, ${full ? `drop one where the list already has ${MAX_CAPABILITY_SUPPORTED_PARAMETERS}, the most it can hold` : 'keep the parameters you already list'}, then restart. If they don’t, remove image from its inputs.`,
-    snippet: lists.size === 1 && !full ? `"supportedParameters": [${parameters.map((name) => JSON.stringify(name)).join(', ')}]` : null,
+    detail: `Automatic routing only sends edits to sellers that list image as a supported parameter. If edits work, add image to supportedParameters in the model’s capabilities in config.json, ${others}, then restart. If they don’t, remove image from its inputs.`,
+    snippet: current && lists.size === 1 && !full ? `"supportedParameters": [${['image', ...current].map((name) => JSON.stringify(name)).join(', ')}]` : null,
   }
 }
 
-/** A model the seller says reasons, or lists levels for, or says nothing about while the model registry knows it reasons. */
-function reasons({ service, capabilities }: AnnouncedService): boolean {
-  return capabilities.reasoning ?? (capabilities.reasoningEfforts !== undefined || modelTagsFor(service).includes('Reasoning'))
-}
-
+/** For models the seller says reason, or says nothing about while the model registry knows they do. */
 function reasoningCheck(text: readonly AnnouncedService[]): SellerRecommendation | null {
-  const reasoning = text.filter(reasons)
-  if (reasoning.length === 0) return null
-  const unlisted = reasoning.filter((entry) => entry.capabilities.reasoningEfforts === undefined)
+  const unlisted = text.filter(({ service, capabilities }) => capabilities.reasoningEfforts === undefined && (capabilities.reasoning ?? modelTagsFor(service).includes('Reasoning')))
+  if (unlisted.length === 0) return null
   const missing = namesOf(unlisted, text)
   const unstated = unlisted.some((entry) => entry.capabilities.reasoning === undefined)
-  if (missing.length === 0) return passed('reasoning-levels', namesOf(reasoning), 'Reasoning levels are listed', 'Buyers see which levels each reasoning model accepts')
   return {
     id: 'reasoning-levels', group: 'new', models: missing,
     title: `List the reasoning levels of ${subject(missing)}`,
@@ -150,9 +146,8 @@ function reasoningCheck(text: readonly AnnouncedService[]): SellerRecommendation
 }
 
 function jsonCheck(text: readonly AnnouncedService[]): SellerRecommendation | null {
-  if (text.length === 0) return null
   const missing = namesOf(text.filter((entry) => entry.capabilities.structuredOutput === undefined), text)
-  if (missing.length === 0) return passed('json-output', namesOf(text), 'JSON output is stated for every model', 'Buyers know where a JSON schema works')
+  if (missing.length === 0) return null
   return {
     id: 'json-output', group: 'new', models: missing,
     title: `Say whether ${subject(missing)} ${missing.length === 1 ? 'supports' : 'support'} JSON output`,
@@ -170,7 +165,7 @@ function precisionCheck(text: readonly AnnouncedService[]): SellerRecommendation
     id: 'precision', group: 'new', models: missing,
     title: `Say which precision ${subject(missing)} ${missing.length === 1 ? 'runs' : 'run'} at`,
     summary: 'Optional. Only if you know it',
-    detail: 'Only state a precision if you run the weights or your upstream documents it. Set quantization in the model’s capabilities in config.json to that exact label, in lowercase, then restart. If you don’t know it, hide this.',
+    detail: 'Only state a precision if you run the weights or your upstream documents it. Set quantization in the model’s capabilities in config.json to that exact label, in lowercase, then restart. If you don’t know it, leave it unset.',
     snippet: null,
   }
 }
@@ -182,9 +177,8 @@ const LISTING_FIELDS = [
 ] as const
 
 function listingCheck(text: readonly AnnouncedService[]): SellerRecommendation | null {
-  if (text.length === 0) return null
   const absent = LISTING_FIELDS.filter(({ key }) => text.some((entry) => entry.capabilities[key] === undefined))
-  if (absent.length === 0) return passed('listing', namesOf(text), 'Model listings are complete', 'Context window, maximum output and tool use are stated')
+  if (absent.length === 0) return null
   const missing = namesOf(text.filter((entry) => absent.some(({ key }) => entry.capabilities[key] === undefined)), text)
   return {
     id: 'listing', group: 'improve', models: missing,
@@ -196,12 +190,11 @@ function listingCheck(text: readonly AnnouncedService[]): SellerRecommendation |
 }
 
 /** Most urgent first. */
-const GROUP_ORDER: ReadonlyArray<SellerRecommendation['group']> = ['fix', 'new', 'improve', 'ok']
+const GROUP_ORDER: ReadonlyArray<SellerRecommendation['group']> = ['fix', 'new', 'improve']
 
 /**
- * What a seller could fix, add or improve, and what already works, most urgent
- * first. Reads only what the seller itself reports: its health checks and the
- * services it announces (`announced` null: a seller from before it recorded
+ * What a seller could fix, add or improve, most urgent first. Reads only what the seller itself reports: its health
+ * checks and the services it announces (`announced` null: a seller from before it recorded
  * them, so only health is checked). `dataDir` is the seller's data directory when the CLI would not
  * find it by itself, for the commands to copy.
  */
