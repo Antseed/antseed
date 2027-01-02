@@ -9250,8 +9250,68 @@ for (const [answers, idleMinutes] of [[3, 9], [6, 30]] as const) {
   })
 }
 
+/** Sends a request and moves the mocked clock 80 s on, ten seconds at a time. */
+async function invokeFor80Seconds(t: TestContext, proxy: BuyerProxy, request: Parameters<typeof makeProxyRequest>[0]) {
+  const settle = async (): Promise<void> => { for (let i = 0; i < 20; i += 1) await new Promise((resolve) => setImmediate(resolve)) }
+  const pending = invokeProxy(proxy, makeProxyRequest(request))
+  await settle()
+  for (let i = 0; i < 8; i += 1) {
+    t.mock.timers.tick(10_000)
+    await settle()
+  }
+  return pending
+}
+
+for (const [protocol, path, body] of [
+  ['openai-responses', '/v1/responses', { input: 'hi', stream: false }],
+  ['openai-chat-completions', '/v1/chat/completions', { messages: [], stream: false }],
+  ['openai-chat-completions', '/v1/chat/completions', { messages: [] }],
+] as const) {
+  test(`a whole ${protocol} answer is waited for when the client accepts a stream but its body ${'stream' in body ? 'refuses' : 'does not ask for'} one`, async (t) => {
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_000_000 })
+    const clock = makeTestClock()
+    const { cheap, pricier } = makeModelSellers(protocol)
+    const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), clock.now, priceAndTrustPreferences)
+    const attempts: string[] = []
+    ;(proxy as any)._node.sendRequestStream = async (peer: PeerInfo, request: SerializedHttpRequest, callbacks: RequestStreamCallbacks, options: DeadlineSendOptions) => {
+      attempts.push(peer.peerId)
+      if (peer.peerId === cheap.peerId) await abortableSleep(80_000, options.signal)
+      const response = jsonResponse(request.requestId, 200, { ...answer(), status: 'completed', output: [{ type: 'message', content: [{ type: 'output_text', text: 'ok' }] }] })
+      callbacks.onResponseStart?.(response, { streaming: false })
+      return response
+    }
+    const res = await invokeFor80Seconds(t, proxy, { path, headers: { accept: 'application/json, text/event-stream' }, body: { model: 'gpt-5', ...body } })
+    assert.equal(res.statusCode, 200)
+    assert.deepEqual(attempts, [cheap.peerId], 'nobody is asked, or paid, twice')
+    assert.equal(sellerHealthOf(proxy, cheap, clock.now()).failures, 0)
+  })
+}
+
+for (const nextIsFree of [false, true]) {
+  test(`a hanging free seller of a buyer without deposits is ${nextIsFree ? 'given up on when another free one' : 'waited for when only a paid one'} follows it`, async (t) => {
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_000_000 })
+    const { cheap: paid, pricier, extra } = makeModelSellers()
+    const free = nextIsFree ? [pricier, extra] : [pricier]
+    for (const seller of free) seller.providerPricing = { openai: { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 }, services: { 'gpt-5': { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } } } }
+    const sellers = [paid, pricier, extra]
+    const proxy = makeBuyerProxyWithPeers(sellers, sellers, permissiveRouter(), makeTestClock().now, priceAndTrustPreferences)
+    const attempts: string[] = []
+    ;(proxy as any)._node.sendRequestStream = async (peer: PeerInfo, request: SerializedHttpRequest, callbacks: RequestStreamCallbacks, options: DeadlineSendOptions) => {
+      attempts.push(free.includes(peer) ? 'free' : 'paid')
+      if (attempts.length === 2) await abortableSleep(80_000, options.signal)
+      const response = free.includes(peer)
+        ? jsonResponse(request.requestId, 200, answer())
+        : { ...jsonResponse(request.requestId, 402, { error: { message: 'no deposits' } }), headers: { 'content-type': 'application/json', [ANTSEED_FAULT_ATTRIBUTION_HEADER]: 'buyer' } }
+      callbacks.onResponseStart?.(response, { streaming: false })
+      return response
+    }
+    const res = await invokeFor80Seconds(t, proxy, { headers: { 'x-antseed-prefer-peer': paid.peerId }, body: { model: 'gpt-5', messages: [], stream: true } })
+    assert.deepEqual({ status: res.statusCode, attempts }, { status: 200, attempts: nextIsFree ? ['paid', 'free', 'free'] : ['paid', 'free'] })
+  })
+}
+
 /** The first seller a request goes to, and how long it is given to start answering. */
-async function firstDeadline(proxy: BuyerProxy, request: { path?: string; body: Record<string, unknown> }): Promise<{ peerId: string; attemptTimeoutMs: number | null }> {
+async function firstDeadline(proxy: BuyerProxy, request: { path?: string; headers?: Record<string, string>; body: Record<string, unknown> }): Promise<{ peerId: string; attemptTimeoutMs: number | null }> {
   const dispatched: Array<{ peerId: string; attemptTimeoutMs: number | null }> = []
   ;(proxy as any)._dispatchToPeer = async (res: { writeHead(status: number): void; end(): void }, _request: unknown, peer: PeerInfo, ...rest: unknown[]) => {
     dispatched.push({ peerId: peer.peerId, attemptTimeoutMs: (rest.at(-1) as { attemptTimeoutMs: number | null }).attemptTimeoutMs })
@@ -9300,13 +9360,18 @@ for (const [name, probedMs, standInMs, othersMs, expected] of [
 }
 
 test('with no data on the sellers, only a streamed chat request gets a deadline: not one without a stream, an image or a video', async () => {
-  const deadline = async (protocol: ServiceApiProtocol, request: { path?: string; body: Record<string, unknown> }): Promise<number | null> => {
+  const deadline = async (protocol: ServiceApiProtocol, request: Parameters<typeof firstDeadline>[1]): Promise<number | null> => {
     const { cheap, pricier } = makeModelSellers(protocol)
     const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), makeTestClock().now, priceAndTrustPreferences)
     return (await firstDeadline(proxy, request)).attemptTimeoutMs
   }
   assert.equal(await deadline('openai-chat-completions', { body: { messages: [], stream: true } }), 60_000)
   assert.equal(await deadline('openai-chat-completions', { body: { messages: [] } }), null)
+  // A native seller streams only when the body says so; a translated request asks for a stream on the header too.
+  const headers = { accept: 'application/json, text/event-stream' }
+  assert.equal(await deadline('openai-chat-completions', { headers, body: { messages: [], stream: true } }), 60_000)
+  assert.equal(await deadline('openai-chat-completions', { headers, body: { messages: [], stream: false } }), null)
+  assert.equal(await deadline('anthropic-messages', { headers, body: { messages: [{ role: 'user', content: 'hi' }], stream: false } }), 60_000)
   assert.equal(await deadline('openai-images', { path: '/v1/images/generations', body: { prompt: 'a landscape', stream: true } }), null)
   assert.equal(await deadline('venice-video', { path: '/api/v1/video/queue', body: { prompt: 'a landscape', duration: '5s', stream: true } }), null)
 })

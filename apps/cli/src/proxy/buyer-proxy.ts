@@ -5826,6 +5826,7 @@ export class BuyerProxy {
         trace.freeSellersKnown = candidates.filter((candidate) => modelRouteTotalPrice(candidate) === 0).length
         trace.previousSkipped = this._previousSellerSkipped(trace.previousSeller, candidates, verdicts)
       }
+      const bodyAsksForStream = extractRequestBodyFields(serializedReq.headers, serializedReq.body)?.['stream'] === true
       for (const [index, selected] of candidates.entries()) {
         if (unfunded && !servesUnfunded(selected)) {
           if (trace && selected.peerId.toLowerCase() === trace.previousSeller) trace.previousSkipped = 'needs_funds'
@@ -5859,13 +5860,18 @@ export class BuyerProxy {
         const rateLimitKey = rateLimitedSellerKey(buyerIdentity, selected.peer.peerId, selected.offer.provider, selected.serviceId)
         // Sellers that asked this buyer to retry later are ordered last and
         // are no fallback to time this one against: it keeps the full timeout.
+        // Nor are paid sellers once the buyer has no deposits: they are skipped.
         const now = this._now()
         const unmarkedAfter = candidates.slice(index + 1).some((candidate) =>
-          !this._isRateLimited(buyerIdentity, candidate.peerId, candidate.offer.provider, candidate.serviceId, now))
+          (!unfunded || servesUnfunded(candidate))
+          && !this._isRateLimited(buyerIdentity, candidate.peerId, candidate.offer.provider, candidate.serviceId, now))
         // A probe is timed like the seller it stands in for, so the others are that seller's: the probed one is among them.
         const timedLike = (selected === explored ? candidates[index + 1] : null) ?? selected
         const othersFirstTokenMs = (): number =>
           typicalFirstTokenMs(candidates.map((other) => (other === timedLike ? null : selections.get(other)?.firstTokenMs)))
+        // Native requests go out as they are, and only `stream: true` in the body makes the seller stream: with an
+        // `Accept` header alone, nothing arrives before the whole answer. A translation asks for a stream either way.
+        const sellerStreams = bodyAsksForStream || modelPlans.get(selected.peer.peerId)?.selection?.requiresTransform === true
         for (let peerAttempt = 0; peerAttempt < MODEL_RATE_LIMIT_MAX_ATTEMPTS_PER_PEER; peerAttempt += 1) {
           // A long retry-after from an earlier attempt marks this seller; its answer ends that mark.
           const markAtDispatch = this._rateLimitEntry(rateLimitKey, this._now())
@@ -5906,7 +5912,7 @@ export class BuyerProxy {
               // the full timeout: an abandoned one still runs, and is paid for,
               // on the seller while the next seller generates it again.
               attemptTimeoutMs: unmarkedAfter && !nativeVideo && requestProtocol !== 'openai-images'
-                ? this._attemptTimeoutMs(timedLike, shape, othersFirstTokenMs)
+                ? this._attemptTimeoutMs(timedLike, shape, sellerStreams ? othersFirstTokenMs : null)
                 : null,
               teeBinding,
             },
