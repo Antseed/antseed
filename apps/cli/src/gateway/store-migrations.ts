@@ -560,9 +560,9 @@ export const MIGRATIONS: readonly string[] = [
   // The answers to requests sold without an API key, each to one x402 payment. An answer waits a day for a payment, and
   // is kept a day after that. `terms_hash` is the file and the routing policy that it was made under: while it waits, it
   // is for sale only under these. `payment_id` is the payment once it was sent to be settled: the hash of the transaction
-  // that its payer signed, with `signature`. `facilitator` is the URL that it was sent to, `requirements` what it has to
-  // pay, `times_sent` how often it was sent, and `transaction_id` the ledger transaction once it has settled. The request
-  // itself is not kept, only a hash.
+  // that its payer signed, with `signature`. `max_input_bytes` is how long its request could be then, `facilitator` the
+  // URL that it was sent to, `requirements` what it has to pay, `times_sent` how often it was sent, and `transaction_id`
+  // the ledger transaction once it has settled. The request itself is not kept, only a hash.
   `
   CREATE TABLE sold_answers (
     id INTEGER PRIMARY KEY,
@@ -573,7 +573,7 @@ export const MIGRATIONS: readonly string[] = [
     answer BLOB NOT NULL,
     payment_id TEXT UNIQUE,
     signature TEXT,
-    request_bytes INTEGER,
+    max_input_bytes INTEGER,
     facilitator TEXT,
     requirements TEXT,
     sent_at INTEGER,

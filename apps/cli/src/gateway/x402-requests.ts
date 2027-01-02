@@ -145,7 +145,6 @@ interface Sale {
   quote: Quote | NotSold
   /** The same however the client writes the JSON of its request. */
   requestHash: string
-  requestBytes: number
   payment: PaymentPayload<unknown>
   /** The transaction that the payer signed, whatever else the header says: the ledger executes it once, so it buys one answer. */
   paymentId: string
@@ -202,7 +201,7 @@ export class X402Requests {
     // An SDK that tries again by itself would pay again: x402 libraries sign a new payment for every call.
     if (header) res.setHeader('x-should-retry', 'false')
     // The request that a payment was used for can be longer than those that the file sells now.
-    const maxBytes = Math.max(this._config.maxInputBytes, signed ? this._store.getSoldRequestBytes(signed.paymentId) : 0)
+    const maxBytes = Math.max(this._config.maxInputBytes, signed ? this._store.getSoldInputLimit(signed.paymentId) : 0)
     const reserved = Math.max(maxBytes, MIN_REQUEST_BYTES)
     let sale: Sale | null = null
     this._reservedBytes += reserved
@@ -218,7 +217,7 @@ export class X402Requests {
         sendPaymentRequired(req, res, CHAT_COMPLETIONS_PATH, `One ${quote.model} request`, await this._requirements(quote), reason)
       }
       if (!signed) return await askToPay(header ? 'invalid_payload' : 'PAYMENT-SIGNATURE header is required')
-      sale = this._start({ ...signed, quote, requestHash: canonicalHash(request), requestBytes: body.length, payer: '', answering: false })
+      sale = this._start({ ...signed, quote, requestHash: canonicalHash(request), payer: '', answering: false })
       const refusal = await this._deliver(sale, res, gateway)
       if (refusal) await askToPay(refusal)
     } catch (error) {
@@ -294,7 +293,7 @@ export class X402Requests {
 
   /** Gets the answer, then the money, and sends the answer. Returns why the payment buys nothing, or null once the client is answered. */
   private async _deliver(sale: Sale, res: http.ServerResponse, gateway: Gateway): Promise<string | null> {
-    const { quote, requestHash, requestBytes, payment, paymentId, signature } = sale
+    const { quote, requestHash, payment, paymentId, signature } = sale
     // The payment was sent to be settled then, and its client did not get the answer, or lost it. It gets that whatever the file sells now.
     const soldBefore = this._store.getSoldRequest(paymentId)
     if (soldBefore) {
@@ -314,7 +313,7 @@ export class X402Requests {
     // Its answer waits for it.
     if (res.destroyed) throw new Error(CLIENT_LEFT)
     // The key and its routing policy can have changed while a seller worked.
-    const sold = this._store.startAnswerPayment(answerId, this._terms(), paymentId, signature, requestBytes, this._config.facilitator, requirements)
+    const sold = this._store.startAnswerPayment(answerId, this._terms(), paymentId, signature, this._config.maxInputBytes, this._config.facilitator, requirements)
     return this._settleAndRespond(sale, sold, res, gateway)
   }
 

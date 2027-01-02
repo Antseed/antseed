@@ -773,9 +773,11 @@ test('a request that was paid for gets its answer also when the file sells less 
   for (const [change, refused] of [[{ prices: {} }, 400], [{ prices: { 'glm-5': '0.05' } }, 400], [{ maxOutputTokens: 1 }, 400], [{ maxInputBytes: 1 }, 413]] as const) {
     await restart(change)
     for (const [index, payment] of ['alice-1', 'bob-1'].entries()) {
-      // The same request, however it is written.
-      const { status, answer, receipt } = await ask(payment, '{"max_tokens":500,"messages":[{"content":"Hello","role":"user"}],"model":"deepseek-v4-flash"}')
+      // The same request, however it is written, if it is not longer than it could be then.
+      const again = '{"max_tokens":500,"messages":[{"content":"Hello","role":"user"}],"model":"deepseek-v4-flash"}'
+      const { status, answer, receipt } = await ask(payment, again.padEnd(FILE.maxInputBytes))
       assert.deepEqual([status, answer.id, receipt], [200, index + 1, receiptOf(payment)])
+      assert.equal((await ask(payment, again.padEnd(FILE.maxInputBytes + 1))).status, 413)
       // Its payment buys nothing else.
       assert.equal((await ask(payment, request(5))).error.code, 'request_not_sold')
     }
@@ -829,7 +831,7 @@ test('a payer can leave four answers unpaid, and all payers together get a hundr
 
 test('requests without an API key take up 64 MiB of memory at most, also while they are sent', async (t) => {
   const { store, facilitatorUrl, secret, logged, open, ask, holdBack } = await sell(t)
-  // It was sent for a request that leaves room for one more, however short that is.
+  // It was sent when a request could be so long that it leaves room for one more, however short that is.
   const answerId = store.insertUnpaidAnswer('dave', 'request', 'terms', Buffer.from('{}'))
   store.startAnswerPayment(answerId, 'terms', payloadOf('dave-1').preparedTxHash, 'signature', (64 * 1024 - 256) * 1024, facilitatorUrl, (await ask(null)).required!.accepts[0]!)
   const { mock } = t.mock.method(X402Requests.prototype, 'sell')

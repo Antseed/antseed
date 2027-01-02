@@ -835,11 +835,11 @@ export class GatewayStore {
     return row ? { ...row, requirements: JSON.parse(row.requirements) } : null
   }
 
-  /** The length of the request that a payment was sent to be settled for within the last day, or 0. */
-  getSoldRequestBytes(paymentId: string): number {
-    const bytes = this._stmt('SELECT request_bytes FROM sold_answers WHERE payment_id = ? AND sent_at >= ?')
+  /** How long a request could be when a payment for it was sent to be settled within the last day, or 0. */
+  getSoldInputLimit(paymentId: string): number {
+    const limit = this._stmt('SELECT max_input_bytes FROM sold_answers WHERE payment_id = ? AND sent_at >= ?')
       .pluck().get(paymentId, this._now() - SOLD_REQUEST_TTL_MS) as number | undefined
-    return bytes ?? 0
+    return limit ?? 0
   }
 
   /** The ID of an answer from the last day that waits for its payer to pay for it. */
@@ -870,9 +870,9 @@ export class GatewayStore {
   }
 
   /** Keeps an unpaid answer for this payment alone, before that is sent to be settled. Throws if it is no longer for sale under these terms. */
-  startAnswerPayment(answerId: number, termsHash: string, paymentId: string, signature: string, requestBytes: number, facilitator: string, requirements: PaymentRequirements): SoldRequestRecord {
-    this._stmt('UPDATE sold_answers SET payment_id = ?, signature = ?, request_bytes = ?, facilitator = ?, requirements = ?, sent_at = ? WHERE id = ? AND terms_hash = ? AND payment_id IS NULL')
-      .run(paymentId, signature, requestBytes, facilitator, JSON.stringify(requirements), this._now(), answerId, termsHash)
+  startAnswerPayment(answerId: number, termsHash: string, paymentId: string, signature: string, maxInputBytes: number, facilitator: string, requirements: PaymentRequirements): SoldRequestRecord {
+    this._stmt('UPDATE sold_answers SET payment_id = ?, signature = ?, max_input_bytes = ?, facilitator = ?, requirements = ?, sent_at = ? WHERE id = ? AND terms_hash = ? AND payment_id IS NULL')
+      .run(paymentId, signature, maxInputBytes, facilitator, JSON.stringify(requirements), this._now(), answerId, termsHash)
     const sold = this.getSoldRequest(paymentId)
     if (!sold) throw new Error('another payment buys this answer, or the routing policy has changed since it was made')
     return sold
@@ -892,7 +892,7 @@ export class GatewayStore {
 
   /** Lets another payment buy the answer, after this one was refused. False if this one was also sent another time: it may have settled then. */
   cancelAnswerPayment(paymentId: string): boolean {
-    return this._stmt('UPDATE sold_answers SET payment_id = NULL, signature = NULL, request_bytes = NULL, facilitator = NULL, requirements = NULL, sent_at = NULL, times_sent = 0 WHERE payment_id = ? AND times_sent = 1').run(paymentId).changes > 0
+    return this._stmt('UPDATE sold_answers SET payment_id = NULL, signature = NULL, max_input_bytes = NULL, facilitator = NULL, requirements = NULL, sent_at = NULL, times_sent = 0 WHERE payment_id = ? AND times_sent = 1').run(paymentId).changes > 0
   }
 
   // ── Workspaces ──────────────────────────────────────────────────────────
