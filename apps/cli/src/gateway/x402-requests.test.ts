@@ -3,7 +3,7 @@ import { once } from 'node:events'
 import * as http from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { writeFileSync } from 'node:fs'
-import { networkInterfaces } from 'node:os'
+import os, { networkInterfaces } from 'node:os'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
 import { sha256Hex } from '@antseed/fingerprints'
@@ -168,6 +168,8 @@ test('a request without an API key is answered, and the answer is sent once its 
   assert.equal(asked.status, 402)
   assert.equal(asked.headers['x-should-retry'], undefined)
   assert.match(asked.required!.resource.url, /^http:.*\/v1\/chat\/completions$/)
+  const { memo } = asked.required!.accepts[0]!.extra
+  assert.match(String(memo), /^[0-9a-f]{16}$/)
   assert.deepEqual(asked.required!.accepts, [{
     scheme: 'exact',
     network: 'canton:mainnet',
@@ -175,7 +177,7 @@ test('a request without an API key is answered, and the answer is sent once its 
     asset: 'USDCx',
     payTo: FILE.payTo,
     maxTimeoutSeconds: 300,
-    extra: { assetTransferMethod: 'transfer-factory', ...FEE, instrumentId: USDCX, executeBeforeSeconds: 300 },
+    extra: { assetTransferMethod: 'transfer-factory', ...FEE, instrumentId: USDCX, executeBeforeSeconds: 300, memo },
   }])
   // More digits than a number has.
   assert.equal((await ask(null, { model: 'glm-5' })).required!.accepts[0]!.amount, '90071992547409910000')
@@ -693,6 +695,32 @@ test('one ledger transaction buys one answer, whatever header it comes in', asyn
   store.incrementAnswerPaymentAttempts('erin-1')
   assert.equal(store.cancelAnswerPayment('erin-1'), true)
   assert.throws(() => store.incrementAnswerPaymentAttempts('erin-1'), /buys no answer any more/)
+})
+
+test('a payment is for one gateway: another one that sells for the same party gives nothing for it', async (t) => {
+  const [first, second] = [await sell(t), await sell(t)]
+  await second.restart({ facilitator: first.facilitatorUrl })
+  const memoOf = async ({ ask }: typeof first) => (await ask(null)).required!.accepts[0]!.extra['memo']
+  // The client has signed this one, and the facilitator compares it.
+  const memo = await memoOf(first)
+  first.answers.verify = (res, _req, body) => json(res, 200, JSON.parse(body).paymentRequirements.extra.memo === memo
+    ? { isValid: true, payer: 'alice' }
+    : { isValid: false, invalidReason: 'invalid_exact_canton_memo_mismatch' })
+  const { settle } = first.answers
+  // The payment doesn't even reach the facilitator, which the first gateway can't know.
+  first.answers.settle = (res) => res.destroy()
+  assert.equal((await first.ask('alice-1')).status, 503)
+  first.answers.settle = settle
+  assert.equal((await second.ask('alice-1')).required!.error, 'invalid_exact_canton_memo_mismatch')
+  const { status, answer, receipt } = await first.ask('alice-1')
+  assert.deepEqual([status, answer.id, receipt], [200, 1, receiptOf('alice-1')])
+  assert.equal(second.served.length, 0)
+  // It is the same after a restart, but not on another computer, where a copy of the data folder can be.
+  await first.restart()
+  assert.equal(await memoOf(first), memo)
+  t.mock.method(os, 'hostname', () => 'another-computer')
+  await first.restart()
+  assert.notEqual(await memoOf(first), memo)
 })
 
 test('an answer is kept for a day after its payment, so that a client that lost it gets it again', async (t) => {

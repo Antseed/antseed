@@ -1,8 +1,9 @@
 import { readFileSync } from 'node:fs'
 import * as http from 'node:http'
+import os from 'node:os'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { chatResponseFailure } from '@antseed/api-adapter'
-import { canonicalHash } from '@antseed/fingerprints'
+import { canonicalHash, sha256Hex } from '@antseed/fingerprints'
 import { ANTSEED_FAULT_ATTRIBUTION_HEADER } from '@antseed/node'
 import { asJsonObject } from '@antseed/provider-core'
 import { z } from 'zod'
@@ -136,6 +137,7 @@ type CantonExtra = FacilitatorExtra & {
   assetTransferMethod: 'transfer-factory'
   instrumentId: typeof USDCX
   executeBeforeSeconds: number
+  memo: string
 }
 
 /** A request that came with a payment, while the gateway works on it. */
@@ -179,11 +181,17 @@ export class X402Requests {
   /** Ends the calls to facilitators that are left when the gateway has to stop. */
   private readonly _stop = new AbortController()
   private readonly _facilitator: X402Facilitator
+  /**
+   * Names this gateway: its payers sign it, and a facilitator refuses a payment with another one. So a payment for this
+   * gateway buys nothing at another one, nor at a copy of its data folder on a computer with another name.
+   */
+  private readonly _memo: string
   private readonly _request: ReturnType<typeof soldRequest>
   private readonly _extras = new ChainReadCache()
 
   constructor(private readonly _config: X402RequestsConfig, private readonly _store: GatewayStore) {
     this._facilitator = facilitatorAt(_config.facilitator, this._stop.signal)
+    this._memo = sha256Hex(JSON.stringify([os.hostname(), _config.keyId])).slice(0, 16)
     this._request = soldRequest(_config)
   }
 
@@ -266,7 +274,7 @@ export class X402Requests {
       asset: USDCX.id,
       payTo: this._config.payTo,
       maxTimeoutSeconds: DEFAULT_MAX_TIMEOUT_SECONDS,
-      extra: { assetTransferMethod: 'transfer-factory', ...extra, instrumentId: USDCX, executeBeforeSeconds: DEFAULT_MAX_TIMEOUT_SECONDS },
+      extra: { assetTransferMethod: 'transfer-factory', ...extra, instrumentId: USDCX, executeBeforeSeconds: DEFAULT_MAX_TIMEOUT_SECONDS, memo: this._memo },
     }
   }
 
@@ -363,6 +371,7 @@ export class X402Requests {
     // If so, the outcome of an earlier attempt is unknown, or another gateway on the same data folder still waits for it.
     const sentBefore = this._store.incrementAnswerPaymentAttempts(paymentId) > 1
     const { success, transaction, errorReason } = await facilitatorAt(facilitator, this._stop.signal).settleOrThrow(payment, requirements)
+    // A payment that was sent before and has settled since has paid for this sale: its `memo` names this gateway, and the store keeps one sale for it.
     const settled = success || (sentBefore && errorReason === ALREADY_SETTLED)
     // A facilitator need not name the transaction that it settled before. Then its hash stands for it, as in the scheme's `settlement_pending`.
     const settlement = { success: true, transaction: transaction || paymentId }
