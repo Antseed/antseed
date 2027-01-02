@@ -51,6 +51,8 @@ export interface GatewayRuntimeOptions {
   configPath: string
   listenPort: number
   listenHost?: string
+  /** Hostnames a tunnel or reverse proxy serves the gateway under (see GatewayServerOptions). */
+  allowedHosts?: GatewayServerOptions['allowedHosts']
   /** Port of the buyer every key is served through; defaults to the config's buyer.proxyPort. */
   buyerPort?: number
   /**
@@ -292,6 +294,7 @@ export async function startGatewayRuntime(options: GatewayRuntimeOptions): Promi
     buyerHasCapability: (name) => spendFeed.hasCapability(name),
     listenPort: options.listenPort,
     listenHost,
+    allowedHosts: options.allowedHosts,
     onLog: options.onLog,
     alerts,
   })

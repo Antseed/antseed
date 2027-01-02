@@ -202,7 +202,7 @@ import { TeeVerification } from './tee-verification.js'
 import { TeeControl } from './tee-control.js'
 import { ChainReadCache } from './chain-read-cache.js'
 import { isClientCredentialHeader } from './credential-headers.js'
-import { nonLocalRequestReason } from './local-request-guard.js'
+import { isLocalOrigin, nonLocalRequestReason } from './local-request-guard.js'
 import { parseRetryAfter } from './retry-after.js'
 import { loadConfig } from '../config/loader.js'
 import { DEFAULT_BUYER_MAX_VIDEO_DOWNLOAD_BYTES, DEFAULT_BUYER_MAX_VIDEO_DOWNLOADS } from '../config/defaults.js'
@@ -430,6 +430,13 @@ function isImageOrDecisionRequest(method: string, request: Pick<SerializedHttpRe
   if (method !== 'POST') return false
   const protocol = detectRequestServiceApiProtocol(request)
   return protocol === 'openai-images' || protocol === 'typesafe-systemone'
+}
+
+function rejectNonLocal(res: ServerResponse, reason: string): void {
+  log(`Request rejected: ${reason}`)
+  sendJson(res, 403, {
+    error: { type: 'permission_error', code: 'non_local_request', message: `Rejected: ${reason}.` },
+  })
 }
 
 function isLoopbackAddress(address: string | undefined): boolean {
@@ -1825,6 +1832,11 @@ export class BuyerProxy {
     this._referencePrices = config.referencePrices ?? createReferencePriceSource()
     this._adaptiveRouting = { ...config.adaptiveRouting }
     this._server = createServer((req, res) => {
+      // `req.headers` keeps only the first of several Host lines.
+      if (req.headersDistinct['host']?.length !== 1) {
+        rejectNonLocal(res, 'Host is missing or repeated')
+        return
+      }
       this._handleRequest(req, res).catch((err) => {
         log('Unhandled error:', err)
         if (!res.headersSent) {
@@ -3893,9 +3905,9 @@ export class BuyerProxy {
       return
     }
     if (await this._handleGatewayControl(req, res, method, path)) return
-    const origin = req.headers.origin ?? '';
-    const isLocal = origin.startsWith('http://127.0.0.1') || origin.startsWith('http://localhost') || origin === 'file://';
-    if (isLocal) res.setHeader('Access-Control-Allow-Origin', origin);
+    const origin = req.headers.origin
+    res.setHeader('Vary', 'Origin')
+    if (origin !== undefined && isLocalOrigin(origin)) res.setHeader('Access-Control-Allow-Origin', origin)
     if (method === 'OPTIONS') {
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
       res.setHeader('Access-Control-Allow-Headers', 'Content-Type')
@@ -4800,10 +4812,7 @@ export class BuyerProxy {
     // clients and local pages may reach it (see local-request-guard.ts).
     const nonLocal = nonLocalRequestReason(req.headers)
     if (nonLocal) {
-      log(`Request rejected: ${nonLocal}`)
-      sendJson(res, 403, {
-        error: { type: 'permission_error', code: 'non_local_request', message: `Rejected: ${nonLocal}.` },
-      })
+      rejectNonLocal(res, nonLocal)
       return
     }
 

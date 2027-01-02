@@ -4,7 +4,7 @@ import { EventEmitter } from 'node:events'
 import { mkdir, mkdtemp, readdir, readFile, rm, utimes, writeFile } from 'node:fs/promises'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { createServer, request as httpRequest } from 'node:http'
-import type { AddressInfo } from 'node:net'
+import { connect, type AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { collectStreamingHttpOutcome, invokeProxy, makeProxyRequest, makeProxyResponse, postStreamingChat, repeatSseFrameBeyondInspectionLimit, streamingSellerStub } from './proxy-test-support.js'
@@ -9905,6 +9905,62 @@ test('requests from other sites never reach the paid or control routes', async (
   }))
   assert.equal(local.statusCode, 200)
   assert.equal(stateWrites, 1)
+})
+
+test('the buyer proxy names only local pages in Access-Control-Allow-Origin', async (t) => {
+  const proxy = makeBuyerProxyWithPeers([], [])
+  ;(proxy as any)._node.dhtNodeCount = 0
+  const server = (proxy as any)._server as ReturnType<typeof createServer>
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  t.after(() => new Promise((resolve) => server.close(resolve)))
+  const { port } = server.address() as AddressInfo
+  const status = (headers: Record<string, string>, method = 'GET') => collectStreamingHttpOutcome((onResponse) =>
+    httpRequest({ host: '127.0.0.1', port, path: '/_antseed/status', method, headers }, onResponse))
+
+  for (const origin of ['http://localhost:5173', 'http://127.0.0.1:8377', 'http://[::1]:5173', 'https://localhost:5173', 'file://']) {
+    const res = await status({ origin })
+    assert.equal(res.statusCode, 200, origin)
+    assert.equal(res.headers['access-control-allow-origin'], origin)
+    assert.equal(res.headers['vary'], 'Origin', origin)
+    const preflight = await status({ origin, 'access-control-request-method': 'POST' }, 'OPTIONS')
+    assert.equal(preflight.statusCode, 204, origin)
+    assert.equal(preflight.headers['access-control-allow-origin'], origin)
+    assert.equal(preflight.headers['access-control-allow-methods'], 'GET, POST, OPTIONS')
+    assert.equal(preflight.headers['vary'], 'Origin', origin)
+  }
+  for (const origin of ['http://localhost.evil.example', 'http://localhost.evil.example:8080', 'http://127.0.0.1.evil.example',
+    'http://localhost@evil.example', 'http://evil.example', 'https://evil.example', 'null']) {
+    const res = await status({ origin })
+    assert.equal(res.statusCode, 403, origin)
+    assert.equal(res.headers['access-control-allow-origin'], undefined, origin)
+    const preflight = await status({ origin, 'access-control-request-method': 'POST' }, 'OPTIONS')
+    assert.equal(preflight.statusCode, 403, origin)
+    assert.equal(preflight.headers['access-control-allow-origin'], undefined, origin)
+  }
+  for (const host of [`127.0.0.1:${port}`, `localhost:${port}`, `[::1]:${port}`]) {
+    const res = await status({ host })
+    assert.equal(res.statusCode, 200, host)
+    assert.equal(res.headers['access-control-allow-origin'], undefined, host)
+    // A cached answer to a request without an Origin must not serve a page.
+    assert.equal(res.headers['vary'], 'Origin', host)
+  }
+  for (const host of ['evil.example', `localhost.evil.example:${port}`, 'evil.example/.localhost', 'localhost:0']) {
+    assert.equal((await status({ host })).statusCode, 403, host)
+  }
+  const raw = (lines: string[]) => new Promise<string>((resolve, reject) => {
+    const socket = connect(port, '127.0.0.1', () => socket.end(`${lines.join('\r\n')}\r\n\r\n`))
+    let answer = ''
+    socket.on('data', (chunk) => { answer += String(chunk) }).on('end', () => resolve(answer)).on('error', reject)
+  })
+  for (const answer of [
+    await raw(['GET /_antseed/status HTTP/1.0']),
+    await raw(['GET /_antseed/status HTTP/1.1', 'Host: localhost', 'Host: evil.example', 'Connection: close']),
+    await raw(['GET /_antseed/status HTTP/1.1', 'Host: localhost', 'Host: localhost', 'Connection: close']),
+  ]) {
+    assert.match(answer, /^HTTP\/1\.1 403 /)
+    assert.match(answer, /non_local_request/)
+  }
+  assert.match(await raw(['GET /_antseed/status HTTP/1.0', 'Host: localhost']), /^HTTP\/1\.1 200 /)
 })
 
 test('the state file records the limits the buyer enforces, for verifier run', async (t) => {

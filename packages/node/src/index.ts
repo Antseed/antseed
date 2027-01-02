@@ -363,6 +363,7 @@ export { exposedResponseHeaders, isExposedResponseHeader } from './utils/respons
 export { sameNameCapabilitiesKey, sameNameServiceKey } from './seller-request-handler.js';
 export { withFileLock, type FileLockOptions } from './utils/file-lock.js';
 export {
+  hostHeaderName,
   isBrowserContextHeader,
   isIpLiteralHost,
   isLocalOrigin,

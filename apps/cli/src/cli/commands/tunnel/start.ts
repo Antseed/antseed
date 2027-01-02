@@ -180,6 +180,8 @@ export function registerTunnelStartCommand(cmd: Command): void {
           dataDir,
           configPath: globalOptions.config,
           listenPort: gatewayPort,
+          // Read per request: a random ngrok URL joins once ngrok reports it.
+          allowedHosts: () => [consolePublicUrl, publicUrl].flatMap((url) => url ? [new URL(url).hostname] : []),
           buyerPort,
           environmentApiKey: apiKey || null,
           ...(topup ? { topup } : {}),
