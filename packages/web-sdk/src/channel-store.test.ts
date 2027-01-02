@@ -213,6 +213,38 @@ describe('IndexedDbChannelStore', () => {
     await restored.close();
   });
 
+  it('leaves nothing of an amount signed ahead when images are refused while it is being saved', async () => {
+    const databaseName = `antseed-test-${crypto.randomUUID()}`;
+    databases.push(databaseName);
+    const wallet = Wallet.createRandom();
+    const identity = { wallet, peerId: toPeerId(wallet.address.slice(2).toLowerCase()) };
+    const sellerPeerId = '56'.repeat(20);
+    const first = await IndexedDbChannelStore.open({ databaseName, indexedDB });
+    const manager = new BuyerPaymentManager(identity, paymentConfig(), first);
+    const mux = paymentMux();
+    const channelId = await manager.authorizeSpending(sellerPeerId, mux, 1_000n);
+    await manager.handleAuthAck(sellerPeerId, { channelId });
+    mux.sent.length = 0;
+    const { authMax, latestSpendingAuthSig, latestMetadata } = first.getChannel(channelId)!;
+
+    // The images arrive once the store holds the amount and before the database does.
+    const flush = first.flush.bind(first);
+    vi.spyOn(first, 'flush').mockImplementationOnce(() => {
+      expect(first.getChannel(channelId)!.authMax).toBe('40000');
+      manager.recordDeliveredResponse(sellerPeerId, 'sized', { costUsdc: 0n, refused: 'all' });
+      return flush();
+    });
+    await manager.extendCurrentSpendingAuth(sellerPeerId, 1_000n, mux, 40_000n, 'next');
+    expect(mux.sent).toEqual([]);
+    await first.close();
+
+    const restored = await IndexedDbChannelStore.open({ databaseName, indexedDB });
+    expect(restored.getChannel(channelId)).toMatchObject({ authMax, latestSpendingAuthSig, latestMetadata, refusedImages: true, verifiedCost: '0' });
+    const recoveredManager = new BuyerPaymentManager(identity, paymentConfig(), restored);
+    expect([recoveredManager.getCumulativeAmount(sellerPeerId), recoveredManager.getVerifiedCost(sellerPeerId)]).toEqual([0n, 0n]);
+    await restored.close();
+  });
+
   it('replays an ambiguously delivered top-up without trusting it after restart', async () => {
     const databaseName = `antseed-test-${crypto.randomUUID()}`;
     databases.push(databaseName);

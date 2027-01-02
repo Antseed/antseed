@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, onTestFinished, vi } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -2826,7 +2826,8 @@ describe('BuyerPaymentManager', () => {
           await ask(channelId, 100_000n, { requestId: undefined });
           manager.recordDeliveredResponse(sellerPeerId, 'older', { costUsdc: 100_000n, olderSellerCostUsdc: 150_000n });
           await ask(channelId, 250_000n, { requestId: 'older', lastRequestCost: '150000', inputTokens: '0', outputTokens: '10000' });
-          expect([signed(), manager.getVerifiedCost(sellerPeerId)]).toEqual([100_000n, 150_000n]);
+          // With the image that the prompt paid.
+          expect([signed(), manager.getVerifiedCost(sellerPeerId)]).toEqual([100_000n, 150_000n + IMAGE]);
           topUp.mockRestore();
           await manager.topUpReserve(sellerPeerId, mux);
           await ask(channelId, 1_000_000n, mixed);
@@ -3046,6 +3047,82 @@ describe('BuyerPaymentManager', () => {
         }
       });
 
+      describe('when a catch-up pays answers whose own claim never came', () => {
+        const worker = '0x1000000000000000000000000000000000000001';
+        /** The buyer receives a worker's answer that costs 15 per output token. */
+        const answer = (requestId: string, outputTokens: bigint): void => {
+          manager.recordWorkerAttribution(sellerPeerId, requestId, worker);
+          const usage = { inputTokens: 0n, cachedInputTokens: 0n, outputTokens };
+          manager.recordDeliveredResponse(sellerPeerId, requestId, { costUsdc: 15n * outputTokens, service: 'chat-model', sentPricing: pricing, usage });
+          manager.recordWorkerDelivery(sellerPeerId, requestId, usage, worker);
+        };
+        /** Requests, output tokens, the service's amount and the worker's credit, as last signed and as stored. */
+        const attributed = (channelId: string) => [(mux.sentSpendingAuths.at(-1) as SpendingAuthPayload).metadata, store.getChannel(channelId)!.latestMetadata!].map((metadata) => {
+          const { cumulativeRequestCount, cumulativeOutputTokens, services, workers } = decodeSpendingAuthMetadata(metadata);
+          return [cumulativeRequestCount, cumulativeOutputTokens, services[0]?.cumulativeAmount, workers?.[0]?.cumulativeAmount];
+        });
+        const catchUps: Array<[string, (channelId: string, required: bigint) => unknown]> = [
+          ['a 402', (_channelId, required) => manager.extendCurrentSpendingAuth(sellerPeerId, 10_000n, mux, required, 'next')],
+          ['a prompt', (channelId, required) => ask(channelId, required, { requestId: undefined })],
+          ['the claim for another answer', (channelId, required) => {
+            manager.recordDeliveredResponse(sellerPeerId, 'free', { costUsdc: 1n, usage: { inputTokens: 0n, cachedInputTokens: 0n, outputTokens: 0n } });
+            manager.trackPoolSellerRequest(sellerPeerId, 'free');
+            return ask(channelId, required + 1n, { requestId: 'free', lastRequestCost: '1', inputTokens: '0', outputTokens: '0' });
+          }],
+        ];
+
+        it.each(catchUps)('signs and keeps their usage and worker credit for %s, once', async (name, catchUp) => {
+          const channelId = await receive(0n, [0, 0, 0]);
+          answer('chat-1', 1_000n);
+          await catchUp(channelId, CHAT + IMAGE);
+          const other = name.startsWith('the claim') ? 1n : 0n;
+          const paid = [1n + other, 1_000n, CHAT, CHAT];
+          expect(signed()).toBe(CHAT + other);
+          expect(attributed(channelId)).toEqual([paid, paid]);
+          // Its claim comes late, and another catch-up.
+          await ask(channelId, CHAT + IMAGE, { requestId: 'chat-1', lastRequestCost: CHAT.toString(), inputTokens: '0', outputTokens: '1000' });
+          await manager.extendCurrentSpendingAuth(sellerPeerId, 10_000n, mux, CHAT + IMAGE, 'next');
+          expect([signed(), manager.getVerifiedCost(sellerPeerId), ...attributed(channelId)]).toEqual([CHAT + other, CHAT + other, paid, paid]);
+          // After a restart the next answer adds its own, and nothing else.
+          restart();
+          answer('chat-2', 2_000n);
+          await manager.extendCurrentSpendingAuth(sellerPeerId, 10_000n, mux, 3n * CHAT + IMAGE, 'next');
+          expect([signed(), ...attributed(channelId)]).toEqual([3n * CHAT + other, ...Array(2).fill([2n + other, 3_000n, 3n * CHAT, 3n * CHAT])]);
+        });
+
+        it('keeps what the reserve cannot pay yet owed, also after a restart', async () => {
+          const limits = { maxPerRequestUsdc: 1_000_000n, maxReserveAmountUsdc: 100_000n };
+          manager = new BuyerPaymentManager(identity, makeConfig(tempDir, limits), store);
+          const channelId = await receive(0n, [0, 0, 0]);
+          const balance = vi.spyOn(BuyerPaymentManager.prototype, 'getBalance').mockResolvedValue({ available: 0n, reserved: 100_000n });
+          onTestFinished(() => balance.mockRestore());
+          answer('chat-1', 4_000n);
+          answer('chat-2', 4_000n);
+          await manager.extendCurrentSpendingAuth(sellerPeerId, 10_000n, mux, 120_000n + IMAGE, 'next');
+          expect([signed(), manager.getVerifiedCost(sellerPeerId)]).toEqual([100_000n, 120_000n]);
+          expect(attributed(channelId)[0]).toEqual([2n, 8_000n, 120_000n, 100_000n]);
+          restart(limits);
+          balance.mockResolvedValue({ available: 1_000_000n, reserved: 100_000n });
+          await manager.topUpReserve(sellerPeerId, mux);
+          await manager.reconcileReserveAmount(sellerPeerId, 200_000n);
+          await manager.extendCurrentSpendingAuth(sellerPeerId, 10_000n, mux, 120_000n + IMAGE, 'next');
+          expect([signed(), manager.getVerifiedCost(sellerPeerId)]).toEqual([120_000n, 120_000n]);
+          expect(attributed(channelId)[0]).toEqual([2n, 8_000n, 120_000n, 120_000n]);
+        });
+
+        it('pays the rest of one it paid in part when its claim comes', async () => {
+          const channelId = await receive(0n, [0, 0, 0]);
+          answer('chat-1', 1_000n);
+          answer('chat-2', 2_000n);
+          await manager.extendCurrentSpendingAuth(sellerPeerId, 10_000n, mux, CHAT + 5_000n, 'next');
+          expect([signed(), manager.getVerifiedCost(sellerPeerId)]).toEqual([CHAT + 5_000n, 3n * CHAT]);
+          expect(attributed(channelId)[0]).toEqual([2n, 3_000n, 3n * CHAT, CHAT + 5_000n]);
+          await ask(channelId, 3n * CHAT + IMAGE, { requestId: 'chat-2', lastRequestCost: (2n * CHAT).toString(), inputTokens: '0', outputTokens: '2000' });
+          expect([signed(), manager.getVerifiedCost(sellerPeerId)]).toEqual([3n * CHAT, 3n * CHAT]);
+          expect(attributed(channelId)[0]).toEqual([2n, 3_000n, 3n * CHAT, 3n * CHAT]);
+        });
+      });
+
       describe('and it was about to sign ahead when they were refused', () => {
         const refuse = () => manager.recordDeliveredResponse(sellerPeerId, 'sized', { costUsdc: 0n, refused: 'all' });
         const refuseWhileSigning = () => {
@@ -3072,6 +3149,52 @@ describe('BuyerPaymentManager', () => {
             expect(amounts(channelId)).toEqual([owed, owed, owed]);
             manager.retireSession(sellerPeerId, CHANNEL_STATUS.SETTLED, owed);
           }
+        });
+
+        it.each<[string, (channelId: string, required: bigint) => unknown]>([
+          ['a prompt', (channelId, required) => ask(channelId, required, { requestId: undefined })],
+          ['a 402', (_channelId, required) => manager.extendCurrentSpendingAuth(sellerPeerId, 10_000n, mux, required, 'next')],
+        ])('takes back the amount for %s that is still being saved', async (_name, prompt) => {
+          for (const owed of [0n, CHAT]) {
+            const channelId = await manager.authorizeSpending(sellerPeerId, mux, 10_000n, pricing);
+            await manager.handleAuthAck(sellerPeerId, { channelId });
+            mux.sentSpendingAuths.length = 0;
+            const before = store.getChannel(channelId)!;
+            if (owed > 0n) manager.recordDeliveredResponse(sellerPeerId, 'chat', { costUsdc: owed, service: 'chat-model', usage: { inputTokens: 0n, cachedInputTokens: 0n, outputTokens: 1_000n } });
+            // A store that writes behind, as a browser's does.
+            const commit = store.commitAuthorization.bind(store);
+            let saved!: () => void;
+            const saving = new Promise<void>((resolve) => { saved = resolve; });
+            vi.spyOn(store, 'commitAuthorization').mockImplementationOnce(async (...args) => { commit(...args); await saving; });
+            const signing = prompt(channelId, owed + IMAGE);
+            await vi.waitFor(() => expect(store.getChannel(channelId)!.authMax).toBe((owed + IMAGE).toString()));
+            refuse();
+            // Nothing of it is left to a buyer that stops here.
+            const { authMax, latestSpendingAuthSig, latestMetadata, requestCount } = before;
+            expect(store.getChannel(channelId)).toMatchObject({ authMax, latestSpendingAuthSig, latestMetadata, requestCount, refusedImages: true, verifiedCost: '0' });
+            saved();
+            await signing;
+            expect(mux.sentSpendingAuths.map(({ cumulativeAmount }) => cumulativeAmount)).toEqual(owed > 0n ? [owed.toString()] : []);
+            expect(amounts(channelId)).toEqual([owed, owed, owed]);
+            restart();
+            expect([signed(), manager.getVerifiedCost(sellerPeerId)]).toEqual([owed, owed]);
+            manager.retireSession(sellerPeerId, CHANNEL_STATUS.SETTLED, owed);
+          }
+        });
+
+        it('keeps a top-up that was sent while the amount was being saved', async () => {
+          const channelId = await manager.authorizeSpending(sellerPeerId, mux, 10_000n, pricing);
+          await manager.handleAuthAck(sellerPeerId, { channelId });
+          const commit = store.commitAuthorization.bind(store);
+          vi.spyOn(store, 'commitAuthorization').mockImplementationOnce(async (...args) => {
+            commit(...args);
+            await manager.topUpReserve(sellerPeerId, mux);
+            refuse();
+          });
+          await ask(channelId, IMAGE, { requestId: undefined });
+          expect(store.getChannel(channelId)).toMatchObject({ authMax: '0', refusedImages: true, reserveAuthPending: true });
+          restart();
+          expect([signed(), manager.hasPendingReserveAuth(sellerPeerId)]).toEqual([0n, true]);
         });
 
         it('signs only what it owes when it read the deposit of a pending top-up meanwhile', async () => {
