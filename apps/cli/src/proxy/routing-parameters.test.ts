@@ -2,7 +2,6 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { PeerInfo } from '@antseed/node'
 import {
-  findExactAdvertisedServiceOffer,
   findFailingServiceRoutes,
   findMissingRequiredParameters,
   findUnannouncedRequestParameters,
@@ -194,14 +193,4 @@ test('a provider announced with capital letters is matched in any letter case', 
 
   const request = { ...makeRequest({ model: 'model-a' }), path: '/v1/messages' }
   assert.equal(pickProviderForPeer(makePeer({ providers: ['openai', 'Anthropic'] }), request), 'anthropic')
-})
-
-test('an exact service offer is the one of that spelling when names differ only in letter case', () => {
-  const peer = makePeer({
-    providerPricing: { openai: { defaults: { inputUsdPerMillion: 9, outputUsdPerMillion: 9 }, services: { 'Model-A': { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }, 'model-a': { inputUsdPerMillion: 2, outputUsdPerMillion: 2 } } } },
-  })
-  const offered = (serviceId: string) => findExactAdvertisedServiceOffer(peer, 'openai', serviceId)?.inputUsdPerMillion
-  assert.equal(offered('Model-A'), 1)
-  assert.equal(offered('model-a'), 2)
-  assert.equal(offered('MODEL-A'), 1)
 })

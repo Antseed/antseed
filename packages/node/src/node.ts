@@ -43,7 +43,8 @@ import {
   type AnnouncerConfig,
   type SellerContractConfig,
 } from "./discovery/announcer.js";
-import type { PeerVerifications } from "./discovery/peer-metadata.js";
+import type { PeerVerifications, ServiceHealth } from "./discovery/peer-metadata.js";
+import { mergeProviderAnnouncements, serviceHealthOf } from "./discovery/peer-metadata.js";
 import { verifyPeerMetadataDomains } from "./discovery/domain-verification.js";
 import { verifyPeerMetadataGithub } from "./discovery/github-verification.js";
 import { normalizePeerId } from "./discovery/verification-utils.js";
@@ -125,9 +126,7 @@ import { endedColonyPool, settleEndedChannelHeld } from "./colony-pool/held-rele
 import { formatRpcErrorForLog } from "./payments/rpc-error-log.js";
 import { formatPublicAddress, parsePublicAddress } from "./discovery/public-address.js";
 import { isBlockedHost, isPrivateDiscoveryNetwork } from "./discovery/address-guard.js";
-import { announcedNameErrors, announcedNameProblem, MAX_PEER_CAPABILITIES } from "./discovery/metadata-validator.js";
-import { routableListing } from "@antseed/protocol/listing";
-import { announcedProvider, describeProvider } from "./discovery/provider-announcement.js";
+import { announcedNameErrors, MAX_PEER_CAPABILITIES } from "./discovery/metadata-validator.js";
 import { sanitizePeerDisplayName } from "./discovery/display-name.js";
 import { BuyerPaymentManager, type BuyerPaymentConfig } from "./payments/buyer-payment-manager.js";
 import { BuyerPaymentNegotiator } from "./payments/buyer-payment-negotiator.js";
@@ -139,9 +138,9 @@ import { encodeFreeTierDelegationsHeader, type FreeTierDelegation } from "./paym
 import { Contract as EthersContract, type AbstractProvider } from "ethers";
 import { SellerPaymentManager, type EndedChannelAuth, type SellerPaymentConfig } from "./payments/seller-payment-manager.js";
 import { IdentityClient } from "./payments/evm/identity-client.js";
-import { SellerOffers, SellerRequestHandler, assertSameNameUpstreamsAgree, assertSingleRoutingService } from "./seller-request-handler.js";
+import { SellerRequestHandler, assertSameNameUpstreamsAgree, assertSingleRoutingService } from "./seller-request-handler.js";
 import { ServicePerformanceTracker } from "./health/service-performance.js";
-import { announcedProviderName } from "./discovery/provider-id.js";
+import { announcedProviderName, withDefaultServiceApiProtocols } from "./discovery/provider-id.js";
 import {
   BuyerRequestHandler,
   type RequestStreamCallbacks,
@@ -192,7 +191,7 @@ function advertisedVerificationKeys(p: PeerInfo): string[] {
     const key = verificationServiceKey(service);
     if (key.length > 0) keys.add(key);
   };
-  for (const announcement of p.announcements ?? p.metadata?.providers ?? []) {
+  for (const announcement of p.metadata?.providers ?? []) {
     for (const service of announcement.services ?? []) add(service);
   }
   for (const entry of Object.values(p.providerPricing ?? {})) {
@@ -659,8 +658,6 @@ export class AntseedNode extends EventEmitter {
   private _dht: DHTNode | null = null;
   private _connectionManager: ConnectionManager | null = null;
   private _providers: Provider[] = [];
-  /** The providers the seller offers: those registered when it started. */
-  private _offeredProviders: readonly Provider[] | null = null;
   /** stop() stopped the registered providers: what their init() opened is released, and only their host can init them again. */
   private _providersStopped = false;
   private _provers: Prover[] = [];
@@ -812,9 +809,7 @@ export class AntseedNode extends EventEmitter {
     return this._identity;
   }
 
-  /** Add a provider to what this seller offers. Call before `start()`: one added later is neither checked, announced nor served until the next start. */
   registerProvider(provider: Provider): void {
-    if (this._sellerHandler) debugWarn(`[Node] Provider ${JSON.stringify(provider.name)} was registered while the seller runs; it is offered from the next start`);
     this._providers.push(provider);
   }
 
@@ -2200,7 +2195,7 @@ export class AntseedNode extends EventEmitter {
     return endedColonyPool(
       channel.sellerEvmAddr,
       {
-        servesColony: (this._offeredProviders ?? this._providers).some((provider) => provider.peerCapabilities?.includes(WORKER_E2E_CAPABILITY)),
+        servesColony: this._providers.some((provider) => provider.peerCapabilities?.includes(WORKER_E2E_CAPABILITY)),
         channelWorkers: this._channelStore?.getChannelWorkers(channel.sessionId).length ?? 0,
       },
       this._config.sellerContract?.sellerContract,
@@ -2493,42 +2488,23 @@ export class AntseedNode extends EventEmitter {
     const dhtPort = this._config.dhtPort ?? 6881;
     const signalingPort = this._config.signalingPort ?? 6882;
     debugLog(`[Node] Starting seller — DHT port=${dhtPort}, signaling port=${signalingPort}`);
-    // One set for the checks, the listing and the requests. What these providers offer is read live.
-    const providers = [...this._providers];
-    this._offeredProviders = providers;
-    assertSingleRoutingService(providers);
-    const offers = new SellerOffers(providers, this._config.announceProviderIds === true);
-    assertSameNameUpstreamsAgree(providers);
-    const announcedName = (providerName: string): string =>
-      announcedProviderName(identity.privateKey, providerName, this._config.announceProviderIds === true);
-    const announcedProviders = (
-      problems = offers.problems(),
-    ): AnnouncerConfig["providers"] => providers.map((p, i) => {
-      const { name } = p;
-      const announced = announcedProvider(p, announcedName(name), this._config.announceProviderIds === true);
-      return {
-        ...announced,
-        problems: problems[i]!,
-        servicePerformance: () => this._servicePerformance.snapshot(p.name, p.services),
-        offersRouting: (service, protocol) => offers.offersRouting(p, service, protocol),
-        onListed: (services) => offers.recordOffered(name, services),
-        isAvailable: () => this._advertisingPausedReason === null && announced.isAvailable(),
-      };
-    });
-    // The announcer only logs a listing it cannot sign and retries, as it does when the DHT fails. A name
-    // buyers could not match stays wrong until the operator changes it, so it fails the start instead.
-    const nameErrors = announcedNameErrors(announcedProviders().map((p) =>
-      // A pool without workers announces nothing yet, and lists its services once it has some.
-      p.isAvailable?.() === false ? { provider: p.provider, services: p.services } : describeProvider(p)));
-    // A provider ID hides the configured name from the check above.
-    if (this._config.announceProviderIds) {
-      providers.forEach((p, i) => {
-        const message = announcedNameProblem("Provider", p.name);
-        if (message) nameErrors.push({ field: `providers[${i}].provider`, message });
-      });
-    }
+    assertSingleRoutingService(this._providers);
+    assertSameNameUpstreamsAgree(this._providers);
+    // The announcer only logs a listing it cannot sign, so a name buyers would reject fails the start instead.
+    const nameErrors = announcedNameErrors(this._providers.map((p) => ({
+      provider: p.name,
+      services: p.services,
+      servicePricing: p.pricing.services,
+      // For a provider with a service list, the announcer leaves every other service out of these.
+      ...(p.services.length === 0 ? {
+        serviceCategories: p.serviceCategories,
+        serviceApiProtocols: p.serviceApiProtocols,
+        serviceUnitBillingModels: p.serviceUnitBillingModels,
+        serviceCapabilities: p.serviceCapabilities,
+      } : {}),
+    })), this._config.announceProviderIds === true);
     if (nameErrors.length > 0) {
-      throw new Error(`The seller cannot start: buyers could not match every name in its listing. ${nameErrors.map((error) => `${error.field}: ${error.message}`).join("; ")}`);
+      throw new Error(`The seller cannot start, because buyers could not match its names. ${nameErrors.map((error) => `${error.field}: ${error.message}`).join("; ")}`);
     }
 
     const dataDir = this._config.dataDir ?? join(homedir(), ".antseed");
@@ -2640,30 +2616,57 @@ export class AntseedNode extends EventEmitter {
     }
 
     // Set up announcer for providers
-    if (providers.length > 0) {
+    if (this._providers.length > 0) {
       // One set: providers (two colony pools, say) can contribute the same
       // capability, and metadata with a duplicate fails validation.
       const builtin = builtinPeerCapabilities(this._depositRelayer !== null);
+      const announcedName = (providerName: string): string =>
+        announcedProviderName(identity.privateKey, providerName, this._config.announceProviderIds === true);
       const baseCapabilities = uniqueCapabilities([
         ...(this._connectionManager.supportsWebRtc ? [CONNECTION_CAPABILITY_WEBRTC_V1] : []),
         ...(this._config.capabilities ?? []),
-        ...providers.flatMap((provider) => providerPeerCapabilities(provider, announcedName(provider.name))),
+        ...this._providers.flatMap((provider) => providerPeerCapabilities(provider, announcedName(provider.name))),
       ], builtin);
       const usedCapabilities = builtin.length + baseCapabilities.length;
       const extraCapabilities = uniqueCapabilities([...baseCapabilities, ...this._freeTierCapabilities(usedCapabilities)], builtin);
       const announcerConfig: AnnouncerConfig = {
         identity,
         dht: this._dht,
-        // Read again for every refresh, so a service that appears while the seller runs comes with its own price and terms.
-        get providers() { return announcedProviders(); },
+        providers: this._providers.map((p) => {
+          // With provider IDs, buyers get the protocols they used to infer from the provider's name.
+          const serviceApiProtocols = this._config.announceProviderIds
+            ? withDefaultServiceApiProtocols(p)
+            : p.serviceApiProtocols;
+          const isColonyPool = p.peerCapabilities?.includes(WORKER_E2E_CAPABILITY) === true;
+          return {
+          provider: announcedName(p.name),
+          services: p.services,
+          ...(p.serviceCategories ? { serviceCategories: { ...p.serviceCategories } } : {}),
+          ...(serviceApiProtocols ? { serviceApiProtocols: { ...serviceApiProtocols } } : {}),
+          ...(p.serviceUnitBillingModels ? { serviceUnitBillingModels: { ...p.serviceUnitBillingModels } } : {}),
+          ...(p.serviceCapabilities ? { serviceCapabilities: { ...p.serviceCapabilities } } : {}),
+          // Read live: the model health checker updates it between refreshes.
+          serviceHealth: () => announcedServiceHealth(p),
+          servicePerformance: () => this._servicePerformance.snapshot(p.name, p.services),
+          maxConcurrency: p.maxConcurrency,
+          // A colony pool offers only the services its connected workers serve: with none it
+          // leaves the snapshot, since its configured protocols alone would still read as offers.
+          isAvailable: () => this._advertisingPausedReason === null && !(isColonyPool && p.services.length === 0),
+          pricing: {
+            // Announce every default price, the cached-input one included: a default the seller bills by but does not
+            // announce is a cost buyers cannot see. A cached-input price of 0 is signed as free from metadata v20 on.
+            defaults: { ...p.pricing.defaults },
+            ...(p.pricing.services ? { services: { ...p.pricing.services } } : {}),
+          },
+          };
+        }),
         ...(this._config.displayName ? { displayName: this._config.displayName } : {}),
         ...(this._config.publicAddress ? { publicAddress: this._config.publicAddress } : {}),
         ...(this._config.verifications ? { verifications: this._config.verifications } : {}),
         ...(extraCapabilities.length > 0 ? { capabilities: extraCapabilities } : {}),
-        onNamesDropped: (message) => this.emit("listing:names-dropped", { message }),
         region: "unknown",
         pricing: new Map(
-          providers.map((p) => [
+          this._providers.map((p) => [
             announcedName(p.name),
             {
               defaults: { ...p.pricing.defaults },
@@ -2682,7 +2685,7 @@ export class AntseedNode extends EventEmitter {
       };
       this._announcer = new PeerAnnouncer(announcerConfig);
       this._announcer.startPeriodicAnnounce();
-      for (const provider of providers) {
+      for (const provider of this._providers) {
         provider.setServicesChangedListener?.(() => {
           void this.refreshSellerMetadata().catch((err) => debugWarn(`[Node] Metadata refresh after ${provider.name} services changed failed: ${err instanceof Error ? err.message : err}`));
         });
@@ -2709,8 +2712,7 @@ export class AntseedNode extends EventEmitter {
     // Create seller request handler
     this._sellerHandler = new SellerRequestHandler({
       identity,
-      providers,
-      offers,
+      providers: this._providers,
       provers: this._provers,
       sellerPaymentManager: this._sellerPaymentManager,
       sellerFreeUsageManager: this._sellerFreeUsageManager,
@@ -2736,7 +2738,7 @@ export class AntseedNode extends EventEmitter {
       this._handleIncomingConnection(conn);
     });
 
-    debugLog(`[Node] Seller ready — announcing ${providers.length} provider(s)`);
+    debugLog(`[Node] Seller ready — announcing ${this._providers.length} provider(s)`);
   }
 
   private async _startBuyer(bootstrapNodes: Array<{ host: string; port: number }>): Promise<void> {
@@ -3563,7 +3565,17 @@ export class AntseedNode extends EventEmitter {
 
   private _lookupResultToPeerInfo(result: LookupResult): PeerInfo {
     const displayName = sanitizePeerDisplayName(result.metadata.displayName);
-    const { announcements, providers, firstProvider, matrices } = routableListing(result.metadata.providers);
+    const providers = result.metadata.providers.map((p) => p.provider);
+    const firstProvider = result.metadata.providers[0];
+    const matrices = mergeProviderAnnouncements(result.metadata.providers);
+    const nonEmpty = <T extends object>(matrix: T): T | undefined => (Object.keys(matrix).length > 0 ? matrix : undefined);
+    const providerPricing = nonEmpty(matrices.providerPricing);
+    const providerServiceCategories = nonEmpty(matrices.providerServiceCategories);
+    const providerServiceApiProtocols = nonEmpty(matrices.providerServiceApiProtocols);
+    const providerServiceUnitBillingModels = nonEmpty(matrices.providerServiceUnitBillingModels);
+    const providerServiceCapabilities = nonEmpty(matrices.providerServiceCapabilities);
+    const providerServiceHealth = nonEmpty(matrices.providerServiceHealth);
+    const providerServicePerformance = nonEmpty(matrices.providerServicePerformance);
 
     return {
       peerId: result.metadata.peerId,
@@ -3576,12 +3588,17 @@ export class AntseedNode extends EventEmitter {
       lastSeen: result.metadata.resolvedAtMs ?? Date.now(),
       metadata: result.metadata,
       providers,
-      announcements,
       ...(result.metadata.capabilities && result.metadata.capabilities.length > 0
         ? { capabilities: [...result.metadata.capabilities] }
         : {}),
       ...this._resolvePeerAddresses(result),
-      ...matrices,
+      ...(providerPricing ? { providerPricing } : {}),
+      ...(providerServiceCategories ? { providerServiceCategories } : {}),
+      ...(providerServiceApiProtocols ? { providerServiceApiProtocols } : {}),
+      ...(providerServiceUnitBillingModels ? { providerServiceUnitBillingModels } : {}),
+      ...(providerServiceCapabilities ? { providerServiceCapabilities } : {}),
+      ...(providerServiceHealth ? { providerServiceHealth } : {}),
+      ...(providerServicePerformance ? { providerServicePerformance } : {}),
       defaultInputUsdPerMillion: firstProvider?.defaultPricing.inputUsdPerMillion,
       defaultOutputUsdPerMillion: firstProvider?.defaultPricing.outputUsdPerMillion,
       defaultCachedInputUsdPerMillion: firstProvider?.defaultPricing.cachedInputUsdPerMillion,
@@ -3728,5 +3745,16 @@ function peerOffersService(peer: PeerInfo, service: string): boolean {
   return false;
 }
 
+/**
+ * A provider that failed to initialize is announced as failing from the
+ * first announcement, before the model health checker has published anything.
+ */
 /** @internal Exported for tests. */
-export { announcedServiceHealth } from "./discovery/provider-announcement.js";
+export function announcedServiceHealth(provider: Provider): Record<string, ServiceHealth> | undefined {
+  if (provider.healthCheckAvailable !== false) return provider.serviceHealth;
+  const health = Object.create(null) as Record<string, ServiceHealth>;
+  for (const service of provider.services) {
+    health[service] = serviceHealthOf(provider.serviceHealth, service) ?? { status: 'failing', reason: 'init_failed' };
+  }
+  return health;
+}

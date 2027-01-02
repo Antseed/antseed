@@ -13,7 +13,6 @@ import type {
 } from './peer-pricing.js';
 import {
   WELL_KNOWN_SERVICE_API_PROTOCOLS,
-  serviceApiProtocolsOf,
   type ServiceApiProtocol,
 } from './service-api.js';
 
@@ -608,19 +607,6 @@ function own<T>(map: Readonly<Record<string, T>> | undefined, key: string): T | 
   return map !== undefined && Object.prototype.hasOwnProperty.call(map, key) ? map[key] : undefined;
 }
 
-/**
- * Whether buyers read a name in one way: visible Latin-1 without outer spaces, which Node also
- * accepts in a header. Sellers hold new names to ASCII.
- */
-export function isRoutableName(name: unknown): name is string {
-  return typeof name === "string" && /^[\x20-\x7e\xa1-\xac\xae-\xff]+$/.test(name) && name === name.trim();
-}
-
-/** The same for a provider name; buyers join those with commas. */
-export function isRoutableProviderName(name: unknown): name is string {
-  return isRoutableName(name) && !name.includes(",");
-}
-
 /** A map keyed by provider or service names, with no inherited keys. */
 function dict<T>(): Record<string, T> {
   return Object.create(null) as Record<string, T>;
@@ -730,7 +716,7 @@ export function mergeProviderAnnouncements(providers: readonly ProviderAnnouncem
       setServiceEntry(matrices.providerServiceCategories, name, service, own(owner.serviceCategories, service)?.slice());
       setServiceEntry(matrices.providerServiceCapabilities, name, service, own(owner.serviceCapabilities, service));
 
-      setServiceEntry(matrices.providerServiceApiProtocols, name, service, serviceApiProtocolsOf(owner.serviceApiProtocols, service));
+      setServiceEntry(matrices.providerServiceApiProtocols, name, service, own(owner.serviceApiProtocols, service)?.slice());
       setServiceEntry(matrices.providerServiceUnitBillingModels, name, service, own(owner.serviceUnitBillingModels, service));
       // Sellers measure performance per provider name, so every upstream of a name announces the same figures.
       setServiceEntry(matrices.providerServicePerformance, name, service, own(owner.servicePerformance, service));

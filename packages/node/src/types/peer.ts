@@ -1,4 +1,4 @@
-import type { PeerMetadata, ProviderAnnouncement } from "../discovery/peer-metadata.js";
+import type { PeerMetadata } from "../discovery/peer-metadata.js";
 import type { DomainVerificationResult } from "../discovery/domain-verification.js";
 import type { GithubVerificationResult } from "../discovery/github-verification.js";
 
@@ -64,16 +64,6 @@ export interface PeerInfo {
   providers: string[];
   /** Protocol capabilities announced by the peer. */
   capabilities?: string[];
-  /**
-   * The part of the signed `metadata.providers` a buyer can route to: names it cannot match are left
-   * out. Routing, pricing and lookups by name read this, never `metadata.providers`.
-   */
-  announcements?: ProviderAnnouncement[];
-  /**
-   * Restored from a peer list saved before unmatched names were left out of it, so a provider without
-   * services may have lost them that way: its name is not offered as a service until the peer is found again.
-   */
-  namesUnchecked?: boolean;
   /** Seller-reported reputation score (0-100). */
   reputationScore?: number;
   /** Provider/service-aware pricing map announced by seller. */

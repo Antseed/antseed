@@ -31,10 +31,10 @@ describe('completed-request seller payments', () => {
   const body = { request: { messages: [{ role: 'user', content: 'Help with code' }] }, routing: { cost_quality_tradeoff: 5, candidates: [candidate] } };
   const routingHeaders = {};
   const result = { id: 'rank-1', object: 'routing.ranking', created: 1, router: { id: 'alpha', version: '1' }, ranked: [{ candidate_id: candidate.id }] };
-  function setup(overrides: Record<string, unknown> = {}, routing = true, protocol = 'irp-suggest', others: Provider[] = []) {
+  function setup(overrides: Record<string, unknown> = {}, routing = true) {
     let spend = 0n;
     const provider = makeProvider(10, 10, { name: 'alpha', services: ['alpha-route', 'image'] });
-    provider.serviceApiProtocols = routing ? { 'alpha-route': [protocol as 'irp-suggest'] } : {};
+    provider.serviceApiProtocols = routing ? { 'alpha-route': ['irp-suggest'] } : {};
     provider.serviceUnitBillingModels = { 'alpha-route': { 'irp-suggest': { version: 1, components: [{ unit: 'completed_requests', priceUsd: 0.001 }] } } };
     provider.pricing = { defaults: { inputUsdPerMillion: 10, outputUsdPerMillion: 10 }, services: { 'alpha-route': { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } } };
     provider.handleRequest = vi.fn(async request => ({ requestId: request.requestId, statusCode: 200, headers: {}, body: new TextEncoder().encode(JSON.stringify(result)) }));
@@ -45,7 +45,7 @@ describe('completed-request seller payments', () => {
     });
     const frames: Uint8Array[] = [];
     const paymentMux = { sendNeedAuth: vi.fn(), sendPaymentRequired: vi.fn() };
-    const handler = makeSellerRequestHandler({ providers: [provider, ...others], sellerPaymentManager: spm, sessionTracker: null, channelsClient: {} as any, announcer: null, emit: () => false });
+    const handler = makeSellerRequestHandler({ providers: [provider], sellerPaymentManager: spm, sessionTracker: null, channelsClient: {} as any, announcer: null, emit: () => false });
     const { mux } = handler.handleConnection(makeConn(frames), 'b'.repeat(40), paymentMux as any);
     const send = async (requestId = 'fixed', patch: Partial<SerializedHttpRequest> = {}) => {
       await mux.handleFrame({ type: MessageType.HttpRequest, messageId: 1, payload: encodeHttpRequest({
@@ -90,61 +90,10 @@ describe('completed-request seller payments', () => {
     expect(JSON.parse(new TextDecoder().decode(response.body))).toMatchObject({ type: 'urn:irp:problem:invalid-request', status: 404 });
     expect(harness.provider.handleRequest).not.toHaveBeenCalled();
   });
-  it('refuses routing requests, unpaid, while a provider has two services of the protocol', async () => {
-    const harness = setup();
-    harness.provider.services.unshift('added ');
-    harness.provider.serviceApiProtocols!['added '] = ['irp-suggest'];
-    expect((await harness.send('rank')).statusCode).toBe(400);
-    expect((await harness.send('models', { method: 'GET', path: '/v1/routing/models', body: new Uint8Array() })).statusCode).toBe(404);
-    expect(harness.provider.handleRequest).not.toHaveBeenCalled();
-    expect(harness.spm.recordSpend).not.toHaveBeenCalled();
-    expect(harness.paymentMux.sendPaymentRequired).not.toHaveBeenCalled();
-  });
-  it('refuses routing requests, unpaid, once the service or its price is no longer the one it started with', async () => {
-    const at = (priceUsd: number) => ({ 'irp-suggest': { version: 1 as const, components: [{ unit: 'completed_requests' as const, priceUsd }] } });
-    const changes: Array<(provider: Provider) => void> = [
-      (provider) => { provider.serviceUnitBillingModels!['alpha-route'] = at(0.02); },
-      (provider) => { provider.pricing.services!['alpha-route'] = { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }; },
-      (provider) => {
-        provider.services.splice(0, 1, 'replacement ');
-        provider.serviceApiProtocols!['replacement '] = ['irp-suggest'];
-        provider.serviceUnitBillingModels!['replacement '] = at(0.02);
-      },
-    ];
-    for (const change of changes) {
-      const harness = setup();
-      const headers = { 'content-type': 'application/json', 'x-antseed-provider': 'alpha' };
-      expect((await harness.send('before', { headers })).statusCode).toBe(200);
-      change(harness.provider);
-      expect((await harness.send('after', { headers })).statusCode).toBe(400);
-      expect((await harness.send('models', { method: 'GET', path: '/v1/routing/models', body: new Uint8Array() })).statusCode).toBe(404);
-      expect(vi.mocked(harness.spm.recordSpend).mock.calls.map(([, amount]) => amount)).toEqual([1000n]);
-      expect(harness.provider.handleRequest).toHaveBeenCalledOnce();
-    }
-  });
-  it('refuses routing requests, unpaid, once buyers could take its provider for another', async () => {
-    const harness = setup({}, true, 'irp-suggest', [makeProvider(1, 1, { name: 'beta', services: ['model-a'] })]);
-    const headers = { 'content-type': 'application/json', 'x-antseed-provider': 'alpha' };
-    expect((await harness.send('before', { headers })).statusCode).toBe(200);
-    (harness.provider as { name: string }).name = 'BETA';
-    expect((await harness.send('after', { headers })).statusCode).toBe(400);
-    expect((await harness.send('models', { method: 'GET', path: '/v1/routing/models', body: new Uint8Array() })).statusCode).toBe(404);
-    expect(vi.mocked(harness.spm.recordSpend).mock.calls.map(([, amount]) => amount)).toEqual([1000n]);
-    expect(harness.provider.handleRequest).toHaveBeenCalledOnce();
-  });
-  it('serves a routing service in any spelling of its protocol, as it is listed', async () => {
-    const harness = setup({}, true, ' IRP-SUGGEST ');
-    expect((await harness.send('rank')).statusCode).toBe(200);
-    expect(harness.spm.recordSpend).toHaveBeenCalledWith('session-1', 1000n, undefined);
-  });
   it('allows at most one routing service per seller', () => {
     const routing = (name: string, service: string) => Object.assign(makeProvider(0, 0, { name, services: [service] }), { serviceApiProtocols: { [service]: ['irp-suggest'] } }) as Provider;
     expect(() => assertSingleRoutingService([routing('alpha', 'route')])).not.toThrow();
     expect(() => assertSingleRoutingService([routing('alpha', 'route'), routing('beta', 'other')])).toThrow('at most one irp-suggest routing service');
-    // Counted as buyers count it: in any spelling, and a service that is only described.
-    const spelled = Object.assign(routing('beta', 'other'), { serviceApiProtocols: { other: [' IRP-SUGGEST '] } }) as unknown as Provider;
-    const described = Object.assign(routing('beta', 'other'), { services: [] }) as Provider;
-    for (const second of [spelled, described]) expect(() => assertSingleRoutingService([routing('alpha', 'route'), second])).toThrow('at most one irp-suggest routing service');
   });
   it('does not rate limit routing model-list requests; the router limits its own list', async () => {
     const harness = setup();
@@ -953,109 +902,6 @@ describe('native video job ownership', () => {
     restarted.store.close();
   });
 
-  it.each([[false, false], [false, true], [true, false], [true, true]])('fetches a video from the provider that made it when names change, creator first: %s, provider IDs: %s', async (creatorFirst, announceProviderIds) => {
-    const video = (name: string) => {
-      const upstream = makeProvider(0, 0, { name, services: ['video'], serviceApiProtocols: { video: ['venice-video'] }, serviceUnitBillingModels: { video: { 'venice-video': pricing } } });
-      upstream.handleRequest = vi.fn(async request => ({
-        requestId: request.requestId, statusCode: name === 'alpha' ? 200 : 404, headers: { 'content-type': 'application/json' }, body: Buffer.from('{"queue_id":"task-1","status":"PENDING"}'),
-      }));
-      return upstream as { name: string } & Provider;
-    };
-    const [creator, second] = [video('alpha'), video('beta')];
-    const store = new ResourceOwnershipStore(join(mkdtempSync(join(tmpdir(), 'antseed-resources-')), 'metering.db'));
-    const handler = makeSellerRequestHandler({
-      providers: creatorFirst ? [creator, second] : [second, creator], announceProviderIds, sellerPaymentManager: makeSpmMock(),
-      channelsClient: {} as any, sessionTracker: null, announcer: null, emit: () => false, resourceOwnershipStore: store,
-    });
-    const alpha = handler.announcedProviderName('alpha');
-    const frames: Uint8Array[] = [];
-    let messageId = 0;
-    const send = async (path: string, body: object, peer = buyer) => {
-      const { mux } = handler.handleConnection(makeConn(frames), peer, { sendNeedAuth: vi.fn(), sendPaymentRequired: vi.fn() } as any);
-      const requestId = `r-${++messageId}`;
-      await mux.handleFrame({ type: MessageType.HttpRequest, messageId, payload: encodeHttpRequest({
-        requestId, method: 'POST', path, headers: { 'content-type': 'application/json', 'x-antseed-service': 'video', 'x-antseed-provider': alpha }, body: Buffer.from(JSON.stringify({ model: 'video', ...body })),
-      }) });
-      return responseFor(frames, requestId)!.statusCode;
-    };
-    const create = () => send('/api/v1/video/queue', { duration: '8s' });
-    const retrieve = (peer?: string) => send('/api/v1/video/retrieve', { queue_id: 'task-1' }, peer);
-    try {
-      expect([await create(), await retrieve()]).toEqual([200, 200]);
-      second.name = 'alpha';
-      expect([await retrieve(), await create()]).toEqual([200, 400]);
-      creator.name = 'gamma';
-      expect([await retrieve(), await retrieve(other)]).toEqual([200, 404]);
-      expect(second.handleRequest).not.toHaveBeenCalled();
-      expect(creator.handleRequest).toHaveBeenCalledTimes(4);
-    } finally { store.close(); }
-  });
-
-  it.each([false, true])('refuses a create whose upstream returns the ID of an earlier job, and keeps that job with its buyer and provider, provider IDs: %s', async (announceProviderIds) => {
-    const dbPath = join(mkdtempSync(join(tmpdir(), 'antseed-resources-')), 'metering.db');
-    const video = (name: string) => {
-      const upstream = makeProvider(0, 0, { name, services: ['video'], serviceApiProtocols: { video: ['venice-video'] }, serviceUnitBillingModels: { video: { 'venice-video': pricing } } });
-      upstream.handleRequest = vi.fn(async request => ({
-        requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from('{"queue_id":"task-1","status":"PENDING"}'),
-      }));
-      return upstream;
-    };
-    let messageId = 0;
-    const start = () => {
-      const [alpha, beta] = [video('AlPhA'), video('beta')];
-      const store = new ResourceOwnershipStore(dbPath);
-      const spm = makeSpmMock();
-      const handler = makeSellerRequestHandler({
-        providers: [alpha, beta], announceProviderIds, sellerPaymentManager: spm,
-        channelsClient: {} as any, sessionTracker: null, announcer: null, emit: () => false, resourceOwnershipStore: store,
-      });
-      const frames: Uint8Array[] = [];
-      const send = async (peer: string, named: Provider, path: string, body: object) => {
-        const { mux } = handler.handleConnection(makeConn(frames), peer, { sendNeedAuth: vi.fn(), sendPaymentRequired: vi.fn() } as any);
-        const requestId = `r-${++messageId}`;
-        await mux.handleFrame({ type: MessageType.HttpRequest, messageId, payload: encodeHttpRequest({
-          requestId, method: 'POST', path,
-          headers: { 'content-type': 'application/json', 'x-antseed-service': 'video', 'x-antseed-provider': handler.announcedProviderName(named.name).toUpperCase() },
-          body: Buffer.from(JSON.stringify({ model: 'video', ...body })),
-        }) });
-        return responseFor(frames, requestId)!.statusCode;
-      };
-      return {
-        alpha, beta, store, spm,
-        create: (peer: string, named: Provider) => send(peer, named, '/api/v1/video/queue', { duration: '8s' }),
-        retrieve: (peer: string, named: Provider) => send(peer, named, '/api/v1/video/retrieve', { queue_id: 'task-1' }),
-      };
-    };
-    const first = start();
-    expect(await first.create(buyer, first.alpha)).toBe(200);
-    expect(first.spm.markOneOffCreateAccepted.mock.calls).toEqual([['one-off-r-1']]);
-    first.store.close();
-    const { alpha, beta, store, spm, create, retrieve } = start();
-    try {
-      expect(await retrieve(buyer, alpha)).toBe(200);
-      expect(await create(other, beta)).toBe(503);
-      expect(spm.markOneOffCreateAccepted).not.toHaveBeenCalled();
-      expect(spm.closeOneOffChannel.mock.calls).toEqual([['one-off-r-3', 'duplicate video job']]);
-      expect(store.getPendingCharge('venice-video', 'task-1', buyer)?.channelId).toBe('one-off-r-1');
-      expect(store.getPendingCharge('venice-video', 'task-1', other)).toBeNull();
-      expect([await retrieve(buyer, alpha), await retrieve(other, beta)]).toEqual([200, 404]);
-      expect(alpha.handleRequest).toHaveBeenCalledTimes(2);
-      expect(beta.handleRequest).toHaveBeenCalledOnce();
-    } finally { store.close(); }
-  });
-
-  it.each(['its unit price', 'its service'])('delivers a job after the provider drops %s, and accepts no new one', async (dropped) => {
-    const { provider, send, create, store } = setup();
-    try {
-      expect((await create(buyer)).statusCode).toBe(200);
-      Object.assign(provider, { serviceUnitBillingModels: {} }, dropped === 'its service' ? { services: ['other-model'], serviceApiProtocols: { 'other-model': ['openai-chat-completions'] } } : {});
-      const retrieve = (peer: string) => send(peer, 'POST', '/api/v1/video/retrieve', { model: 'video', queue_id: 'task-1' });
-      expect([(await retrieve(buyer)).statusCode, (await retrieve(other)).statusCode]).toEqual([200, 404]);
-      expect((await create(buyer)).statusCode).toBeGreaterThanOrEqual(400);
-      expect(provider.handleRequest).toHaveBeenCalledTimes(2);
-    } finally { store.close(); }
-  });
-
   it('does not charge or remember upstream rejections as accepted jobs', async () => {
     const { provider, recordSpend, create, store } = setup();
     provider.handleRequest = vi.fn(async request => ({
@@ -1641,102 +1487,6 @@ describe('SellerRequestHandler payment pricing selection', () => {
     request.headers['x-antseed-provider'] = 'missing';
     request.body = Buffer.from('{"model":"video-model"}');
     expect(handler.matchProvider(request)).toBe(recorded);
-  });
-
-  it('refuses a request for a withdrawn provider before any payment step, and lists only what it serves', async () => {
-    const [dear, cheap] = [makeProvider(50, 50, { name: 'beta', services: ['m'] }), makeProvider(1, 1, { name: 'alpha', services: ['m', 'n'] })];
-    const other = makeProvider(9, 9, { name: 'gamma', services: ['m'] });
-    for (const upstream of [dear, cheap, other]) upstream.handleRequest = vi.fn(upstream.handleRequest);
-    const handler = makeSellerRequestHandler({ providers: [dear, cheap, other], sellerPaymentManager: makeSpmMock({ hasSession: () => false }), sessionTracker: null, channelsClient: {} as any, announcer: null, emit: () => false });
-    const frames: Uint8Array[] = [];
-    const payment = { sendNeedAuth: vi.fn(), sendPaymentRequired: vi.fn() } as any;
-    const { mux } = handler.handleConnection(makeConn(frames), 'b'.repeat(40), payment);
-    const send = async (requestId: string, method = 'POST', path = '/v1/chat/completions') => {
-      const body = method === 'POST' ? Buffer.from('{"model":"m","messages":[]}') : new Uint8Array();
-      await mux.handleFrame({ type: MessageType.HttpRequest, messageId: 1, payload: encodeHttpRequest({ requestId, method, path, headers: { 'content-type': 'application/json', 'x-antseed-provider': 'alpha' }, body }) });
-      return responseFor(frames, requestId);
-    };
-    (cheap as { name: string }).name = 'beta';
-    const refused = await send('withdrawn');
-    expect([refused?.statusCode, JSON.parse(Buffer.from(refused!.body).toString()).error.code]).toEqual([400, 'model_not_found']);
-    expect(payment.sendPaymentRequired).not.toHaveBeenCalled();
-    for (const { handleRequest } of [dear, cheap, other]) expect(handleRequest).not.toHaveBeenCalled();
-    const models = await send('models', 'GET', '/v1/models');
-    expect(JSON.parse(Buffer.from(models!.body).toString()).data.map(({ id }: { id: string }) => id)).toEqual(['m']);
-    (cheap as { name: string }).name = 'alpha';
-    await send('restored');
-    expect(payment.sendPaymentRequired).toHaveBeenCalledOnce();
-  });
-
-  it.each([false, true].flatMap((announceProviderIds) => [false, true].flatMap((session) => [
-    { how: 'failed to initialize', extra: { services: ['w'], healthCheckAvailable: false }, announceProviderIds, session },
-    { how: 'is a pool without workers', extra: { services: [], peerCapabilities: [WORKER_E2E_CAPABILITY] }, announceProviderIds, session },
-  ])))('refuses unpaid what a provider described at the start when the first one of its name $how, provider IDs: $announceProviderIds, session: $session', async ({ extra, announceProviderIds, session }) => {
-    const first = Object.assign(makeProvider(1, 1, { name: 'AlPhA', services: [] }), extra, { services: [...extra.services] });
-    const cheap = makeProvider(1, 1, { name: 'AlPhA', services: [], serviceApiProtocols: { m: ['openai-chat-completions'] } });
-    const dear = makeProvider(50, 50, { name: 'beta', services: ['m'] });
-    for (const upstream of [first, cheap, dear]) upstream.handleRequest = vi.fn(upstream.handleRequest);
-    const sellerPaymentManager = makeSpmMock({ hasSession: () => session });
-    const handler = makeSellerRequestHandler({ providers: [first, cheap, dear], announceProviderIds, sellerPaymentManager, sessionTracker: null, channelsClient: {} as any, announcer: null, emit: () => false });
-    const frames: Uint8Array[] = [];
-    const payment = { sendNeedAuth: vi.fn(), sendPaymentRequired: vi.fn() } as any;
-    const { mux } = handler.handleConnection(makeConn(frames), 'b'.repeat(40), payment);
-    if (first.services.length === 0) first.services.push('w');
-    (cheap as { serviceApiProtocols: object }).serviceApiProtocols = {};
-    cheap.services.push('q');
-    await mux.handleFrame({ type: MessageType.HttpRequest, messageId: 1, payload: encodeHttpRequest({
-      requestId: 'pinned', method: 'POST', path: '/v1/chat/completions',
-      headers: { 'content-type': 'application/json', 'x-antseed-provider': handler.announcedProviderName('AlPhA').toUpperCase() }, body: Buffer.from('{"model":"m","messages":[]}'),
-    }) });
-    expect([first, cheap, dear].map(({ handleRequest }) => vi.mocked(handleRequest).mock.calls.length)).toEqual([0, 0, 0]);
-    expect(sellerPaymentManager.recordSpend).not.toHaveBeenCalled();
-    expect(payment.sendPaymentRequired).not.toHaveBeenCalled();
-    const refused = responseFor(frames, 'pinned')!;
-    expect([refused.statusCode, JSON.parse(Buffer.from(refused.body).toString() || '{}').error?.code]).toEqual([400, 'model_not_found']);
-  });
-
-  it.each([false, true])('remembers a service it never listed once a request for it was sent upstream, not when it was refused, provider IDs: %s', async (announceProviderIds) => {
-    const upstream = (name: string, services: string[]) => {
-      const provider = makeProvider(0, 0, { name, services });
-      provider.handleRequest = vi.fn(async (request) => ({ requestId: request.requestId, statusCode: 200, headers: {}, body: new Uint8Array() }));
-      delete (provider as Partial<Provider>).handleRequestStream;
-      return provider;
-    };
-    const [first, second] = [upstream('AlPhA', ['q']), upstream('beta', ['m'])];
-    const handler = makeSellerRequestHandler({ providers: [first, second], announceProviderIds, sellerPaymentManager: null, sessionTracker: null, channelsClient: null, announcer: null, emit: () => false });
-    const frames: Uint8Array[] = [];
-    const { mux } = handler.handleConnection(makeConn(frames), 'b'.repeat(40), { sendNeedAuth: vi.fn(), sendPaymentRequired: vi.fn() } as any);
-    const ask = async (requestId: string) => {
-      await mux.handleFrame({ type: MessageType.HttpRequest, messageId: 1, payload: encodeHttpRequest({
-        requestId, method: 'POST', path: '/v1/chat/completions',
-        headers: { 'content-type': 'application/json', 'x-antseed-provider': handler.announcedProviderName('AlPhA').toUpperCase() }, body: Buffer.from('{"model":"m","messages":[]}'),
-      }) });
-      return [responseFor(frames, requestId)!.statusCode, vi.mocked(first.handleRequest).mock.calls.length, vi.mocked(second.handleRequest).mock.calls.length];
-    };
-    /** `first` offers m for one request. */
-    const briefly = async (requestId: string) => {
-      first.services.push('m');
-      const answer = await ask(requestId);
-      first.services.pop();
-      return answer;
-    };
-    first.checkRequest = () => ({ statusCode: 400, code: 'declined', message: 'no' });
-    expect(await briefly('declined')).toEqual([400, 0, 0]);
-    expect(await ask('after a refusal')).toEqual([200, 0, 1]);
-    delete first.checkRequest;
-    expect(await briefly('served')).toEqual([200, 1, 1]);
-    expect(await ask('after an answer')).toEqual([400, 1, 1]);
-  });
-
-  it('still hands out a paid video job after its provider is withdrawn, but takes no new one', () => {
-    const video = (name: string, usd: number) => makeProvider(usd, usd, { name, services: ['video-model'], serviceApiProtocols: { 'video-model': ['venice-video'] } });
-    const [accepted, other] = [video('alpha', 1), video('beta', 2)];
-    const handler = makeSellerRequestHandler({ providers: [accepted, other], sellerPaymentManager: null, sessionTracker: null, channelsClient: null, announcer: null, emit: () => false });
-    const ask = (path: string, body: string) => handler.matchProvider({ requestId: 'v', method: 'POST', path, headers: { 'content-type': 'application/json', 'x-antseed-provider': 'alpha', 'x-antseed-service': 'video-model' }, body: Buffer.from(body) });
-    const both = () => [ask('/api/v1/video/queue', '{"model":"video-model","duration":"8s"}'), ask('/api/v1/video/retrieve', '{"model":"video-model","queue_id":"job"}')];
-    expect(both()).toEqual([accepted, accepted]);
-    (other as { name: string }).name = 'alpha';
-    expect(both()).toEqual([undefined, accepted]);
   });
 
   /**

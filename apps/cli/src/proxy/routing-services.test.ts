@@ -48,17 +48,6 @@ test('missing, ambiguous and token-only offers cannot become routing purchases',
   assert.deepEqual(await buildRoutingServices([missing, ambiguous, tokenOnly], client, node), []);
 });
 
-test('routing services come from what discovery kept of a listing, not from every name the seller signed', async () => {
-  const filtered = peer();
-  const [router] = filtered.metadata!.providers;
-  filtered.announcements = [router!];
-  filtered.metadata!.providers.push({ ...router!, provider: 'other ', services: ['image'] });
-  assert.deepEqual((await buildRoutingServices([filtered], client, node)).map((service) => [service.provider, service.serviceId]), [['router', 'routing']]);
-  // The seller could also answer with a routing service that was left out, so neither is offered.
-  filtered.metadata!.providers.push({ ...router!, provider: 'other ' });
-  assert.deepEqual(await buildRoutingServices([filtered], client, node), []);
-});
-
 test('discovery caches listModels, surfaces failures and recovers without stale data', async (context) => {
   context.mock.timers.enable({ apis: ['Date'], now: 1_000 });
   let calls = 0;
@@ -91,27 +80,6 @@ test('discovery rejects multiple routing services on a seller before fetching mo
   otherProvider.metadata!.providers.push({ ...structuredClone(otherProvider.metadata!.providers[0]!), provider: 'other-router' });
   const noModels = { ...client, listModels: async () => { throw new Error('Ambiguous sellers must be filtered before model discovery'); } };
   assert.deepEqual(await buildRoutingServices([sameProvider, otherProvider], noModels, node), []);
-});
-
-test('one seller with odd names or fields does not hide the routers of others', async () => {
-  const odd = (services: unknown, serviceApiProtocols: object): PeerInfo => {
-    const other = peer();
-    other.peerId = 'b'.repeat(40) as PeerInfo['peerId'];
-    Object.assign(other.metadata!.providers[0]!, { services, serviceApiProtocols });
-    return other;
-  };
-  const peers = [
-    odd(['chat', 'constructor', '__proto__', 'toString'], { chat: ['openai-chat-completions'] }),
-    odd('routing', { routing: ['irp-suggest'] }),
-    odd([], { routing: ['irp-suggest'] }),
-    odd(['routing'], { routing: 'irp-suggest' }),
-    peer(),
-  ];
-  assert.deepEqual((await buildRoutingServices(peers, client, node)).map((service) => service.peerId), [peer().peerId]);
-  // A second one in another spelling counts too.
-  const second = peer();
-  second.metadata!.providers.push({ ...structuredClone(second.metadata!.providers[0]!), provider: 'other', services: ['x'], serviceApiProtocols: { x: [' IRP-SUGGEST ' as never] } });
-  assert.deepEqual(await buildRoutingServices([second], client, node), []);
 });
 
 test('discovery uses free IRP models requests and rejects malformed model responses', async () => {

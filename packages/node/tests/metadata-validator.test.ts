@@ -1,6 +1,5 @@
 import { describe, it, expect } from 'vitest';
 import {
-  announcedNameErrors,
   validateMetadata,
   MAX_METADATA_SIZE,
   MAX_PROVIDERS,
@@ -16,7 +15,7 @@ import {
   MAX_SERVICE_API_PROTOCOLS_PER_SERVICE,
   MAX_PEER_CAPABILITIES,
 } from '../src/discovery/metadata-validator.js';
-import { METADATA_VERSION, SERVICE_CAPABILITIES_METADATA_VERSION, SERVICE_UNIT_BILLING_METADATA_VERSION, type PeerMetadata, type ProviderAnnouncement } from '../src/discovery/peer-metadata.js';
+import { METADATA_VERSION, MIN_SUPPORTED_METADATA_VERSION, SERVICE_CAPABILITIES_METADATA_VERSION, SERVICE_UNIT_BILLING_METADATA_VERSION, type PeerMetadata, type ProviderAnnouncement } from '../src/discovery/peer-metadata.js';
 
 function validMetadata(overrides?: Partial<PeerMetadata>): PeerMetadata {
   return {
@@ -223,87 +222,40 @@ describe('validateMetadata', () => {
     expect(errors.some((e) => e.field.includes('servicePricing'))).toBe(true);
   });
 
-  describe('provider and service names in a seller\'s own listing', () => {
-    const listing = (...providers: (Partial<ProviderAnnouncement> & { provider: string })[]): Partial<PeerMetadata> => ({
-      providers: providers.map((provider) => ({
-        services: ['model-a'],
-        defaultPricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 },
-        maxConcurrency: 10,
-        currentLoad: 0,
-        ...provider,
-      })),
-    });
-    const errorsFor = (...providers: (Partial<ProviderAnnouncement> & { provider: string })[]) =>
-      announcedNameErrors(listing(...providers).providers!).map((error) => `${error.field}: ${error.message}`);
-    /** The error for `name`, quoted with characters that may not show escaped. */
-    const badProvider = (name: string) => `Provider name ${quoted(name)} must not be empty, start or end with whitespace, or contain a comma or anything but printable ASCII`;
-    const badService = (name: string) => `Service name ${quoted(name)} must not be empty, longer than ${MAX_SERVICE_NAME_LENGTH} characters, start or end with whitespace, or contain anything but printable ASCII`;
-    const quoted = (name: string) => JSON.stringify(name).replace(/[^\x20-\x7e]/g, (character) => `\\u${character.charCodeAt(0).toString(16).padStart(4, '0')}`);
+  describe.each([MIN_SUPPORTED_METADATA_VERSION, METADATA_VERSION])('provider and service names in a v%i listing', (version) => {
+    const price = { inputUsdPerMillion: 1, outputUsdPerMillion: 2 };
+    const errorsFor = (...listed: Partial<ProviderAnnouncement>[]) => validateMetadata(validMetadata({
+      version,
+      providers: listed.map((entry) => ({ provider: 'openai', services: ['model-a'], defaultPricing: price, maxConcurrency: 10, currentLoad: 0, ...entry })),
+    })).map((error) => `${error.field}: ${error.message}`);
+    const badNames = [' name', 'name ', '\tname', 'name\u00a0', 'na\nme', 'na\u0000me', 'na\u007fme', 'na\u200bme', 'n\u0430me', ' ', ''];
 
-    it('rejects provider names with outer whitespace, control characters or no text', () => {
-      for (const provider of [' openai', 'openai ', '\topenai', 'openai\u00a0', 'open\nai', ' ', '']) {
-        expect(errorsFor({ provider })).toEqual([`providers[0].provider: ${badProvider(provider)}`]);
+    it('rejects a provider name buyers cannot match', () => {
+      for (const provider of [...badNames, 'one,two']) {
+        expect(errorsFor({ provider })).toEqual([expect.stringContaining(`providers[0].provider: Provider name ${JSON.stringify(provider)} must not be empty`)]);
       }
     });
 
-    it('rejects provider names that differ only in letter case', () => {
+    it('rejects a service name buyers cannot match, listed or only described', () => {
+      for (const service of badNames) {
+        const error = expect.stringContaining(`providers[0].services: Service name ${JSON.stringify(service)} must not be empty`);
+        expect(errorsFor({ services: ['model-a', service] })).toEqual([error]);
+        expect(errorsFor({ servicePricing: { 'model-a': price, [service]: price } })).toEqual([error]);
+        expect(errorsFor({ services: [], serviceApiProtocols: { [service]: ['openai-chat-completions'] } })).toEqual([error]);
+      }
+    });
+
+    it('rejects provider names that differ only in letter case or outer whitespace', () => {
       expect(errorsFor({ provider: 'openai' }, { provider: 'OpenAI' }))
         .toEqual(['providers[1].provider: Provider name "OpenAI" differs from "openai" only in letter case or whitespace; use one exact spelling']);
+      expect(errorsFor({ provider: 'openai' }, { provider: ' openai ' }).join()).toContain('Provider name " openai " differs from "openai"');
     });
 
-    it('accepts a single capitalized provider name and upstreams that share one exact name', () => {
-      expect(errorsFor({ provider: 'OpenAI' })).toEqual([]);
+    it('accepts names buyers can match', () => {
+      for (const provider of ['OpenAI', 'my provider', 'caf\u00e9']) expect(errorsFor({ provider, services: [provider, 'vendor/model:free'] })).toEqual([]);
       expect(errorsFor({ provider: 'OpenAI' }, { provider: 'OpenAI' }, { provider: 'anthropic' })).toEqual([]);
-    });
-
-    it('rejects service names with outer whitespace, control characters or no text', () => {
-      for (const service of [' model-a', 'model-a ', 'model\u0000a', ' ', '']) {
-        expect(errorsFor({ provider: 'openai', services: [service] })).toEqual([`providers[0].services[0]: ${badService(service)}`]);
-      }
-    });
-
-    it('accepts service names that differ only in letter case, which are separate services', () => {
-      expect(errorsFor({ provider: 'openai', services: ['model-a', 'Model-A'] })).toEqual([]);
-    });
-
-    const serviceMaps: Partial<ProviderAnnouncement> = {
-      servicePricing: { 'model-a': { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } },
-      serviceCategories: { 'model-a': ['chat'] },
-      serviceApiProtocols: { 'model-a': ['openai-chat-completions'] },
-      serviceUnitBillingModels: { 'model-a': { 'openai-images': { version: 1, components: [{ unit: 'output_images', priceUsd: 0.04 }] } } },
-      serviceCapabilities: { 'model-a': { reasoning: true } },
-      serviceHealth: { 'model-a': { status: 'healthy' } },
-      servicePerformance: { 'model-a': { requests: 1, successRate: 1 } },
-    };
-
-    it.each(Object.entries(serviceMaps))('checks the service names of a provider without a service list in %s', (map, entries) => {
-      const announce = (service: string) => errorsFor({ provider: 'openai', services: [], [map]: { [service]: Object.values(entries)[0] } });
-      expect(announce('model-a')).toEqual([]);
-      for (const service of [' model-a', 'model-a ', 'model\u0000a', ' ', '']) {
-        expect(announce(service)).toEqual([`providers[0].${map}: ${badService(service)}`]);
-      }
-    });
-
-    it('checks the service names priced by a provider with a service list', () => {
-      const servicePricing = { 'model-a ': { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } };
-      expect(errorsFor({ provider: 'openai', servicePricing })).toEqual([`providers[0].servicePricing: ${badService('model-a ')}`]);
-    });
-
-    it('are no reason for a buyer to refuse a whole listing, in any metadata version', () => {
-      for (const version of [10, 12, METADATA_VERSION]) {
-        expect(validateMetadata(validMetadata({ version, ...listing({ provider: 'openai', services: ['café-model', 'model-a '] }, { provider: 'OpenAI' }) }))).toEqual([]);
-      }
-    });
-
-    it('rejects names with characters that may not show or cannot go in a response header', () => {
-      for (const provider of ['\u200B', '\u180E', 'openai\u200B', 'open\u00A0ai', 'open\u0430i', 'openai,other']) {
-        expect(errorsFor({ provider })).toEqual([`providers[0].provider: ${badProvider(provider)}`]);
-      }
-      for (const service of ['model-a\u200B', 'model-a\u00AD', 'model-a\u202E', 'model\u2028a', 'm'.repeat(MAX_SERVICE_NAME_LENGTH + 1)]) {
-        expect(errorsFor({ provider: 'openai', services: [service] })).toEqual([`providers[0].services[0]: ${badService(service)}`]);
-      }
-      expect(badService('model-a\u200B')).toContain('"model-a\\u200b"');
-      expect(errorsFor({ provider: 'openai', services: ['org/Model A, v1.5:free'] })).toEqual([]);
+      // Service names keep their letter case: these are two services.
+      expect(errorsFor({ services: ['model-a', 'Model-A'] })).toEqual([]);
     });
   });
 

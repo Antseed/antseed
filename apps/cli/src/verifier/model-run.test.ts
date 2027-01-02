@@ -660,15 +660,6 @@ test('target eligibility matches advertised spellings of the same model like buy
   assert.equal(classifyVerificationTarget(advertising('gpt-5.6'), 'gpt-5.6-sol', targetPolicy).eligible, false)
 })
 
-test('target eligibility reads prices from what discovery kept of a listing', () => {
-  const at = (usd: number) => ({ inputUsdPerMillion: usd, outputUsdPerMillion: usd })
-  const announced = (provider: string, usd: number) => ({ provider, services: ['gpt-5.6-sol'], defaultPricing: at(usd), maxConcurrency: 1, currentLoad: 0 })
-  const kept = announced('test', 1)
-  const base = peer()
-  const filtered = { ...base, providers: [], providerPricing: {}, announcements: [kept], metadata: { ...base.metadata!, providers: [announced('other ', 40), kept] } }
-  assert.equal(classifyVerificationTarget(filtered, 'gpt-5.6-sol', targetPolicy).eligible, true)
-})
-
 test('target eligibility prefers the exact advertised id over a canonical match', () => {
   const both = peer({
     providerPricing: { test: {

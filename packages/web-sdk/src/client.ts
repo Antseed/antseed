@@ -30,6 +30,7 @@ import {
 import {
   CONNECTION_CAPABILITY_SIGNED_SDP_V1,
   MessageType,
+  mergeProviderAnnouncements,
   toPeerId,
   type CloseChannelResultPayload,
   type PeerMetadata,
@@ -37,7 +38,6 @@ import {
   type SerializedHttpRequest,
   type SerializedHttpResponse,
 } from '@antseed/protocol';
-import { routableListing } from '@antseed/protocol/listing';
 import {
   SellerConnection,
   mergeSellerCapabilities,
@@ -795,8 +795,17 @@ function hasAnnouncedPrice(view: Partial<BuyerPeerView>): boolean {
 }
 
 export function sellerSummaryFromMetadata(metadata: PeerMetadata): SellerSummary {
-  // The signed document stays as it is; only names a buyer can match are routed to.
-  const { providers, firstProvider, matrices } = routableListing(metadata.providers);
+  const providers = metadata.providers.map((provider) => provider.provider);
+  const firstProvider = metadata.providers[0];
+  const {
+    providerPricing,
+    providerServiceCategories,
+    providerServiceApiProtocols,
+    providerServiceUnitBillingModels,
+    providerServiceCapabilities,
+    providerServiceHealth,
+    providerServicePerformance,
+  } = mergeProviderAnnouncements(metadata.providers);
 
   return {
     peerId: toPeerId(metadata.peerId.toLowerCase()),
@@ -806,7 +815,15 @@ export function sellerSummaryFromMetadata(metadata: PeerMetadata): SellerSummary
     metadata,
     providers,
     ...(metadata.capabilities?.length ? { capabilities: [...metadata.capabilities] } : {}),
-    ...matrices,
+    ...(Object.keys(providerPricing).length ? { providerPricing } : {}),
+    ...(Object.keys(providerServiceCategories).length ? { providerServiceCategories } : {}),
+    ...(Object.keys(providerServiceApiProtocols).length ? { providerServiceApiProtocols } : {}),
+    ...(Object.keys(providerServiceUnitBillingModels).length
+      ? { providerServiceUnitBillingModels }
+      : {}),
+    ...(Object.keys(providerServiceCapabilities).length ? { providerServiceCapabilities } : {}),
+    ...(Object.keys(providerServiceHealth).length ? { providerServiceHealth } : {}),
+    ...(Object.keys(providerServicePerformance).length ? { providerServicePerformance } : {}),
     defaultInputUsdPerMillion: firstProvider?.defaultPricing.inputUsdPerMillion,
     defaultOutputUsdPerMillion: firstProvider?.defaultPricing.outputUsdPerMillion,
     defaultCachedInputUsdPerMillion: firstProvider?.defaultPricing.cachedInputUsdPerMillion,

@@ -5,11 +5,8 @@ import { capabilityTopic, sellerTopics, topicToInfoHash } from "./dht-node.js";
 import type { PeerOffering } from "../types/capability.js";
 import type { DomainVerificationClaim, DomainVerificationMethod, GithubVerificationClaim, PeerMetadata, PeerVerifications, ProviderAnnouncement, ServiceCapabilities, ServiceHealth, ServicePerformance } from "./peer-metadata.js";
 import type { ProviderPricingMatrixEntry } from "@antseed/protocol/peer-pricing";
-import { routingOffers, type RoutingProtocol } from "@antseed/protocol/routing";
 import { METADATA_VERSION } from "./peer-metadata.js";
-import { announcedNameErrors, announcedNameProblem, providerNameProblems, MAX_PEER_CAPABILITIES } from "./metadata-validator.js";
-import { keepServices } from "@antseed/protocol/listing";
-import { billableServices, describeProvider } from "./provider-announcement.js";
+import { MAX_PEER_CAPABILITIES } from "./metadata-validator.js";
 import {
   MAX_DOMAIN_LENGTH,
   MAX_DOMAIN_VERIFICATION_CLAIMS,
@@ -20,8 +17,10 @@ import {
 } from "./metadata-validator.js";
 
 import type { ServiceApiProtocol } from "../types/service-api.js";
+import { isKnownServiceApiProtocol } from "../types/service-api.js";
 import type { ServiceUnitBillingModelsV1 } from "../types/billing.js";
 import { encodeMetadataForSigning, getMetadataCodec, negotiateMetadataVersion, SERVED_METADATA_VERSIONS } from "./metadata-codec.js";
+import { serviceMap } from "./metadata/wire.js";
 import { getAddress } from "ethers";
 import { debugWarn } from "../utils/debug.js";
 import { bytesToHex } from "../utils/hex.js";
@@ -64,12 +63,6 @@ export interface AnnouncerConfig {
     maxConcurrency: number;
     /** Runtime availability predicate. Unavailable providers are omitted. */
     isAvailable?: () => boolean;
-    /** Why the seller may not announce this provider now: it is left out, and `onNamesDropped` is told. */
-    problems?: readonly string[];
-    /** Whether the seller answers requests for this routing service now. Absent: as its listing says. */
-    offersRouting?: (service: string, protocol: RoutingProtocol) => boolean;
-    /** Told the services buyers bill at this provider by name, each time a listing that holds it is served. */
-    onListed?: (services: Iterable<string>) => void;
     /** Per-instance pricing. Takes precedence over the shared pricing Map. */
     pricing?: ProviderPricingMatrixEntry;
   }>;
@@ -90,8 +83,6 @@ export interface AnnouncerConfig {
   publicSignalingPort?: number;
   /** Extra peer capability strings to advertise (merged with the built-in set). */
   capabilities?: string[];
-  /** Told why providers or services were left out of the listing, when that changes. */
-  onNamesDropped?: (message: string) => void;
   /** Optional health monitor — if supplied, announce outcomes are recorded. */
   healthMonitor?: DHTHealthMonitor;
   /**
@@ -135,13 +126,6 @@ export function withOptionalPeerCapabilities(capabilities: string[], relaysSweep
   return capabilities;
 }
 
-/** One snapshot of the listing: its order, a signed document per metadata version, and the providers it was read from. */
-interface SignedSnapshot {
-  seq: number;
-  signed: Map<number, PeerMetadata>;
-  sources: AnnouncerConfig["providers"];
-}
-
 export class PeerAnnouncer {
   private readonly config: AnnouncerConfig;
   private intervalHandle: ReturnType<typeof setInterval> | null = null;
@@ -155,7 +139,6 @@ export class PeerAnnouncer {
   /** Order in which snapshots were taken, and the one served. */
   private _snapshotSeq = 0;
   private _storedSeq = 0;
-  private _droppedNames = "";
 
   constructor(config: AnnouncerConfig) {
     this.config = config;
@@ -182,16 +165,11 @@ export class PeerAnnouncer {
   }
 
   /** Serve `signed` unless a newer snapshot is already served: an older build never replaces it. */
-  private _storeSigned({ seq, signed, sources }: SignedSnapshot): void {
+  private _storeSigned({ seq, signed }: { seq: number; signed: Map<number, PeerMetadata> }): void {
     if (seq < this._storedSeq) return;
     this._storedSeq = seq;
     this._signedByVersion = signed;
     this._latestMetadata = signed.get(Math.max(...signed.keys())) ?? null;
-    const billable = billableServices(signed.values());
-    for (const { provider, onListed } of sources) {
-      const services = billable.get(provider);
-      if (services) onListed?.(services);
-    }
   }
 
   startPeriodicAnnounce(): void {
@@ -353,45 +331,54 @@ export class PeerAnnouncer {
    * the snapshot after them, with nothing awaited in between: providers that
    * change while the reads are pending (a pool's first worker joins) are in it.
    */
-  private async _buildSignedMetadata(includeOnChainReputation = true): Promise<SignedSnapshot> {
+  private async _buildSignedMetadata(includeOnChainReputation = true): Promise<{ seq: number; signed: Map<number, PeerMetadata> }> {
     const reputation = includeOnChainReputation ? await this._onChainReputation() : null;
     const seq = ++this._snapshotSeq;
-    // What a provider offers can change while it runs: a bad name costs that service its place, not every provider the refresh.
-    const dropped = new Set<string>();
-    const described = this.config.providers
-      .filter((source) => source.isAvailable?.() !== false)
-      .map((source) => ({
-        source,
-        announcement: describeProvider(source, source.pricing ?? this.config.pricing.get(source.provider), this.loadMap.get(source.provider) ?? 0),
-      }));
-    const refused = routingOffers(described.map(({ source, announcement }) => ({ ...announcement, source, announcement })))
-      .filter(({ provider: { source }, serviceId, protocol, addressable }) => !addressable || source.offersRouting?.(serviceId, protocol) === false);
-    for (const { protocol } of refused) {
-      dropped.add(`${protocol} requests are refused: a seller can offer one such service, the one it started with at the same price; they resume once that is so again, or after a restart`);
-    }
-    const nameProblems = providerNameProblems(described.map(({ source }) => source.provider));
-    const named = described.filter(({ source }, i) => {
-      const problems = [...(source.problems ?? []), ...nameProblems[i]!];
-      for (const problem of problems) dropped.add(problem);
-      return problems.length === 0;
-    });
-    const providers: ProviderAnnouncement[] = named.flatMap(({ announcement }) => keepServices(announcement, (service) => {
-      const problem = announcedNameProblem("Service", service);
-      if (problem) dropped.add(`${announcement.provider}: ${problem}`);
-      return !problem && !refused.some((offer) => offer.provider.announcement === announcement && offer.serviceId === service);
-    }) ?? []);
-
-    const droppedNames = [...dropped].join("; ");
-    const changed = droppedNames !== this._droppedNames;
-    this._droppedNames = droppedNames;
-    if (droppedNames && changed) {
-      try {
-        this.config.onNamesDropped?.(droppedNames);
-      } catch (err) {
-        // A listener's own error must not keep the listing from being refreshed.
-        debugWarn(`[Announcer] The listener for dropped names threw: ${err instanceof Error ? err.message : String(err)}`);
-      }
-    }
+    const providers: ProviderAnnouncement[] = this.config.providers
+      .filter((provider) => provider.isAvailable?.() !== false)
+      .map((p) => {
+        const pricing = p.pricing ?? this.config.pricing.get(p.provider) ?? {
+          defaults: {
+            inputUsdPerMillion: 0,
+            outputUsdPerMillion: 0,
+          },
+        };
+        const providerAnnouncement: ProviderAnnouncement = {
+          provider: p.provider,
+          services: p.services,
+          defaultPricing: pricing.defaults,
+          maxConcurrency: p.maxConcurrency,
+          currentLoad: this.loadMap.get(p.provider) ?? 0,
+        };
+        if (pricing.services) {
+          providerAnnouncement.servicePricing = pricing.services;
+        }
+        const normalizedServiceCategories = this._normalizeServiceCategories(p.serviceCategories, p.services);
+        if (normalizedServiceCategories) {
+          providerAnnouncement.serviceCategories = normalizedServiceCategories;
+        }
+        const normalizedServiceApiProtocols = this._normalizeServiceApiProtocols(p.serviceApiProtocols, p.services);
+        if (normalizedServiceApiProtocols) {
+          providerAnnouncement.serviceApiProtocols = normalizedServiceApiProtocols;
+        }
+        const normalizedServiceUnitBillingModels = this._normalizeServiceUnitBillingModels(p.serviceUnitBillingModels, p.services);
+        if (normalizedServiceUnitBillingModels) {
+          providerAnnouncement.serviceUnitBillingModels = normalizedServiceUnitBillingModels;
+        }
+        const normalizedServiceCapabilities = this._normalizeServiceCapabilities(p.serviceCapabilities, p.services);
+        if (normalizedServiceCapabilities) {
+          providerAnnouncement.serviceCapabilities = normalizedServiceCapabilities;
+        }
+        const normalizedServiceHealth = this._normalizeServiceMeasurements(p.serviceHealth?.(), p.services);
+        if (normalizedServiceHealth) {
+          providerAnnouncement.serviceHealth = normalizedServiceHealth;
+        }
+        const normalizedServicePerformance = this._normalizeServiceMeasurements(p.servicePerformance?.(), p.services);
+        if (normalizedServicePerformance) {
+          providerAnnouncement.servicePerformance = normalizedServicePerformance;
+        }
+        return providerAnnouncement;
+      });
 
     const capabilities = builtinPeerCapabilities(this.config.relaysSweeps === true);
     if (this.config.capabilities && this.config.capabilities.length > 0) {
@@ -442,7 +429,7 @@ export class PeerAnnouncer {
     }
     if (signed.size === 0) throw new Error(`Invalid metadata snapshot: ${failures.join("; ")}`);
     if (failures.length > 0) debugWarn(`[Announcer] Metadata version not served: ${failures.join("; ")}`);
-    return { seq, signed, sources: named.map(({ source }) => source) };
+    return { seq, signed };
   }
 
   private _signAndValidateMetadata(metadata: PeerMetadata): PeerMetadata {
@@ -452,7 +439,7 @@ export class PeerAnnouncer {
       ...metadata,
       signature: bytesToHex(signature),
     };
-    const errors = [...validateMetadata(signedMetadata), ...announcedNameErrors(signedMetadata.providers)];
+    const errors = validateMetadata(signedMetadata);
     if (errors.length > 0) {
       throw new Error(`Invalid metadata snapshot: ${errors.map((error) => `${error.field}: ${error.message}`).join("; ")}`);
     }
@@ -514,5 +501,133 @@ export class PeerAnnouncer {
       debugWarn(`[Announcer] Announce failed for ${topic}: ${err instanceof Error ? err.message : err}`);
       return false;
     }
+  }
+
+  /** Copies of the live per-service measurements (health, performance) for services the provider lists. */
+  private _normalizeServiceMeasurements<T extends object>(
+    measurements: Record<string, T> | undefined,
+    supportedServices: string[],
+  ): Record<string, T> | undefined {
+    if (!measurements) return undefined;
+    const hasWildcardServices = supportedServices.length === 0;
+    const supportedServiceSet = new Set(supportedServices);
+    const normalized: Record<string, T> = serviceMap();
+    for (const [service, measurement] of Object.entries(measurements)) {
+      if (!hasWildcardServices && !supportedServiceSet.has(service)) continue;
+      normalized[service] = { ...measurement };
+    }
+    return Object.keys(normalized).length > 0 ? normalized : undefined;
+  }
+
+  private _normalizeServiceCategories(
+    serviceCategories: Record<string, string[]> | undefined,
+    supportedServices: string[],
+  ): Record<string, string[]> | undefined {
+    if (!serviceCategories) {
+      return undefined;
+    }
+
+    const hasWildcardServices = supportedServices.length === 0;
+    const supportedServiceSet = new Set(supportedServices);
+    const normalized: Record<string, string[]> = serviceMap();
+    for (const [service, categories] of Object.entries(serviceCategories)) {
+      if (!hasWildcardServices && !supportedServiceSet.has(service)) {
+        continue;
+      }
+      const deduped = Array.from(
+        new Set(
+          categories
+            .map((category) => category.trim().toLowerCase())
+            .filter((category) => category.length > 0),
+        ),
+      );
+      if (deduped.length === 0) {
+        continue;
+      }
+      normalized[service] = deduped;
+    }
+
+    return Object.keys(normalized).length > 0 ? normalized : undefined;
+  }
+
+  private _normalizeServiceApiProtocols(
+    serviceApiProtocols: Record<string, ServiceApiProtocol[]> | undefined,
+    supportedServices: string[],
+  ): Record<string, ServiceApiProtocol[]> | undefined {
+    if (!serviceApiProtocols) {
+      return undefined;
+    }
+
+    const hasWildcardServices = supportedServices.length === 0;
+    const supportedServiceSet = new Set(supportedServices);
+    const normalized: Record<string, ServiceApiProtocol[]> = serviceMap();
+    for (const [service, protocols] of Object.entries(serviceApiProtocols)) {
+      if (!hasWildcardServices && !supportedServiceSet.has(service)) {
+        continue;
+      }
+      const deduped = Array.from(
+        new Set(
+          protocols
+            .map((protocol) => protocol.trim().toLowerCase())
+            .filter((protocol): protocol is ServiceApiProtocol => isKnownServiceApiProtocol(protocol)),
+        ),
+      );
+      if (deduped.length === 0) {
+        continue;
+      }
+      normalized[service] = deduped;
+    }
+
+    return Object.keys(normalized).length > 0 ? normalized : undefined;
+  }
+
+  private _normalizeServiceUnitBillingModels(
+    serviceUnitBillingModels: ServiceUnitBillingModelsV1 | undefined,
+    supportedServices: string[],
+  ): ServiceUnitBillingModelsV1 | undefined {
+    if (!serviceUnitBillingModels) {
+      return undefined;
+    }
+
+    const hasWildcardServices = supportedServices.length === 0;
+    const supportedServiceSet = new Set(supportedServices);
+    const normalized: ServiceUnitBillingModelsV1 = serviceMap();
+    for (const [service, protocolModels] of Object.entries(serviceUnitBillingModels)) {
+      if (!hasWildcardServices && !supportedServiceSet.has(service)) {
+        continue;
+      }
+      const entries = Object.entries(protocolModels)
+        .filter(([protocol, model]) => isKnownServiceApiProtocol(protocol) && model?.version === 1 && Array.isArray(model.components));
+      if (entries.length === 0) {
+        continue;
+      }
+      normalized[service] = Object.fromEntries(entries) as ServiceUnitBillingModelsV1[string];
+    }
+
+    return Object.keys(normalized).length > 0 ? normalized : undefined;
+  }
+
+  private _normalizeServiceCapabilities(
+    serviceCapabilities: Record<string, ServiceCapabilities> | undefined,
+    supportedServices: string[],
+  ): Record<string, ServiceCapabilities> | undefined {
+    if (!serviceCapabilities) {
+      return undefined;
+    }
+
+    const hasWildcardServices = supportedServices.length === 0;
+    const supportedServiceSet = new Set(supportedServices);
+    const normalized: Record<string, ServiceCapabilities> = serviceMap();
+    for (const [service, caps] of Object.entries(serviceCapabilities)) {
+      if (!hasWildcardServices && !supportedServiceSet.has(service)) {
+        continue;
+      }
+      if (!caps || typeof caps !== "object" || Object.keys(caps).length === 0) {
+        continue;
+      }
+      normalized[service] = caps;
+    }
+
+    return Object.keys(normalized).length > 0 ? normalized : undefined;
   }
 }

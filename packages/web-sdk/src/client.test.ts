@@ -495,28 +495,6 @@ describe('connect by seller ID', () => {
     await client.close();
   });
 
-  it('sends no ranking request to a seller that lists two services it could mean, and routes to neither', async () => {
-    const at = (priceUsd: number) => ({
-      provider: 'alpha', services: ['route'], defaultPricing: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 }, maxConcurrency: 1, currentLoad: 0,
-      serviceApiProtocols: { route: ['irp-suggest' as const] },
-      serviceUnitBillingModels: { route: { 'irp-suggest': { version: 1 as const, components: [{ unit: 'completed_requests' as const, priceUsd }] } } },
-    });
-    const list = JSON.parse(await relayList().text());
-    list.peers[0].providers = [at(0.001), at(0.02)];
-    vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(JSON.stringify(list), { status: 200 }));
-    const { connection } = mockConnection(true);
-    vi.spyOn(SellerConnection, 'connect').mockResolvedValue(connection);
-    const send = vi.spyOn(connection, 'send');
-    const client = ephemeralClient();
-    const session = await client.connect(listedPeerId);
-    expect(session.peer.providers).toEqual([]);
-    expect(session.peer.metadata!.providers).toHaveLength(2);
-    send.mockClear();
-    await expect(session.request({ path: '/v1/routing/rank', body: '{}' })).rejects.toThrow('exactly one service');
-    expect(send).not.toHaveBeenCalled();
-    await client.close();
-  });
-
   it('uses the list sellers() returned, and the caller\'s pricing without reading the list', async () => {
     const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => relayList());
     vi.spyOn(SellerConnection, 'connect').mockImplementation(async () => mockConnection(true).connection);
@@ -715,25 +693,6 @@ describe('sellerSummaryFromMetadata', () => {
       seller.providerServiceApiProtocols?.openai?.services['test-model'],
     ).toEqual(['openai-chat-completions']);
     expect(seller.metadata).toBe(metadata);
-  });
-
-  it('leaves out names a buyer cannot match, and keeps the signed document as it was', () => {
-    const provider = (name: string, services: string[], price: number) => ({
-      provider: name, services, defaultPricing: { inputUsdPerMillion: price, outputUsdPerMillion: price }, maxConcurrency: 1, currentLoad: 0,
-    });
-    const metadata: PeerMetadata = {
-      peerId: '55'.repeat(20) as PeerMetadata['peerId'], version: 12, region: 'global', timestamp: Date.now(), signature: '0xsig',
-      providers: [provider('openai', ['model-a'], 1), provider('OpenAI', ['model-a'], 50), provider('other', ['model-b', 'model-c '], 3)],
-    };
-    const signed = structuredClone(metadata);
-    const seller = sellerSummaryFromMetadata(metadata);
-    expect(seller.providers).toEqual(['other']);
-    expect(Object.keys(seller.providerPricing!)).toEqual(['other']);
-    expect(Object.keys(seller.providerPricing!.other!.services!)).toEqual(['model-b']);
-    expect([seller.defaultInputUsdPerMillion, seller.defaultOutputUsdPerMillion]).toEqual([3, 3]);
-    expect(seller.metadata).toBe(metadata);
-    expect(metadata).toEqual(signed);
-    expect(sellerSummaryFromMetadata({ ...metadata, providers: metadata.providers.slice(0, 2) })).toMatchObject({ providers: [], defaultInputUsdPerMillion: undefined });
   });
 
   it('takes a service pricing from the healthy upstream among those sharing a provider name', () => {

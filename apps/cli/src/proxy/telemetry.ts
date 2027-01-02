@@ -81,13 +81,13 @@ function setPricingHeaders(headers: Record<string, string>, pricing: ResolvedPri
  */
 function setUnitPricedHeader(headers: Record<string, string>, peer: PeerInfo, provider: string, service: string | null): void {
   if (!service) return
-  const models = peer.providerServiceUnitBillingModels?.[provider]?.services?.[service]
+  const models = peer.providerServiceUnitBillingModels?.[announcedProvider(peer, provider)]?.services?.[service]
   const priced = Object.values(models ?? {}).some((model) => (model?.components ?? []).some((component) => component.priceUsd > 0))
   headers['x-antseed-unit-priced'] = priced ? '1' : '0'
 }
 
 function resolvePeerPricing(peer: PeerInfo, provider: string, service: string | null): ResolvedPricing {
-  const providerPricing = peer.providerPricing?.[provider]
+  const providerPricing = peer.providerPricing?.[announcedProvider(peer, provider)]
   if (providerPricing) {
     const servicePricing = service ? providerPricing.services?.[service] : undefined
     if (servicePricing) {
@@ -122,7 +122,7 @@ export function computeResponseTelemetry(
 ): ResponseTelemetry {
   const provider = pickProviderForPeer(selectedPeer, request)
   const service = extractRequestedService(request)
-  const pricing = resolvePeerPricing(selectedPeer, announcedProvider(selectedPeer, provider), service)
+  const pricing = resolvePeerPricing(selectedPeer, provider, service)
   // The seller bills the same figure from the same bytes.
   const { usage: billed, estimated } = usageForBilling(request.body, response)
   const totalTokens = billed.inputTokens + billed.outputTokens
@@ -188,16 +188,6 @@ export function withoutRouterHeaders(headers: Record<string, string>): Record<st
     isExposedResponseHeader(name) && !BUYER_ROUTING_HEADERS.has(name.toLowerCase())))
 }
 
-/**
- * `headers` as Node accepts them: `writeHead` throws on any other character, which would fail an
- * answer the buyer has paid for over a name or header its seller chose.
- */
-function sendableHeaders(headers: Record<string, string>): Record<string, string> {
-  return Object.fromEntries(Object.entries(headers)
-    .filter(([name]) => /^[\w!#$%&'*+.^`|~-]+$/.test(name))
-    .map(([name, value]) => [name, value.replace(/[^\t\x20-\x7e\x80-\xff]/g, '?')]))
-}
-
 export function attachAntseedTelemetryHeaders(
   upstreamHeaders: Record<string, string>,
   selectedPeer: PeerInfo,
@@ -217,7 +207,7 @@ export function attachAntseedTelemetryHeaders(
     headers['x-antseed-service'] = telemetry.pricing.service
   }
   setPricingHeaders(headers, telemetry.pricing)
-  setUnitPricedHeader(headers, selectedPeer, announcedProvider(selectedPeer, telemetry.pricing.provider), telemetry.pricing.service)
+  setUnitPricedHeader(headers, selectedPeer, telemetry.pricing.provider, telemetry.pricing.service)
   headers['x-antseed-token-source'] = telemetry.usage.source
   headers['x-antseed-input-tokens'] = String(telemetry.usage.inputTokens)
   headers['x-antseed-cached-input-tokens'] = String(telemetry.usage.cachedInputTokens)
@@ -226,7 +216,7 @@ export function attachAntseedTelemetryHeaders(
   if (telemetry.estimatedCostUsd !== null && Number.isFinite(telemetry.estimatedCostUsd)) {
     headers['x-antseed-estimated-cost-usd'] = telemetry.estimatedCostUsd.toFixed(6)
   }
-  return sendableHeaders(headers)
+  return headers
 }
 
 /**
@@ -245,8 +235,8 @@ export function attachStreamingAntseedHeaders(
   setPeerIdentityHeaders(headers, selectedPeer)
   const service = extractRequestedService(request)
   if (service) headers['x-antseed-service'] = service
-  const provider = announcedProvider(selectedPeer, pickProviderForPeer(selectedPeer, request))
+  const provider = pickProviderForPeer(selectedPeer, request)
   setPricingHeaders(headers, resolvePeerPricing(selectedPeer, provider, service))
   setUnitPricedHeader(headers, selectedPeer, provider, service)
-  return sendableHeaders(headers)
+  return headers
 }

@@ -56,13 +56,9 @@ the wire format stays compatible. Seller identity stays on the buyer.
 A routing seller advertises a service with API protocol `irp-suggest` and a
 completed-request unit billing model. IRP paths name no service, so a seller
 offers **at most one** `irp-suggest` service and the request path alone says
-what is being bought: the node refuses to start with two, and buyers send no
-request to a peer whose signed listing has two, or none in a service list. The
-service and its price are fixed when the seller starts. If either changes, a second
-one is added, or the listing has to leave its provider out while it runs, the seller
-leaves routing out of its listing and refuses these requests, since a buyer could
-still price them by the earlier listing. They resume once the original service and
-price are back, or after a restart with the new ones. Run a second seller node to offer another IRP router.
+what is being bought: the node refuses to start with two, and buyers do not
+select a peer that advertises two. Run a second seller node to offer another
+IRP router.
 
 ## Endpoints
 

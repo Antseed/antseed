@@ -95,7 +95,6 @@ export {
   findRoutingService,
   listRoutingServices,
   routingProtocolForPath,
-  routingOffers,
   routingProtocolOf,
   routingRequestOf,
   routingWireProtocol,
@@ -137,8 +136,6 @@ export type { FreeTierLimit, FreeTierLimitStakeTier } from '@antseed/buyer-core'
 export { reconcileStoredChannels, type ChannelReconcileResult, type LivePaymentSessions } from '@antseed/buyer-core';
 // The verifier's output-token checks read a seller's signed answer exactly as the buyer bills it.
 export { isRequestFreeByPrice, isRouteFreeByPrice, usageForBilling } from '@antseed/buyer-core';
-// A router's price cap judges the price the buyer pays.
-export { requestSentBilling, requestSentPricing } from '@antseed/buyer-core';
 
 // Submodule re-exports (commonly used)
 export {
@@ -168,7 +165,6 @@ export {
 } from './p2p/identity-envelope.js';
 export { DHTNode, DEFAULT_DHT_CONFIG } from './discovery/dht-node.js';
 export { MAX_SERVICES_PER_PROVIDER, MAX_SERVICE_NAME_LENGTH } from './discovery/metadata-validator.js';
-export { routableSavedPeer } from './discovery/provider-announcement.js';
 export { OFFICIAL_BOOTSTRAP_NODES, PUBLIC_FALLBACK_BOOTSTRAP_NODES, mergeBootstrapNodes, toBootstrapConfig } from './discovery/bootstrap.js';
 export {
   WELL_KNOWN_SERVICE_CATEGORIES,
@@ -499,7 +495,6 @@ export {
   createStreamingAdapter,
   errorEventStreamAsJson,
   inferProviderDefaultServiceApiProtocols,
-  nativeVideoRoute,
   renderRequestBodyAsOpenAIChat,
   selectTargetProtocolForRequest,
   transformRequest,

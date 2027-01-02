@@ -1,6 +1,6 @@
 import { createHmac } from "node:crypto";
 import { inferProviderDefaultServiceApiProtocols } from "@antseed/api-adapter";
-import { serviceApiProtocolsOf, type ServiceApiProtocol } from "../types/service-api.js";
+import type { ServiceApiProtocol } from "../types/service-api.js";
 import type { ServiceUnitBillingModelsV1 } from "../types/billing.js";
 
 /**
@@ -40,8 +40,8 @@ export function serviceProtocolsOf(
   service: string,
   nameDefaults: readonly ServiceApiProtocol[] = inferProviderDefaultServiceApiProtocols(provider.name),
 ): readonly ServiceApiProtocol[] {
-  const declared = serviceApiProtocolsOf(provider.serviceApiProtocols, service);
-  if (declared?.length) return declared as ServiceApiProtocol[];
+  const declared = provider.serviceApiProtocols?.[service];
+  if (declared?.length) return declared;
   const billed = Object.keys(provider.serviceUnitBillingModels?.[service] ?? {}) as ServiceApiProtocol[];
   return billed.length > 0 ? billed : nameDefaults;
 }

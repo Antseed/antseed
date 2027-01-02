@@ -84,11 +84,9 @@ its pool. Without a named provider, the provider the buyer routes it to
 decides, and a model no provider offers is encrypted. The assignment request
 names the pool the request is for, and buyers cache one assignment per
 seller, provider and service. One case only the seller can see remains: if a
-seller restarts without a model on an ordinary provider while the buyer's
+seller stops offering a model on an ordinary provider while the buyer's
 metadata still lists it there, the seller could route that plaintext request
-to its pool (which refuses it with `428`, after the seller has seen it). While
-it runs, it refuses a request for a model the named provider no longer offers.
-Before its first request for a pool service, the buyer
+to its pool (which refuses it with `428`, after the seller has seen it). Before its first request for a pool service, the buyer
 asks the pool for its top-ranked workers:
 
 ```

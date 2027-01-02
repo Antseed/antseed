@@ -85,7 +85,7 @@ export function findMissingRequiredParameters(
   return requiredParameters.filter((parameter) => !supported.has(parameter.toLowerCase()))
 }
 
-/** The peer's own spelling of a provider name given in any letter case, which keys its prices, protocols and health. */
+/** The peer's own spelling of a provider name given in any letter case: the key of its prices, protocols and health. */
 export function announcedProvider(peer: PeerInfo, provider: string): string {
   return peer.providers.find((name) => name.toLowerCase() === provider.toLowerCase()) ?? provider
 }
@@ -244,7 +244,7 @@ export function findExactAdvertisedServiceOffer(
     only: (offerProvider, advertisedService) => offerProvider.toLowerCase() === wantedProvider
       && advertisedService.trim().toLowerCase() === wantedService,
   })
-  return offers.find((offer) => offer.serviceId === serviceId) ?? offers[0] ?? null
+  return offers[0] ?? null
 }
 
 /**

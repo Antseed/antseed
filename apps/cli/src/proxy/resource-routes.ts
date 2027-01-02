@@ -9,8 +9,6 @@ export interface ResourceRoute {
   sellerPeerId: string
   provider: string
   service: string
-  /** What the job costs, in USDC base units. Unknown for one accepted by an older release. */
-  priceUsdc?: string
   createdAt: number
 }
 

@@ -25,8 +25,6 @@ export type NetworkServiceCatalogPeer = {
   capabilities?: string[];
   displayName?: string;
   providers?: string[];
-  /** See `PeerInfo.namesUnchecked`. */
-  namesUnchecked?: boolean;
   services?: string[];
   reputationScore?: number;
   onChainReputationScore?: number | null;
@@ -120,8 +118,7 @@ const VALID_PROTOCOLS = new Set<string>([
   ...AUDIO_SPEECH_PROTOCOLS,
 ]);
 
-export function inferServiceProtocol(announcedProvider: string): Exclude<CatalogServiceProtocol, 'openai-images'> | null {
-  const provider = announcedProvider.toLowerCase();
+export function inferServiceProtocol(provider: string): Exclude<CatalogServiceProtocol, 'openai-images'> | null {
   if (provider === 'openai-responses') return 'openai-responses';
   if (provider === 'openai' || provider === 'openrouter' || provider === 'local-llm') {
     return 'openai-chat-completions';
@@ -224,7 +221,7 @@ function computeAnnouncedServicesByProvider(peer: NetworkServiceCatalogPeer): Ma
     for (const provider of peer.providers) {
       if (provider.trim()) byProvider.set(provider, new Set(serviceIds));
     }
-  } else if (byProvider.size === 0 && !peer.namesUnchecked && peer.providers?.length) {
+  } else if (byProvider.size === 0 && peer.providers?.length) {
     for (const provider of peer.providers) byProvider.set(provider, new Set([provider]));
   }
   return byProvider;

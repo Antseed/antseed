@@ -3,8 +3,7 @@ import { runMigrations } from '../storage/migrate.js';
 import { meteringMigrations } from '../storage/migrations/metering/index.js';
 import type { UnitBillingUsageReportV1 } from '../types/billing.js';
 
-/** How long a seller remembers an accepted video job. */
-export const RETENTION_MS = 30 * 24 * 60 * 60_000;
+const RETENTION_MS = 30 * 24 * 60 * 60_000;
 
 /** Price of an accepted video job, charged once when the buyer downloads it. */
 export interface PendingResourceCharge {
@@ -39,27 +38,24 @@ export class ResourceOwnershipStore {
     return row?.buyer_peer_id ?? null;
   }
 
-  /** Save the owner of an accepted job, and its charge. Returns false, saving nothing, when the job already has an owner. */
   recordAcceptedCreate(
     protocol: string,
     resourceId: string,
     buyerPeerId: string,
     charge?: PendingResourceCharge,
-  ): boolean {
+  ): void {
     const createdAt = this._now();
-    return this._db.transaction(() => {
-      const owner = this._db.prepare(`
-        INSERT INTO resource_owners (protocol, resource_id, buyer_peer_id, created_at)
-        VALUES (?, ?, ?, ?) ON CONFLICT(protocol, resource_id) DO NOTHING
-      `).run(protocol, resourceId, buyerPeerId, createdAt);
-      if (owner.changes === 0) return false;
+    this._db.transaction(() => {
       if (charge) {
         this._db.prepare(`
           INSERT INTO resource_charges (protocol, resource_id, buyer_peer_id, channel_id, service, amount, billing_usage_json, duration_seconds, charged_at, created_at)
           VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?) ON CONFLICT(protocol, resource_id) DO NOTHING
         `).run(protocol, resourceId, buyerPeerId, charge.channelId, charge.service, charge.amount.toString(), JSON.stringify(charge.billingUsage), charge.durationSeconds ?? null, createdAt);
       }
-      return true;
+      this._db.prepare(`
+        INSERT INTO resource_owners (protocol, resource_id, buyer_peer_id, created_at)
+        VALUES (?, ?, ?, ?) ON CONFLICT(protocol, resource_id) DO NOTHING
+      `).run(protocol, resourceId, buyerPeerId, createdAt);
     })();
   }
 

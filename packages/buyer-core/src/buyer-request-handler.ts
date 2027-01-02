@@ -28,8 +28,7 @@ import { BoundedChunkBuffer } from './stream-buffer.js';
 import { encodeHttpRequest, encodeHttpResponse } from '@antseed/protocol/request-codec';
 import { isFreeUnitBillingModel } from '@antseed/protocol/billing';
 import { isServiceHealthFailing, providerServiceHealthFor } from '@antseed/protocol/peer-metadata';
-import { routingOffers, routingProtocolForPath, routingRequestOf, routingWireProtocol } from '@antseed/protocol/routing';
-import { withListedProviderNames } from '@antseed/protocol/listing';
+import { findRoutingService, routingProtocolForPath, routingWireProtocol } from '@antseed/protocol/routing';
 import { isUnitBilledProtocol } from './unit-billing.js';
 import { isNativeVideoProtocol, type ServiceApiProtocol } from '@antseed/protocol/service-api';
 import {
@@ -229,7 +228,6 @@ export class BuyerRequestHandler {
     callbacks?: RequestStreamCallbacks,
     options?: RequestExecutionOptions,
   ): Promise<SerializedHttpResponse> {
-    peer = withListedProviderNames(peer);
     if (!req.requestId || typeof req.requestId !== "string") {
       throw buyerFault("requestId must be a non-empty string", 'invalid-request');
     }
@@ -286,7 +284,7 @@ export class BuyerRequestHandler {
     const { requestedService, routedService, billingRoute, videoRoute, freeByPrice } = resolveRequestBilling(peer, req, options?.controlPlane === true);
     // The announced price the request is sent for, kept until it ends: what its answer is priced by,
     // whatever happens to its billing entry or the session meanwhile.
-    const sentPricing = sentTokenPricing(peer, req, routedService, billingRoute)?.tokenPricing ?? null;
+    const sentPricing = sentTokenPricing(peer, req, routedService, billingRoute);
     // Set when a video create is priced; reported on its accepted response so the caller can reserve it until delivery.
     let videoPriceUsdc: bigint | undefined;
     // The first frame's body of an error the seller streamed: the response keeps only the chunks after
@@ -307,9 +305,8 @@ export class BuyerRequestHandler {
     const explicitProvider = extractRequestedProvider(req);
     // Name the provider the request is billed under, so the seller serves it
     // through the same upstream instead of choosing one by itself. This also
-    // replaces a provider the peer does not announce (see selectProviderForService). A video retrieve keeps
-    // the one it names: its job is in that provider's account, also when the seller lists it no more.
-    if (billingRoute && explicitProvider !== billingRoute.provider.toLowerCase() && !(videoRoute?.action === 'retrieve' && explicitProvider)) {
+    // replaces a provider the peer does not announce (see selectProviderForService).
+    if (billingRoute && extractRequestedProvider(req) !== billingRoute.provider.toLowerCase()) {
       const headers = Object.fromEntries(Object.entries(req.headers).filter(([name]) => name.toLowerCase() !== "x-antseed-provider"));
       req = { ...req, headers: { ...headers, "x-antseed-provider": billingRoute.provider } };
     }
@@ -350,12 +347,7 @@ export class BuyerRequestHandler {
     }
     // Decide free vs paid from the resolved route (provider + protocol), mirroring
     // the seller's per-request gate so both sides classify the request the same way.
-    // A retrieve is charged the price of its create, so it needs none advertised now.
-    if (videoRoute?.action === 'create' && !billingRoute?.unitModel) throw new Error('Video requests require advertised unit pricing');
-    // The seller would pick the service, and its price.
-    if (!billingRoute && routingRequestOf(req.method, req.path)?.action === 'rank') {
-      throw new Error('A ranking request requires a seller whose signed listing offers exactly one service of its routing protocol');
-    }
+    if (videoRoute && !billingRoute?.unitModel) throw new Error('Video requests require advertised unit pricing');
     // Free by its announced price. A video retrieve is also free to send, but its job is paid.
     const isFreeByPrice = freeByPrice;
     const isFreeService = videoRoute?.action === 'retrieve' || isFreeByPrice;
@@ -1218,27 +1210,15 @@ export class BuyerRequestHandler {
   }
 }
 
-type RequestedRoutingOffer = { provider: string; service: string } | null | undefined;
-
-/**
- * What a request on a routing protocol whose paths name no service buys: the seller's one service of
- * that protocol, or null when there is no such service. Read from the listing the seller signed: the
- * maps merged from it, or saved without it, can hide a second service at another price. Undefined for
- * any other request.
- */
-function routingOfferFor(peer: BuyerPeerView, request: SerializedHttpRequest): RequestedRoutingOffer {
-  const protocol = routingProtocolForPath(request.path);
-  if (!protocol || !routingWireProtocol(protocol).oneServicePerSeller) return undefined;
-  const offer = routingOffers(peer.metadata?.providers).find((entry) => entry.protocol === protocol && entry.addressable);
-  return offer ? { provider: offer.provider.provider, service: offer.serviceId } : null;
-}
-
 /**
  * The requested service: on a routing protocol whose paths name no service, the peer's single
- * service of that protocol (`routingOfferFor`); else `service`/`model` from a JSON or multipart body.
+ * service of that protocol; else `service`/`model` from a JSON or multipart body.
  */
-function extractRequestedService(request: SerializedHttpRequest, routingOffer: RequestedRoutingOffer): string | undefined {
-  if (routingOffer !== undefined) return routingOffer?.service;
+function extractRequestedService(peer: BuyerPeerView, request: SerializedHttpRequest): string | undefined {
+  const routingProtocol = routingProtocolForPath(request.path);
+  if (routingProtocol && routingWireProtocol(routingProtocol).oneServicePerSeller) {
+    return findRoutingService(peer.providerServiceApiProtocols, routingProtocol)?.serviceId;
+  }
   if (nativeVideoRoute(request)) return requestService(request);
   const parsed = extractRequestBodyFields(request.headers, request.body);
   const service = parsed?.service ?? parsed?.model;
@@ -1252,16 +1232,7 @@ export function selectBillingRoute(
   request: SerializedHttpRequest,
   service: string,
 ): SelectedBillingRoute | null {
-  return billingRouteFor(peer, request, service, routingOfferFor(peer, request));
-}
-
-function billingRouteFor(
-  peer: BuyerPeerView,
-  request: SerializedHttpRequest,
-  service: string,
-  routingOffer: RequestedRoutingOffer,
-): SelectedBillingRoute | null {
-  const provider = selectProviderForService(peer, service, extractRequestedProvider(request), request, routingOffer);
+  const provider = selectProviderForService(peer, service, extractRequestedProvider(request), request);
   if (!provider) return null;
   const serviceApiProtocol = selectProtocolForService(peer, provider, service, request);
   const pricing = resolveRoutePricing(peer, provider, service, serviceApiProtocol);
@@ -1295,16 +1266,11 @@ function selectProviderForService(
   service: string,
   requestedProvider: string | null,
   request: SerializedHttpRequest,
-  routingOffer: RequestedRoutingOffer,
 ): string | null {
   const providers = peer.providers ?? [];
   const named = requestedProvider
     ? providers.find((candidate) => candidate.toLowerCase() === requestedProvider)
     : undefined;
-  if (routingOffer !== undefined) {
-    const offering = routingOffer && providers.includes(routingOffer.provider) && providerOffersService(peer, routingOffer.provider, service);
-    return offering && (named === undefined || named === routingOffer.provider) ? routingOffer.provider : null;
-  }
   if (named) {
     return providerOffersService(peer, named, service) ? named : null;
   }
@@ -1593,7 +1559,6 @@ export function isRouteFreeByPrice(
   service: string,
   protocol: ServiceApiProtocol,
 ): boolean {
-  peer = withListedProviderNames(peer);
   const candidates = [...new Set([
     ...(peer.providers ?? []),
     ...Object.keys(peer.providerPricing ?? {}),
@@ -1613,9 +1578,7 @@ export function isRouteFreeByPrice(
 type TokenPricing = NonNullable<SelectedBillingRoute['tokenPricing']>;
 
 /**
- * The token price a request to `peer` is sent for, from the prices the buyer holds for the peer, and
- * the providers it is a price of: the one the request is billed under, or without one, the named
- * provider and those the price is read from. None when it is only the peer's default.
+ * The token price a request to `peer` is sent for, from the prices the buyer holds for the peer.
  * A price announced for the request's service comes before any default: its billing route's; the
  * named provider's (in any letter case) for the service; the highest of the providers that price or
  * offer the service, each at its price for it or else its defaults; then the named provider's
@@ -1629,30 +1592,24 @@ function sentTokenPricing(
   request: SerializedHttpRequest,
   service: string | undefined,
   billingRoute: SelectedBillingRoute | null,
-): { providers: string[]; tokenPricing: TokenPricing } | null {
-  if (billingRoute?.tokenPricing) return { providers: [billingRoute.provider], tokenPricing: billingRoute.tokenPricing };
-  type Price = [provider: string, price: TokenPricing | undefined];
+): TokenPricing | null {
+  if (billingRoute?.tokenPricing) return billingRoute.tokenPricing;
   const entries = Object.entries(peer.providerPricing ?? {});
   const named = extractRequestedProvider(request);
-  const namedEntry = named ? entries.find(([provider]) => provider.toLowerCase() === named) : undefined;
-  const namedProvider = namedEntry?.[0] ?? peer.providers?.find((provider) => provider.toLowerCase() === named);
-  const from = (prices: Price[]): { providers: string[]; tokenPricing: TokenPricing } | null => {
-    const priced = prices.filter((entry): entry is [string, TokenPricing] => Boolean(entry[1]));
-    const tokenPricing = highestPricing(priced.map(([, price]) => price));
-    const billed = billingRoute?.provider ?? namedProvider;
-    return tokenPricing ? { providers: [...new Set([...(billed ? [billed] : []), ...priced.map(([provider]) => provider)])], tokenPricing } : null;
-  };
+  const namedEntry = named ? entries.find(([provider]) => provider.toLowerCase() === named)?.[1] : undefined;
   const servicePrices = service
     ? entries
       .filter(([provider, entry]) => entry.services?.[service] || providerOffersService(peer, provider, service))
-      .map(([provider, entry]): Price => [provider, entry.services?.[service] ?? entry.defaults])
+      .map(([, entry]) => entry.services?.[service] ?? entry.defaults)
+      .filter((price): price is TokenPricing => Boolean(price))
     : [];
-  const peerDefault = peerDefaultPricing(peer);
-  return (service && namedEntry ? from([[namedEntry[0], namedEntry[1].services?.[service]]]) : null)
-    ?? from(servicePrices)
-    ?? (namedEntry ? from([[namedEntry[0], namedEntry[1].defaults]]) : null)
-    ?? (peerDefault ? { providers: billingRoute ? [billingRoute.provider] : namedProvider ? [namedProvider] : [], tokenPricing: peerDefault } : null)
-    ?? from(entries.map(([provider, entry]): Price => [provider, entry.defaults]));
+  const defaults = entries.map(([, entry]) => entry.defaults).filter((price): price is TokenPricing => Boolean(price));
+  return (service ? namedEntry?.services?.[service] : undefined)
+    ?? highestPricing(servicePrices)
+    ?? namedEntry?.defaults
+    ?? peerDefaultPricing(peer)
+    ?? highestPricing(defaults)
+    ?? null;
 }
 
 /** The highest of each kind of price among `prices`; the one price itself when there is one. */
@@ -1666,23 +1623,10 @@ function highestPricing(prices: TokenPricing[]): TokenPricing | undefined {
   };
 }
 
-/**
- * What `request` would be sent to `peer` for: the token price, the providers it is a price of (see
- * `sentTokenPricing`) and the service. Null when the buyer holds no price.
- */
-export function requestSentBilling(
-  peer: BuyerPeerView,
-  request: SerializedHttpRequest,
-): { providers: string[]; service?: string; tokenPricing: TokenPricing } | null {
-  peer = withListedProviderNames(peer);
-  const { routedService: service, billingRoute } = resolveRequestBilling(peer, request);
-  const sent = sentTokenPricing(peer, request, service, billingRoute);
-  return sent && { ...sent, ...(service ? { service } : {}) };
-}
-
 /** The token price `request` would be sent to `peer` for (see `sentTokenPricing`); null when the buyer holds none. */
 export function requestSentPricing(peer: BuyerPeerView, request: SerializedHttpRequest): TokenPricing | null {
-  return requestSentBilling(peer, request)?.tokenPricing ?? null;
+  const { routedService, billingRoute } = resolveRequestBilling(peer, request);
+  return sentTokenPricing(peer, request, routedService, billingRoute);
 }
 
 function resolveRequestBilling(
@@ -1697,11 +1641,10 @@ function resolveRequestBilling(
   videoRoute: ReturnType<typeof nativeVideoRoute>;
   freeByPrice: boolean;
 } {
-  const routingOffer = controlPlane ? undefined : routingOfferFor(peer, request);
-  const requestedService = controlPlane ? undefined : extractRequestedService(request, routingOffer);
+  const requestedService = controlPlane ? undefined : extractRequestedService(peer, request);
   // Untrimmed, a padded pool-only model would fall back to another provider and be sent in the clear.
   const routedService = requestedService?.trim() || requestedService;
-  const billingRoute = routedService ? billingRouteFor(peer, request, routedService, routingOffer) : null;
+  const billingRoute = routedService ? selectBillingRoute(peer, request, routedService) : null;
   const videoRoute = nativeVideoRoute(request);
   const freeByPrice = requestedService ? isResolvedServiceFree(peer, requestedService, billingRoute) : false;
   return { requestedService, routedService, billingRoute, videoRoute, freeByPrice };
@@ -1719,7 +1662,7 @@ export function isRequestFreeByPrice(
   if (Object.keys(request.headers).some((name) => name.toLowerCase() === ANTSEED_SPENDING_AUTH_HEADER)) {
     return false;
   }
-  const { billingRoute, videoRoute, freeByPrice } = resolveRequestBilling(withListedProviderNames(peer), request);
+  const { billingRoute, videoRoute, freeByPrice } = resolveRequestBilling(peer, request);
   if (videoRoute && !billingRoute?.unitModel) return false;
   return freeByPrice;
 }

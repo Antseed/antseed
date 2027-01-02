@@ -41,12 +41,6 @@ test('enumerates services from metadata and pricing, normalized and deduped', ()
   )
 })
 
-test('services come from what discovery kept of a listing, not from every name the seller signed', () => {
-  const filtered = peer({ id: 'a', metadataServices: ['model-a', 'model-b '] })
-  filtered.announcements = [{ ...filtered.metadata!.providers[0]!, services: ['model-a'] }]
-  assert.deepEqual(discoverServices([filtered]).map((r) => r.service), ['model-a'])
-})
-
 test('provider plugin names are not services', () => {
   const result = discoverServices([peer({ id: 'a', providers: ['anthropic', 'openai'] })])
   assert.deepEqual(result, [])

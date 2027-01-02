@@ -27,7 +27,7 @@ One module per concern; each is a subpath export in `package.json` and a line in
 
 ## Connections
 
-- Pinned (`workspace:*`) by api-adapter, buyer-core, node, router-core, web-sdk and connected-apps; a bump here needs bumps there (`scripts/npm-publish-plan.mjs` fails until they are). Node also re-exports it from its old paths.
+- Pinned (`workspace:*`) by api-adapter, buyer-core, node, web-sdk and connected-apps; a bump here needs bumps there (`scripts/npm-publish-plan.mjs` fails until they are). Node also re-exports it from its old paths.
 - Build tier 0. Dependents import `dist/`, so build this before running their tests. The desktop copies it into its app (`apps/desktop/scripts/prepare-dist.mjs`).
 - Kept in sync by hand: EIP-712 type strings with `packages/contracts/payments/AntseedChannels.sol`; the protocol list with `packages/api-adapter/src/types.ts`; the metadata constants with node's `versions/`.
 

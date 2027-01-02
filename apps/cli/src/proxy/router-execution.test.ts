@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import localPlugin from '@antseed/router-local'
 import { DEFAULT_MODEL_ROUTING_PREFERENCES, type PeerInfo, type SerializedHttpRequest } from '@antseed/node'
 import type { ModelRoutingClientApi } from '@antseed/router-core'
 import { RouterCannotRankError } from '@antseed/router-core'
@@ -49,79 +48,6 @@ test('a provider announced with capital letters is a candidate, named or not', (
     assert.deepEqual(eligibleRouterCandidates(sent, [capitalized], [], null, () => true).map(({ provider, serviceId }) => [provider, serviceId]), [['OpenAI', 'model-a']])
   }
   assert.deepEqual(eligibleRouterCandidates(named('other'), [capitalized], [], null, () => true), [])
-})
-
-test('a provider announced with capital letters and no protocols gets the ones its name implies', () => {
-  const announced = (provider: string) => ({ ...peer, providers: [provider], providerPricing: { [provider]: peer.providerPricing!['openai'] }, providerServiceApiProtocols: undefined }) as PeerInfo
-  for (const provider of ['openai', 'OpenAI']) {
-    assert.deepEqual(eligibleRouterCandidates(request, [announced(provider)], [], null, () => true).map((candidate) => [candidate.provider, candidate.serviceId]), [[provider, 'model-a']])
-  }
-})
-
-test('capitalized provider names honor per-provider max pricing caps in router candidates', async () => {
-  const expensiveCapitalized = {
-    ...peer, providers: ['OpenAI'],
-    providerPricing: { OpenAI: { defaults: { inputUsdPerMillion: 50, outputUsdPerMillion: 50 }, services: { 'model-a': { inputUsdPerMillion: 50, outputUsdPerMillion: 50 } } } },
-    providerServiceApiProtocols: { OpenAI: peer.providerServiceApiProtocols!['openai'] },
-  } as PeerInfo
-  const router = await localPlugin.createRouter({
-    ANTSEED_MAX_PRICING_JSON: JSON.stringify({
-      defaults: { inputUsdPerMillion: 100, outputUsdPerMillion: 100 },
-      providers: { openai: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } } },
-    }),
-  }) as unknown as { allowsPeerForPolicy: (req: SerializedHttpRequest, peer: PeerInfo) => boolean }
-  const namedOpenAi = { ...request, headers: { ...request.headers, 'x-antseed-provider': 'openai' } }
-  assert.deepEqual(
-    eligibleRouterCandidates(namedOpenAi, [expensiveCapitalized], [], null, (policyReq, p) => router.allowsPeerForPolicy(policyReq, p)),
-    [],
-  )
-})
-
-test('router candidates honor provider caps across multiple case entries and prototype-named providers', async () => {
-  const mkSeller = (provider: string) => ({
-    ...peer, providers: [provider],
-    providerPricing: { [provider]: { defaults: { inputUsdPerMillion: 50, outputUsdPerMillion: 50 }, services: { 'model-a': { inputUsdPerMillion: 50, outputUsdPerMillion: 50 } } } },
-    providerServiceApiProtocols: { [provider]: peer.providerServiceApiProtocols!['openai'] },
-  } as PeerInfo)
-  const router = await localPlugin.createRouter({
-    ANTSEED_MAX_PRICING_JSON: JSON.stringify({
-      defaults: { inputUsdPerMillion: 100, outputUsdPerMillion: 100 },
-      providers: {
-        OpenAI: { services: { 'other-model': { inputUsdPerMillion: 5, outputUsdPerMillion: 5 } } },
-        openai: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } },
-        Constructor: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } },
-      },
-    }),
-  }) as unknown as { allowsPeerForPolicy: (req: SerializedHttpRequest, peer: PeerInfo) => boolean }
-  const named = (provider: string) => ({ ...request, headers: { ...request.headers, 'x-antseed-provider': provider } })
-  assert.deepEqual(
-    eligibleRouterCandidates(named('openai'), [mkSeller('OPENAI')], [], null, (policyReq, p) => router.allowsPeerForPolicy(policyReq, p)),
-    [],
-  )
-  assert.deepEqual(
-    eligibleRouterCandidates(named('constructor'), [mkSeller('constructor')], [], null, (policyReq, p) => router.allowsPeerForPolicy(policyReq, p)),
-    [],
-  )
-})
-
-test('recommendations and model allowlists match provider names case-insensitively', async () => {
-  const capitalized = {
-    ...peer, providers: ['OpenAI'],
-    providerPricing: { OpenAI: peer.providerPricing!['openai'] }, providerServiceApiProtocols: { OpenAI: peer.providerServiceApiProtocols!['openai'] },
-  } as PeerInfo
-  const namedOpenAi = { ...request, headers: { ...request.headers, 'x-antseed-provider': 'openai' } }
-  const available = eligibleRouterCandidates(namedOpenAi, [capitalized], [], null, () => true)
-  assert.equal(resolveRouterRecommendations([{ serviceId: 'model-a', peerId: capitalized.peerId, provider: 'openai' }], available).length, 1)
-  const client: ModelRoutingClientApi = {
-    listModels: listAll,
-    selectRoute: async () => [{ serviceId: 'model-a', peerId: capitalized.peerId, provider: 'OpenAI' }],
-  }
-  const selected = await executeRouterSelection({
-    node: unusedNode, client, request: namedOpenAi, peers: [capitalized], candidates: available, conversationKey: null,
-    signal: new AbortController().signal,
-    selection: { ...routerSelection, allowedModels: [{ provider: 'openai', serviceId: 'model-a' }] },
-  })
-  assert.equal(selected.length, 1)
 })
 
 test('a recommendation becomes an ordinary inference request with its own ID', () => {

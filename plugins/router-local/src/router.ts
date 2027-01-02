@@ -1,11 +1,9 @@
-import * as antseedNode from '@antseed/node';
 import {
   detectRequestServiceApiProtocol,
   isNativeVideoProtocol,
   isServiceHealthFailing,
   providerServiceHealthFor,
   normalizedModelReputationScore,
-  requestBodyFields,
   type Router,
   type PeerInfo,
   type SerializedHttpRequest,
@@ -14,14 +12,9 @@ import {
 import {
   scoreCandidates,
   PeerMetricsTracker,
-  withListedProviderNames,
   type TokenPricingUsdPerMillion,
   type ScoringWeights,
 } from '@antseed/router-core';
-
-/** Missing on a CLI older than this plugin: importing them by name would keep the plugin from loading there. */
-const requestSentBilling: typeof antseedNode.requestSentBilling | undefined = antseedNode.requestSentBilling;
-const nativeVideoRoute: typeof antseedNode.nativeVideoRoute | undefined = antseedNode.nativeVideoRoute;
 
 export interface BuyerMaxPricingConfig {
   defaults: TokenPricingUsdPerMillion;
@@ -86,8 +79,7 @@ export class LocalRouter implements Router {
       offer: TokenPricingUsdPerMillion;
     }[] = [];
 
-    for (const listed of peers) {
-      const peer = withListedProviderNames(listed);
+    for (const peer of peers) {
       // Reputation filter
       if (this._effectiveReputation(peer) < this._minReputation) {
         continue;
@@ -110,11 +102,11 @@ export class LocalRouter implements Router {
         continue;
       }
 
-      if (this._capRejection(req, peer, provider, requestedService, offer) !== null) {
+      if (this._capRejection(offer, provider, requestedService) !== null) {
         continue;
       }
 
-      candidates.push({ peer: listed, provider, offer });
+      candidates.push({ peer, provider, offer });
     }
 
     if (candidates.length === 0) return null;
@@ -175,17 +167,14 @@ export class LocalRouter implements Router {
   }
 
   /** Why `allowsPeerForPricing` rejects this peer, or null when it is allowed. */
-  private _pricingRejection(req: SerializedHttpRequest, listed: PeerInfo): string | null {
-    // A video's price was accepted when it was created. Its seller may offer it at another price by now, or no more.
-    if (nativeVideoRoute?.(req)?.action === 'retrieve') return null;
-    const peer = withListedProviderNames(listed);
+  private _pricingRejection(req: SerializedHttpRequest, peer: PeerInfo): string | null {
     const requestedService = this._extractRequestedService(req);
     // A request naming its provider is priced through that provider.
     const provider = this._namedProvider(req, peer) ?? this._selectProviderForPeer(peer, requestedService);
     if (!provider) return 'no provider for this model';
     const offer = this._resolvePeerOfferPrice(peer, provider, requestedService);
     if (!offer) return 'no valid price advertised';
-    return this._capRejection(req, peer, provider, requestedService, offer);
+    return this._capRejection(offer, provider, requestedService);
   }
 
   private _namedProvider(req: SerializedHttpRequest, peer: PeerInfo): string | null {
@@ -198,13 +187,22 @@ export class LocalRouter implements Router {
     return normalizedModelReputationScore(p) ?? 0;
   }
 
-  /** The service the buyer pays for, read from the body as its billing reads it. */
   private _extractRequestedService(req: SerializedHttpRequest): string | null {
-    const fields = requestBodyFields(req);
-    const protocol = detectRequestServiceApiProtocol(req);
-    // A native video create is billed by its `model` alone.
-    const service = protocol && isNativeVideoProtocol(protocol) ? fields?.['model'] : fields?.['service'] ?? fields?.['model'];
-    return typeof service === 'string' && service.trim().length > 0 ? service.trim() : null;
+    const contentType = req.headers['content-type'] ?? req.headers['Content-Type'] ?? '';
+    if (!contentType.toLowerCase().includes('application/json')) {
+      return null;
+    }
+
+    try {
+      const parsed = JSON.parse(new TextDecoder().decode(req.body)) as unknown;
+      if (!parsed || typeof parsed !== 'object') {
+        return null;
+      }
+      const service = (parsed as Record<string, unknown>)['model'];
+      return typeof service === 'string' && service.trim().length > 0 ? service.trim() : null;
+    } catch {
+      return null;
+    }
   }
 
   /**
@@ -284,27 +282,20 @@ export class LocalRouter implements Router {
     return null;
   }
 
-  private _resolveBuyerMaxPrice(provider: string, service: string | null): TokenPricingUsdPerMillion {
-    // Sellers may announce a provider in another letter case than the buyer's caps name it, so every spelling counts.
-    const key = provider.toLowerCase();
+  /**
+   * Why the buyer's caps reject an offer, or null when they allow it. The seller chooses the letter
+   * case of its provider name, so the caps for every spelling of it apply.
+   */
+  private _capRejection(offer: TokenPricingUsdPerMillion, provider: string, service: string | null): string | null {
     const caps = Object.entries(this._maxPricing.providers ?? {})
-      .filter(([name]) => name.toLowerCase() === key)
-      .map(([, { services, defaults }]) => {
-        const forService = service !== null && services && Object.hasOwn(services, service) ? services[service] : undefined;
-        return forService && this._isValidBuyerMaxPrice(forService) ? forService : defaults;
-      });
-    return this._strictestCap(caps) ?? this._maxPricing.defaults;
-  }
-
-  /** The lowest of each price among the valid caps, or null without one. */
-  private _strictestCap(caps: Array<TokenPricingUsdPerMillion | undefined>): TokenPricingUsdPerMillion | null {
-    const valid = caps.filter((cap): cap is TokenPricingUsdPerMillion => cap !== undefined && this._isValidBuyerMaxPrice(cap));
-    if (valid.length === 0) return null;
-    return {
-      inputUsdPerMillion: Math.min(...valid.map((cap) => cap.inputUsdPerMillion)),
-      outputUsdPerMillion: Math.min(...valid.map((cap) => cap.outputUsdPerMillion)),
-      cachedInputUsdPerMillion: Math.min(...valid.map((cap) => cap.cachedInputUsdPerMillion ?? cap.inputUsdPerMillion)),
-    };
+      .filter(([name]) => name.toLowerCase() === provider.toLowerCase())
+      .flatMap(([, { services, defaults }]) =>
+        [service ? services?.[service] : undefined, defaults].find((cap) => cap && this._isValidBuyerMaxPrice(cap)) ?? []);
+    for (const cap of caps.length > 0 ? caps : [this._maxPricing.defaults]) {
+      const rejection = this._maxPriceRejection(offer, cap);
+      if (rejection) return rejection;
+    }
+    return null;
   }
 
   private _isFiniteNonNegative(value: number | undefined): value is number {
@@ -332,32 +323,6 @@ export class LocalRouter implements Router {
     );
   }
 
-  /**
-   * Why the cap rejects a request. The price the buyer is billed at is held to the caps of the provider
-   * and service it is billed under. The offer of the provider chosen here counts too, unless another one
-   * is billed: when the chosen one only describes the service, the provider that offers it is.
-   */
-  private _capRejection(
-    req: SerializedHttpRequest,
-    peer: PeerInfo,
-    provider: string,
-    service: string | null,
-    offer: TokenPricingUsdPerMillion,
-  ): string | null {
-    const billed = requestSentBilling?.(peer, req);
-    const billedProviders = billed && billed.providers.length > 0 ? billed.providers : [provider];
-    if (billedProviders.includes(provider)) {
-      const rejection = this._maxPriceRejection(offer, this._resolveBuyerMaxPrice(provider, service));
-      if (rejection) return rejection;
-    }
-    if (!billed) return null;
-    for (const name of billedProviders) {
-      const rejection = this._maxPriceRejection(billed.tokenPricing, this._resolveBuyerMaxPrice(name, billed.service ?? service));
-      if (rejection) return rejection;
-    }
-    return null;
-  }
-
   /** Which of the offer's prices exceeds the buyer's cap, or null when none does. */
   private _maxPriceRejection(offer: TokenPricingUsdPerMillion, max: TokenPricingUsdPerMillion): string | null {
     const maxCachedInput = max.cachedInputUsdPerMillion ?? max.inputUsdPerMillion;
@@ -367,10 +332,8 @@ export class LocalRouter implements Router {
     if (offer.outputUsdPerMillion > max.outputUsdPerMillion) {
       return `output price ${formatUsd(offer.outputUsdPerMillion)} over buyer cap ${formatUsd(max.outputUsdPerMillion)}`;
     }
-    // Without a price of its own, cached input is billed at the input price.
-    const cachedInput = offer.cachedInputUsdPerMillion ?? offer.inputUsdPerMillion;
-    if (cachedInput > maxCachedInput) {
-      return `cached input price ${formatUsd(cachedInput)} over buyer cap ${formatUsd(maxCachedInput)}`;
+    if (offer.cachedInputUsdPerMillion != null && offer.cachedInputUsdPerMillion > maxCachedInput) {
+      return `cached input price ${formatUsd(offer.cachedInputUsdPerMillion)} over buyer cap ${formatUsd(maxCachedInput)}`;
     }
     return null;
   }

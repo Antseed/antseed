@@ -446,20 +446,6 @@ describe('AntseedNode incremental discovery enrichment', () => {
       expect(b.onChainSameServices).toEqual(['claude-opus-5.5']);
     });
 
-    it('reads verdicts for the services discovery kept of a listing, not for every name the seller signed', async () => {
-      const node = new AntseedNode({ role: 'buyer' });
-      (node as any)._trustSignalsClient = trustClient(async (sellers: string[]) => new Map(sellers
-        .map((seller) => [seller, signals({ agentId: 7 })])));
-      const readServiceVerdicts = vi.fn(async () => new Map([[7, { diff: [], same: [] }]]));
-      (node as any)._verificationSignalsClient = { readServiceVerdicts };
-      const announced = { provider: 'openai', services: ['a'] };
-      const peer = Object.assign(pricedPeer('a'.repeat(40), ['a']), {
-        announcements: [announced], metadata: { providers: [announced, { provider: 'other ', services: ['b'] }] },
-      });
-      await (node as any)._enrichPeersWithOnChainStats([peer]);
-      expect(readServiceVerdicts).toHaveBeenCalledWith([{ agentId: 7, services: ['a'] }]);
-    });
-
     it('refreshes a shared agent for every service its peers need, including cache hits', async () => {
       const node = new AntseedNode({ role: 'buyer' });
       (node as any)._trustSignalsClient = trustClient(async (sellers: string[]) => new Map(sellers

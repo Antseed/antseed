@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { PeerInfo, RouteSelectionContext, SerializedHttpRequest } from '@antseed/node'
-import { ModelRoutingClient, routingProtocolOfTarget } from './model-routing-client.js'
+import { ModelRoutingClient } from './model-routing-client.js'
 import { InvalidRouterOptionsError, irpCandidateId as routingCandidateId, RouterCannotRankError } from './routing-adapters/index.js'
 
 const routerId = 'a'.repeat(40)
@@ -197,40 +197,6 @@ describe('ModelRoutingClient', () => {
     twoRouters.metadata!.providers[0]!.serviceApiProtocols!.other = ['irp-suggest']
     await expect(plain.client.selectRoute(request(), [twoRouters], plain.context)).rejects.toThrow('more than one irp-suggest routing service')
     expect(plain.sendRequest).not.toHaveBeenCalled()
-  })
-
-  it('reads what discovery kept of a listing, not every name the seller signed', async () => {
-    const state = setup()
-    const [alpha] = peer.metadata!.providers
-    const filtered: PeerInfo = { ...peer, announcements: [alpha!], metadata: { ...peer.metadata!, providers: [alpha!, { ...alpha!, provider: 'beta ', serviceApiProtocols: {} }] } }
-    await expect(state.client.selectRoute(request(), [filtered], state.context)).resolves.toBeTruthy()
-    const leftOut = { ...target, provider: 'beta ' }
-    await expect(state.client.selectRoute(request(), [filtered], { ...state.context, routingService: leftOut })).rejects.toThrow('not advertised')
-    expect(routingProtocolOfTarget([filtered], target)).toBe('irp-suggest')
-    expect(routingProtocolOfTarget([filtered], leftOut)).toBeNull()
-  })
-
-  it('buys nothing when the seller signed a second routing service, also one discovery has left out', async () => {
-    const [alpha] = peer.metadata!.providers
-    const kept = { ...alpha!, services: ['route'] }
-    const signed = { ...alpha!, services: ['route ', 'route'], serviceApiProtocols: { 'route ': ['irp-suggest' as const], route: ['irp-suggest' as const] } }
-    const others = [
-      { ...signed, provider: 'beta ', services: ['route '] },
-      { ...alpha!, provider: 'beta', services: ['other'], serviceApiProtocols: { other: [' IRP-SUGGEST ' as never] } },
-      { ...alpha!, provider: 'beta', services: 'other' as never, serviceApiProtocols: { other: ['irp-suggest' as const] } },
-      { ...alpha!, provider: 'beta', services: [], serviceApiProtocols: { other: ['irp-suggest' as const] } },
-    ]
-    for (const providers of [[signed], ...others.map((other) => [other, kept])]) {
-      const state = setup()
-      const filtered: PeerInfo = { ...peer, announcements: [kept], metadata: { ...peer.metadata!, providers } }
-      await expect(state.client.selectRoute(request(), [filtered], state.context)).rejects.toThrow('more than one irp-suggest routing service')
-      await expect(state.client.listModels(target, [filtered], state.context)).rejects.toThrow('more than one irp-suggest routing service')
-      expect(state.sendRequest).not.toHaveBeenCalled()
-    }
-    // Service names that every object has are no routing services.
-    const named = setup()
-    const inherited: PeerInfo = { ...peer, metadata: { ...peer.metadata!, providers: [kept, { ...kept, provider: 'openai', services: ['constructor', '__proto__', 'toString'], serviceApiProtocols: {} }] } }
-    await expect(named.client.selectRoute(request(), [inherited], named.context)).resolves.toBeTruthy()
   })
 
   it('routes an Anthropic tool loop on the user prompt and reuses it for tool-result follow-ups', async () => {

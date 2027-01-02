@@ -76,12 +76,10 @@ import type { UnitBillingContext, UnitBillingModelV1, UnitBillingUsage, UnitBill
 import { captureUnitBillingContext, computeFinalUnitBilling, estimateUnitRequestCost, isFreeUnitBillingModel, type BillingRequestFacts } from './billing/unit.js';
 import { nativeVideoAcceptance, nativeVideoDelivered, nativeVideoRoute, requestService, type NativeVideoRoute } from '@antseed/api-adapter';
 import type { PendingResourceCharge, ResourceOwnershipStore } from './resources/resource-ownership-store.js';
-import { VideoJobProviders } from './resources/video-job-providers.js';
 import type { ServiceApiProtocol } from './types/service-api.js';
 import type { ServiceCapabilities } from './discovery/peer-metadata.js';
 import { announcedProviderId, serviceProtocolsOf } from './discovery/provider-id.js';
-import { announcedProvider, billableServices, describeProvider, listingVersions } from './discovery/provider-announcement.js';
-import { isNativeVideoProtocol, serviceApiProtocolsOf, WELL_KNOWN_SERVICE_API_PROTOCOLS } from '@antseed/protocol/service-api';
+import { isNativeVideoProtocol, WELL_KNOWN_SERVICE_API_PROTOCOLS } from '@antseed/protocol/service-api';
 import { speechVoiceProblem } from '@antseed/protocol/peer-metadata';
 import {
   detectRequestServiceApiProtocol,
@@ -95,110 +93,33 @@ import { ExposedSseStream, exposedJsonBody, type SellerCost } from './utils/resp
 import { usageForBilling } from '@antseed/buyer-core';
 import { OUTPUT_IMAGE_TOKEN_EQUIVALENT } from '@antseed/protocol/signatures';
 import { isCanonicalRequestPath } from './proxy/request-path.js';
-import { announcedNameProblem, providerNameProblems } from './discovery/metadata-validator.js';
 import { SERVICE_REQUIRED, billedRequestBody, requestedMaxOutputTokens, type BilledRequestBody } from './requested-service.js';
 import { FreeRouteLimiter } from './free-route-limiter.js';
 import { buildSelfHealthErrorResponse, buildUpstreamRateLimitedResponse, buildUpstreamUnavailableResponse, describeUpstreamError, isUpstreamAccountError, isUpstreamFailureStatus, isVideoDownloadBusy, upstreamBotBlock } from './health/self-health-error.js';
 import type { ServicePerformanceTracker } from './health/service-performance.js';
 import { StreamOutcome } from './health/stream-outcome.js';
-import { routingOffers, routingProtocolForPath, routingRequestOf, routingWireProtocol, ROUTING_PROTOCOLS, type RoutingProtocol } from '@antseed/protocol/routing';
+import { routingProtocolForPath, routingProtocolOf, routingRequestOf, routingWireProtocol, ROUTING_PROTOCOLS, type RoutingProtocol } from '@antseed/protocol/routing';
 
 type ProviderTokenPricing = import('./interfaces/seller-provider.js').ProviderTokenPricingUsdPerMillion;
 
-/** The routing services of a seller's own providers, by the rules its buyers read its listing by. */
-function sellerRoutingOffers(providers: readonly Provider[]) {
-  // Two configured names may differ in letter case when buyers see provider IDs.
-  return routingOffers(providers.map((source) => ({ source, provider: source.name.toLowerCase(), services: source.services, serviceApiProtocols: source.serviceApiProtocols })))
-    .map(({ protocol, provider: { source }, serviceId, addressable }) => ({ protocol, provider: source, service: serviceId, addressable }));
+/** A seller's services of one routing protocol. */
+function routingServices(providers: readonly Provider[], protocol: RoutingProtocol): Array<{ provider: Provider; service: string }> {
+  return providers.flatMap(provider => provider.services
+    .filter(service => routingProtocolOf(provider.serviceApiProtocols?.[service]) === protocol)
+    .map(service => ({ provider, service })));
 }
-
-type SellerRoutingOffers = ReturnType<typeof sellerRoutingOffers>;
 
 /**
  * Routing protocols whose requests do not name a service (`oneServicePerSeller`) let a seller
  * offer at most one service of that protocol; the request path then addresses it.
  */
 export function assertSingleRoutingService(providers: readonly Provider[]): void {
-  const offers = sellerRoutingOffers(providers);
   for (const protocol of ROUTING_PROTOCOLS) {
-    const found = offers.filter((offer) => offer.protocol === protocol);
-    if (routingWireProtocol(protocol).oneServicePerSeller && found.length > 1) {
+    if (!routingWireProtocol(protocol).oneServicePerSeller) continue;
+    const found = routingServices(providers, protocol);
+    if (found.length > 1) {
       throw new Error(`A seller can offer at most one ${protocol} routing service; found ${found.map(entry => `${entry.provider.name}/${entry.service}`).join(', ')}`);
     }
-  }
-}
-
-/**
- * What a seller's providers offer now, for its listing and its requests alike. A buyer prices a request
- * by a listing it may have read earlier, so a provider the listing leaves out gets no requests either.
- */
-export class SellerOffers {
-  /** The services offered under each provider name (lowercase) at the start, listed since or served: what a buyer can hold a price for. */
-  readonly offered = new Map<string, Set<string>>();
-  private readonly _started: Map<RoutingProtocol, ReturnType<SellerOffers['_read']>>;
-
-  constructor(private readonly _providers: readonly Provider[], private readonly _useIds = false) {
-    this._started = new Map(ROUTING_PROTOCOLS.map((protocol) => [protocol, this._read(protocol)]));
-    // Buyers may still hold the listing of the previous run, and the first of this one can take a while.
-    const listing = this.providers()
-      .map((provider) => announcedProvider(provider, _useIds ? provider.name.toLowerCase() : provider.name, _useIds))
-      .filter((provider) => provider.isAvailable())
-      .map((provider) => describeProvider(provider));
-    for (const [name, services] of billableServices(listingVersions(listing))) this.recordOffered(name, services);
-  }
-
-  /** Why each provider may not be announced now, in their order (see `providerProblems`). */
-  problems(): string[][] {
-    return providerProblems(this._providers, this._useIds);
-  }
-
-  /** Remember services that buyers got a listing of, or that their requests were sent upstream for, under this provider name. */
-  recordOffered(name: string, services: Iterable<string>): void {
-    const offered = this.offered.get(name.toLowerCase()) ?? new Set();
-    for (const service of services) offered.add(service);
-    this.offered.set(name.toLowerCase(), offered);
-  }
-
-  /** The providers that may be announced now. */
-  providers(): Provider[] {
-    const problems = this.problems();
-    return this._providers.filter((_, i) => problems[i]!.length === 0);
-  }
-
-  /** The services in a provider's list that may be announced now: the announcer leaves out the same ones. */
-  services(provider: Provider): string[] {
-    const offers = sellerRoutingOffers(this._providers);
-    const refused = offers
-      .filter((offer) => offer.provider === provider && !(offer.addressable && this.offersRouting(provider, offer.service, offer.protocol, offers)))
-      .map(({ service }) => service);
-    return provider.services.filter((service) => !announcedNameProblem('Service', service) && !refused.includes(service));
-  }
-
-  /**
-   * The service requests of this protocol get now, where they name none; undefined while they are
-   * refused. It is fixed when the seller starts, since nothing in such a request says which service or
-   * price its buyer read. While it is replaced, repriced, joined by a second one or its provider cannot
-   * be announced, it is neither announced nor served.
-   */
-  current(protocol: RoutingProtocol, offers?: SellerRoutingOffers): { provider: Provider; service: string } | undefined {
-    const started = this._started.get(protocol);
-    const now = this._read(protocol, offers);
-    return started && now && now.provider === started.provider && now.service === started.service && now.price === started.price ? now : undefined;
-  }
-
-  /** Whether requests for this service of a provider are answered now. */
-  offersRouting(provider: Provider, service: string, protocol: RoutingProtocol, offers?: SellerRoutingOffers): boolean {
-    if (!routingWireProtocol(protocol).oneServicePerSeller) return true;
-    const current = this.current(protocol, offers);
-    return current?.provider === provider && current.service === service;
-  }
-
-  private _read(protocol: RoutingProtocol, offers = sellerRoutingOffers(this._providers)): { provider: Provider; service: string; price: string } | undefined {
-    const offer = offers.find((candidate) => candidate.protocol === protocol && candidate.addressable);
-    if (!offer || !this.providers().includes(offer.provider)) return undefined;
-    const { provider, service } = offer;
-    const price = canonicalJson([provider.pricing.services?.[service] ?? provider.pricing.defaults, provider.serviceUnitBillingModels?.[service] ?? null]);
-    return { provider, service, price };
   }
 }
 
@@ -216,57 +137,33 @@ export function sameNameServiceKey(providerName: string, service: string): strin
  * accepted it, so its creates and retrieves must reach the same upstream.
  */
 export function assertSameNameUpstreamsAgree(providers: readonly Provider[]): void {
-  const [conflict] = sameNameConflicts(providers).values();
-  if (conflict) throw new Error(conflict);
-}
-
-/** The providers that offer a service on other terms than another of their name, each with why. */
-function sameNameConflicts(providers: readonly Provider[]): Map<Provider, string> {
-  const offers = new Map<string, Array<{ provider: Provider; service: string }>>();
+  const terms = new Map<string, { provider: Provider; terms: string }>();
   for (const provider of providers) {
     for (const service of provider.services) {
+      const video = provider.serviceApiProtocols?.[service]?.some(isNativeVideoProtocol) ?? false;
+      const announced = canonicalJson({
+        pricing: provider.pricing.services?.[service] ?? provider.pricing.defaults,
+        protocols: [...(provider.serviceApiProtocols?.[service] ?? [])].sort(),
+        unitBilling: provider.serviceUnitBillingModels?.[service] ?? null,
+        capabilities: comparableCapabilities(provider.serviceCapabilities?.[service]),
+      });
       const key = sameNameServiceKey(provider.name, service);
-      offers.set(key, [...(offers.get(key) ?? []), { provider, service }]);
+      const first = terms.get(key);
+      if (!first) {
+        terms.set(key, { provider, terms: announced });
+      } else if (video) {
+        throw new Error(
+          `Providers sharing the name "${provider.name}" both offer the video service "${service}". `
+          + 'A video job stays with the upstream that accepted it, so offer it from one of them only.',
+        );
+      } else if (first.terms !== announced) {
+        throw new Error(
+          `Providers sharing the name "${provider.name}" offer "${service}" with different pricing, API protocols, billing or capabilities. `
+          + 'Buyers see one entry per provider name, so offer it from one of them only, or on the same terms.',
+        );
+      }
     }
   }
-  const isVideo = ({ provider, service }: { provider: Provider; service: string }): boolean =>
-    provider.serviceApiProtocols?.[service]?.some(isNativeVideoProtocol) ?? false;
-  const termsOf = ({ provider, service }: { provider: Provider; service: string }): string => canonicalJson({
-    pricing: provider.pricing.services?.[service] ?? provider.pricing.defaults,
-    protocols: [...(provider.serviceApiProtocols?.[service] ?? [])].sort(),
-    unitBilling: provider.serviceUnitBillingModels?.[service] ?? null,
-    capabilities: comparableCapabilities(provider.serviceCapabilities?.[service]),
-  });
-  const conflicts = new Map<Provider, string>();
-  for (const [first, ...others] of offers.values()) {
-    // Read for every request, so terms are compared only where a service is shared.
-    if (others.length === 0) continue;
-    const terms = termsOf(first!);
-    const other = others.find((offer) => isVideo(offer) || termsOf(offer) !== terms);
-    if (!other) continue;
-    const { provider: { name }, service } = other;
-    const video = isVideo(other);
-    const conflict = video
-      ? `Providers sharing the name "${name}" both offer the video service "${service}". `
-        + 'A video job stays with the upstream that accepted it, so offer it from one of them only.'
-      : `Providers sharing the name "${name}" offer "${service}" with different pricing, API protocols, billing or capabilities. `
-        + 'Buyers see one entry per provider name, so offer it from one of them only, or on the same terms.';
-    for (const { provider } of [first!, ...others]) conflicts.set(provider, conflict);
-  }
-  return conflicts;
-}
-
-/**
- * Why each provider may not be announced now, in their order: the name and same-name rules a seller
- * starts by, which a provider can break while it runs. The listing leaves such a provider out, and
- * it gets no requests. `useIds`: buyers see provider IDs (`announceProviderIds`), one
- * for every spelling of a name.
- */
-function providerProblems(providers: readonly Provider[], useIds: boolean): string[][] {
-  const conflicts = sameNameConflicts(providers);
-  const names = providers.map(({ name }) => name);
-  const nameProblems = useIds ? names.map((name) => providerNameProblems([name])[0]!) : providerNameProblems(names);
-  return providers.map((provider, i) => [...nameProblems[i]!, ...(conflicts.has(provider) ? [conflicts.get(provider)!] : [])]);
 }
 
 /**
@@ -383,8 +280,6 @@ function takeHeader(headers: Record<string, string>, name: string): string | und
 export interface SellerRequestHandlerDeps {
   identity: Identity;
   providers: Provider[];
-  /** What `providers` offer now, shared with the listing. Default: read from `providers`, starting when the handler is created. */
-  offers?: SellerOffers;
   provers?: Prover[];
   sellerPaymentManager: SellerPaymentManager | null;
   sellerFreeUsageManager?: SellerFreeUsageManager | null;
@@ -506,15 +401,11 @@ export class SellerRequestHandler {
     'provider:compaction-withheld': new Set(),
   };
   private _metadataRefreshTimer: ReturnType<typeof setTimeout> | null = null;
-  private readonly _videoJobProviders = new VideoJobProviders();
   /** Request bodies in memory on every connection: uploads still arriving and requests being served. */
   private readonly _inFlightRequestBytes: ByteBudget;
 
-  private readonly _offers: SellerOffers;
-
   constructor(deps: SellerRequestHandlerDeps) {
     this._deps = deps;
-    this._offers = deps.offers ?? new SellerOffers(deps.providers, deps.announceProviderIds === true);
     this._inFlightRequestBytes = new ByteBudget(Math.max(
       deps.maxInFlightRequestBytes ?? DEFAULT_MAX_IN_FLIGHT_REQUEST_BYTES,
       deps.maxUploadBodyBytes ?? DEFAULT_MAX_UPLOAD_BODY_BYTES,
@@ -533,7 +424,7 @@ export class SellerRequestHandler {
     // The provider the buyer routes the service to, when it names one (as for any request).
     const requestedProvider = this._extractRequestedProvider(request);
     const provider = service
-      ? this._offers.providers().find((p) => p.handleControlRequest && this._offers.services(p).includes(service)
+      ? this._deps.providers.find((p) => p.handleControlRequest && p.services.includes(service)
         && (!requestedProvider || this._matchesRequestedProvider(p, requestedProvider)))
       : undefined;
     if (!provider?.handleControlRequest) return problem(404, `No provider offers control routes for ${service ?? 'this request'}.`, 'control_route_not_found');
@@ -760,10 +651,7 @@ export class SellerRequestHandler {
       }
       // The provider forwards to its upstream with the seller's credentials: only the endpoints of
       // the protocols the service is billed as reach it, never the rest of the upstream account's API.
-      // A video retrieve reaches it only for a job the seller accepted for this buyer (_handleVideoPrecheck), also
-      // when the service was withdrawn since.
-      const videoRoute = nativeVideoRoute(request);
-      if (requestBilling && videoRoute?.action !== 'retrieve' && !this._isServiceEndpoint(provider, requestBilling.context.service, request)) {
+      if (requestBilling && !this._isServiceEndpoint(provider, requestBilling.context.service, request)) {
         debugWarn(`[SellerHandler] Rejecting ${request.method} on a path that is not an endpoint of "${requestBilling.context.service}"`);
         this._sendJsonError(mux, request.requestId, 404, 'endpoint_not_served', `Service "${requestBilling.context.service}" is not served on this endpoint.`);
         return;
@@ -777,6 +665,7 @@ export class SellerRequestHandler {
           return;
         }
       }
+      const videoRoute = nativeVideoRoute(request);
       if (videoRoute && this._handleVideoPrecheck(mux, request, videoRoute, buyerPeerId, unitBillingModel)) return;
       const isVideoRetrieve = videoRoute?.action === 'retrieve';
       const isFreeService = isVideoRetrieve || isZeroTokenPricing(requestPricing)
@@ -1507,8 +1396,6 @@ export class SellerRequestHandler {
           const signal = isDownload ? mux.downloadSignal(request.requestId) : colonyPoolRoute ? requestSignal(request.requestId) : undefined;
           // A compaction's answer is held up to the largest request this seller takes: one past that is refused, never buffered on.
           const maxHeldBytes = this._deps.maxUploadBodyBytes ?? DEFAULT_MAX_UPLOAD_BODY_BYTES;
-          // From here on the buyer has been served by this provider, listed or not. A retrieve is no offer.
-          if (!isVideoRetrieve) this._offers.recordOffered(provider.name, [requestedModel]);
           let response = await this._executeRequest(provider, request, sellerCost, isCompaction ? { signal, holdWhole: true, maxBytes: maxHeldBytes } : {
             signal,
             onResponseStart: (streamResponseStart) => {
@@ -1558,7 +1445,7 @@ export class SellerRequestHandler {
           }
           // A video is charged when the buyer downloads it, not on acceptance.
           if (videoRoute?.action === 'create') {
-            response = this._acceptVideoCreate(videoRoute, provider, request, response, buyerPeerId, requestedModel, requestBilling, unitBillingModel, oneOffChannelId);
+            response = this._acceptVideoCreate(videoRoute, request, response, buyerPeerId, requestedModel, requestBilling, unitBillingModel, oneOffChannelId);
           }
           statusCode = response.statusCode;
           // The upstream's answer for its account and model health (an out-of-credit error is seen here first).
@@ -1899,8 +1786,7 @@ export class SellerRequestHandler {
     buyerPeerId: string,
     unitBillingModel: UnitBillingModelV1 | undefined,
   ): boolean {
-    // A retrieve is charged the price of its create, whatever the service costs now.
-    if (route.action === 'create' && !unitBillingModel) {
+    if (!unitBillingModel) {
       this._sendJsonError(mux, request.requestId, 503, 'billing_configuration_error', 'Video service requires explicit unit pricing');
       return true;
     }
@@ -1976,15 +1862,13 @@ export class SellerRequestHandler {
    * After a video create, save the job's owner and its price (charged later,
    * when the buyer downloads the video) against the job's one-off channel.
    * Returns the reply to send: the provider's reply, or a 503 if the job could
-   * not be saved or its ID is an earlier job's, so no job is handed out that
-   * could never be charged or collected. Only
+   * not be saved, so no job is handed out that could never be charged. Only
    * an accepted, recorded job tops up its one-off channel (settling the
    * serious fee); when no job was accepted, the channel is closed at once at
    * 0, so the buyer gets back the whole reserve.
    */
   private _acceptVideoCreate(
     route: NativeVideoRoute,
-    provider: Provider,
     request: SerializedHttpRequest,
     response: SerializedHttpResponse,
     buyerPeerId: string,
@@ -1998,12 +1882,6 @@ export class SellerRequestHandler {
       this._closeOneOffBestEffort(channelId, 'video not accepted');
       return response;
     }
-    const refusal = (code: string, message: string): SerializedHttpResponse => ({
-      requestId: request.requestId,
-      statusCode: 503,
-      headers: { 'content-type': 'application/json' },
-      body: new TextEncoder().encode(JSON.stringify({ error: { code, message } })),
-    });
     const billing = requestBilling && model && channelId
       ? computeFinalUnitBilling(model, requestBilling.context, response, requestBilling.requestFacts)
       : null;
@@ -2015,24 +1893,27 @@ export class SellerRequestHandler {
     // A channel closed under the running create (a restart, a close elsewhere) could never charge this job.
     if (charge && this._deps.sellerPaymentManager && !this._deps.sellerPaymentManager.oneOffCreateAcceptable(charge.channelId)) {
       debugWarn(`[SellerHandler] Video job ${resourceId} accepted on a one-off channel that is no longer open; not handing it out`);
-      return refusal('one_off_channel_closed', 'The payment channel for this video closed before the job started');
+      return {
+        requestId: request.requestId,
+        statusCode: 503,
+        headers: { 'content-type': 'application/json' },
+        body: new TextEncoder().encode(JSON.stringify({ error: { code: 'one_off_channel_closed', message: 'The payment channel for this video closed before the job started' } })),
+      };
     }
     try {
-      const isNew = this._deps.resourceOwnershipStore?.recordAcceptedCreate(route.protocol, resourceId, buyerPeerId.toLowerCase(), charge);
-      // An ID the store already has stays with its first owner: this buyer could never collect a video under it.
-      if (isNew === false) {
-        debugWarn(`[SellerHandler] Provider "${provider.name}" returned the ID of an earlier video job; not handing it out`);
-        this._closeOneOffBestEffort(channelId, 'duplicate video job');
-        return refusal('duplicate_video_job', 'The upstream returned the ID of an earlier video job; nothing was charged');
-      }
-      this._videoJobProviders.record(route.protocol, resourceId, provider);
+      this._deps.resourceOwnershipStore?.recordAcceptedCreate(route.protocol, resourceId, buyerPeerId.toLowerCase(), charge);
       if (charge) this._deps.sellerPaymentManager?.markOneOffCreateAccepted(charge.channelId);
       else this._closeOneOffBestEffort(channelId, 'free video');
       return response;
     } catch (err) {
       debugWarn(`[SellerHandler] Failed to record video job ownership: ${err instanceof Error ? err.message : err}`);
       this._closeOneOffBestEffort(channelId, 'video job not recorded');
-      return refusal('resource_ownership_unavailable', 'Seller cannot record video job ownership');
+      return {
+        requestId: request.requestId,
+        statusCode: 503,
+        headers: { 'content-type': 'application/json' },
+        body: new TextEncoder().encode(JSON.stringify({ error: { code: 'resource_ownership_unavailable', message: 'Seller cannot record video job ownership' } })),
+      };
     }
   }
 
@@ -2195,7 +2076,7 @@ export class SellerRequestHandler {
       const { contentType, body } = wire.errorResponse(statusCode, reason, detail);
       return { requestId: request.requestId, statusCode, headers: { 'content-type': contentType }, body };
     };
-    const provider = this._offers.current(protocol)?.provider;
+    const provider = routingServices(this._deps.providers, protocol)[0]?.provider;
     if (!provider) return failure(404, 'no-router', `This seller offers no ${protocol} routing service.`);
     setTrustedHeader(request.headers, 'x-antseed-buyer-peer-id', buyerPeerId);
     try {
@@ -2207,7 +2088,7 @@ export class SellerRequestHandler {
   }
 
   private _handleModelsRequest(request: SerializedHttpRequest): SerializedHttpResponse {
-    const allServices = this._offers.providers().flatMap((p) => this._offers.services(p));
+    const allServices = this._deps.providers.flatMap((p) => p.services);
     const now = Math.floor(Date.now() / 1000);
 
     // GET /v1/models/:id — single model lookup
@@ -2255,19 +2136,9 @@ export class SellerRequestHandler {
     if (requestedService === null) {
       return undefined;
     }
-    const routingProtocol = routingProtocolForPath(request.path);
-    if (routingProtocol && routingWireProtocol(routingProtocol).oneServicePerSeller) {
-      return this._offers.current(routingProtocol)?.provider;
-    }
     const requestedProvider = this._extractRequestedProvider(request);
     const videoRoute = nativeVideoRoute(request);
-    if (announcedNameProblem('Service', requestedService)) return undefined;
-    // A retrieve collects a job that is already paid for, so it reaches its upstream whatever the listing holds
-    // now. Only a job accepted before a restart is looked up by the provider's name.
-    const retrieve = videoRoute?.action === 'retrieve' ? videoRoute : null;
-    const accepted = retrieve?.resourceId ? this._videoJobProviders.get(retrieve.protocol, retrieve.resourceId) : undefined;
-    if (accepted) return accepted;
-    const providers = retrieve ? this._deps.providers : this._offers.providers();
+    const providers = this._deps.providers;
     const matchesService = (provider: Provider): boolean =>
       provider.services.includes(requestedService) && (!videoRoute || Boolean(provider.serviceApiProtocols?.[requestedService]?.includes(videoRoute.protocol)));
 
@@ -2284,21 +2155,10 @@ export class SellerRequestHandler {
     if (requestedProvider) {
       provider = pick(serving.filter((candidate) => this._matchesRequestedProvider(candidate, requestedProvider)));
     }
-    if (!provider && !(requestedProvider && (videoRoute || this._isWithdrawn(providers, requestedProvider, requestedService)))) {
+    if (!provider && !(videoRoute && requestedProvider)) {
       provider = pick(serving);
     }
     return provider;
-  }
-
-  /**
-   * Whether an earlier listing can hold a provider of this name that offers no more: none of `providers`
-   * has the name now, or the name offered this service, be it only by describing it. The buyer
-   * priced the request by that listing, so another provider, with a price of its own, may not take it.
-   */
-  private _isWithdrawn(providers: readonly Provider[], requestedProvider: string, service: string): boolean {
-    const earlier = [...this._offers.offered].filter(([name]) => this._matchesRequestedProvider({ name }, requestedProvider));
-    return earlier.some(([, services]) => services.has(service))
-      || (earlier.length > 0 && !providers.some((provider) => this._matchesRequestedProvider(provider, requestedProvider)));
   }
 
   resolveProviderPricing(
@@ -2328,7 +2188,7 @@ export class SellerRequestHandler {
   }
 
   /** Buyers name a provider by its announced ID (with announceProviderIds) or its own name; both are accepted. */
-  private _matchesRequestedProvider(provider: Pick<Provider, 'name'>, requestedProvider: string): boolean {
+  private _matchesRequestedProvider(provider: Provider, requestedProvider: string): boolean {
     return provider.name.toLowerCase() === requestedProvider || this.announcedProviderId(provider.name) === requestedProvider;
   }
 
@@ -2388,7 +2248,7 @@ export class SellerRequestHandler {
     // Routing protocols whose paths name no service address this seller's single service of that protocol.
     const routingProtocol = routingProtocolForPath(request.path);
     if (routingProtocol && routingWireProtocol(routingProtocol).oneServicePerSeller) {
-      return named(this._offers.current(routingProtocol)?.service);
+      return named(routingServices(this._deps.providers, routingProtocol)[0]?.service);
     }
     const videoRoute = nativeVideoRoute(request);
     if (videoRoute?.action === 'retrieve') return named(requestService(request));
@@ -2440,9 +2300,7 @@ export class SellerRequestHandler {
     service: string,
     request: SerializedHttpRequest,
   ): ServiceApiProtocol {
-    const videoRoute = nativeVideoRoute(request);
-    if (videoRoute?.action === 'retrieve') return videoRoute.protocol;
-    const protocols = serviceApiProtocolsOf(provider.serviceApiProtocols, service) as ServiceApiProtocol[] | undefined;
+    const protocols = provider.serviceApiProtocols?.[service];
     const billingProtocols = Object.keys(provider.serviceUnitBillingModels?.[service] ?? {}) as ServiceApiProtocol[];
     const candidates = protocols ?? billingProtocols;
     const requestProtocol = detectRequestServiceApiProtocol(request);

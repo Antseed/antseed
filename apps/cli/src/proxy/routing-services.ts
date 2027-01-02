@@ -1,16 +1,21 @@
-import { buildNetworkServiceOffers, evaluateUnitBilling, isRouteFreeByPrice, routingOffers, validateUnitBillingModelForProtocolV1, type AntseedNode, type PeerInfo, type RoutingProtocol, type RoutingServiceTarget } from '@antseed/node'
+import { buildNetworkServiceOffers, evaluateUnitBilling, isRouteFreeByPrice, routingProtocolOf, routingWireProtocol, validateUnitBillingModelForProtocolV1, type AntseedNode, type PeerInfo, type RoutingProtocol, type RoutingServiceTarget } from '@antseed/node'
 import { candidatePricing, routerModelResolver, routingClientAdapter, type ModelRoutingClientApi } from '@antseed/router-core'
 import { RoutingModelsCache } from './router-execution.js'
 
 type PeerProvider = NonNullable<PeerInfo['metadata']>['providers'][number]
 
 /**
- * The routing services a peer advertises, of any routing protocol, that a request can be sent for:
- * where requests name no service, only a seller's single service of that protocol. Read from the
- * listing the seller signed, since discovery leaves out services the seller could still answer with.
+ * The routing services a peer advertises, of any routing protocol. A protocol whose requests
+ * name no service is skipped when the peer advertises more than one service of it (buyers
+ * cannot address them).
  */
 export function routingServicesOf(peer: PeerInfo): Array<{ provider: PeerProvider; serviceId: string; protocol: RoutingProtocol }> {
-  return routingOffers(peer.metadata?.providers).filter((offer) => offer.addressable)
+  const all = (peer.metadata?.providers ?? []).flatMap(provider => provider.services.flatMap(serviceId => {
+    const protocol = routingProtocolOf(provider.serviceApiProtocols?.[serviceId])
+    return protocol ? [{ provider, serviceId, protocol }] : []
+  }))
+  return all.filter(entry => !routingWireProtocol(entry.protocol).oneServicePerSeller
+    || all.filter(other => other.protocol === entry.protocol).length === 1)
 }
 
 /** Canonical comparison key for a routing service id (exact, case-insensitive, without collapsing model aliases). */

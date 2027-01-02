@@ -626,17 +626,16 @@ function resolveAdvertisedOffer(
   | { kind: 'valid'; offer: TokenPricingUsdPerMillion }
   | { kind: 'invalid'; problem: string }
   | null {
-  const announcements = peer.announcements ?? peer.metadata?.providers
   const providers = [
     ...peer.providers,
-    ...(announcements ?? []).map((entry) => entry.provider),
+    ...(peer.metadata?.providers ?? []).map((entry) => entry.provider),
     ...Object.keys(peer.providerPricing ?? {}),
   ].filter((provider, index, all) => provider.trim().length > 0 && all.indexOf(provider) === index)
 
   for (const provider of providers) {
     const matrixEntry = Object.entries(peer.providerPricing ?? {})
       .find(([name]) => name.toLowerCase() === provider.toLowerCase())?.[1]
-    const announcement = announcements?.find(
+    const announcement = peer.metadata?.providers?.find(
       (entry) => entry.provider.toLowerCase() === provider.toLowerCase(),
     )
     const matrixService = Object.entries(matrixEntry?.services ?? {})

@@ -1,15 +1,16 @@
-import { routingOffers, routingProtocolOf } from '@antseed/protocol/routing'
-import type {
-  PeerInfo,
-  RouteRecommendation,
-  RouterModelEntry,
-  RouterOptions,
-  RouteSelectionContext,
-  RoutingModelsContext,
-  RoutingProtocol,
-  RoutingServiceTarget,
-  RoutingUsageObservation,
-  SerializedHttpRequest,
+import {
+  routingProtocolOf,
+  routingWireProtocol,
+  type PeerInfo,
+  type RouteRecommendation,
+  type RouterModelEntry,
+  type RouterOptions,
+  type RouteSelectionContext,
+  type RoutingModelsContext,
+  type RoutingProtocol,
+  type RoutingServiceTarget,
+  type RoutingUsageObservation,
+  type SerializedHttpRequest,
 } from '@antseed/node'
 import { CacheObservations } from './cache-observations.js'
 import { routingClientAdapter } from './routing-adapters/index.js'
@@ -45,32 +46,28 @@ function latestUserText(body: Record<string, unknown>): string {
   return typeof body.input === 'string' ? body.input : ''
 }
 
-/** What the peer advertises, without the names a buyer cannot match when discovery has left them out. */
-const announcementsOf = (peer: PeerInfo | undefined) => peer?.announcements ?? peer?.metadata?.providers
-
 /** The routing protocol a target service advertises on its peer. */
 export function routingProtocolOfTarget(peers: PeerInfo[], target: RoutingServiceTarget): RoutingProtocol | null {
   const peer = peers.find(entry => entry.peerId === target.peerId)
-  const provider = announcementsOf(peer)?.find(entry => entry.provider === target.provider && entry.services.includes(target.serviceId))
+  const provider = peer?.metadata?.providers?.find(entry => entry.provider === target.provider && entry.services.includes(target.serviceId))
   return routingProtocolOf(provider?.serviceApiProtocols?.[target.serviceId])
 }
 
 /** The selected router peer, checked to advertise this exact routing service, and its protocol. */
 function findRouterPeer(peers: PeerInfo[], target: RoutingServiceTarget): { peer: PeerInfo; protocol: RoutingProtocol } {
   const peer = peers.find(entry => entry.peerId === target.peerId)
-  const announcements = announcementsOf(peer)
-  if (peer && !Array.isArray(announcements)) {
+  if (peer && !Array.isArray(peer.metadata?.providers)) {
     throw new Error('Selected router metadata is not available yet. Wait for discovery or restart the router.')
   }
-  const provider = announcements?.find(entry => entry.provider === target.provider && entry.services.includes(target.serviceId))
-  if (!peer || !announcements || !provider) throw new Error('Selected routing service is not advertised by the selected peer')
+  const provider = peer?.metadata?.providers?.find(entry => entry.provider === target.provider && entry.services.includes(target.serviceId))
+  if (!peer || !provider) throw new Error('Selected routing service is not advertised by the selected peer')
   const protocol = routingProtocolOf(provider.serviceApiProtocols?.[target.serviceId])
   if (!protocol) throw new Error('Selected service does not advertise a routing protocol')
   // Protocols whose paths name no service need the router peer to offer exactly one service of that protocol.
-  // Counted in what the seller signed: it can also answer with a service discovery has left out.
-  if (!routingOffers(peer.metadata?.providers ?? announcements).some(offer => offer.addressable
-    && offer.provider.provider === target.provider && offer.serviceId === target.serviceId)) {
-    throw new Error(`Selected peer advertises more than one ${protocol} routing service, or does not list the one it has`)
+  if (routingWireProtocol(protocol).oneServicePerSeller) {
+    const sameProtocol = peer.metadata!.providers.flatMap(entry => entry.services
+      .filter(service => routingProtocolOf(entry.serviceApiProtocols?.[service]) === protocol))
+    if (sameProtocol.length !== 1) throw new Error(`Selected peer advertises more than one ${protocol} routing service`)
   }
   return { peer, protocol }
 }

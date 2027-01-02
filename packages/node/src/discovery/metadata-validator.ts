@@ -1,6 +1,5 @@
-import { SERVICE_MAPS } from "@antseed/protocol/listing";
 import type { DomainVerificationMethod, PeerMetadata, ProviderAnnouncement } from "./peer-metadata.js";
-import { isRoutableName, isRoutableProviderName, isServiceHealthTime, MAX_SERVICE_HEALTH_TIME_MS, METADATA_VERSION, MIN_SUPPORTED_METADATA_VERSION, SERVICE_CAPABILITIES_METADATA_VERSION, SERVICE_HEALTH_METADATA_VERSION, SERVICE_HEALTH_REASONS, SERVICE_HEALTH_SOURCES, SERVICE_HEALTH_STATUSES, SERVICE_PERFORMANCE_METADATA_VERSION, SERVICE_UNIT_BILLING_METADATA_VERSION, WELL_KNOWN_SERVICE_API_PROTOCOLS, validateServiceCapabilityFields, parseServicePerformance, type ServiceHealth } from "./peer-metadata.js";
+import { isServiceHealthTime, MAX_SERVICE_HEALTH_TIME_MS, METADATA_VERSION, MIN_SUPPORTED_METADATA_VERSION, SERVICE_CAPABILITIES_METADATA_VERSION, SERVICE_HEALTH_METADATA_VERSION, SERVICE_HEALTH_REASONS, SERVICE_HEALTH_SOURCES, SERVICE_HEALTH_STATUSES, SERVICE_PERFORMANCE_METADATA_VERSION, SERVICE_UNIT_BILLING_METADATA_VERSION, WELL_KNOWN_SERVICE_API_PROTOCOLS, validateServiceCapabilityFields, parseServicePerformance, type ServiceHealth } from "./peer-metadata.js";
 import { encodeMetadata, getMetadataCodec, metadataVersionIntroducing, type MetadataVocabulary, type MetadataVocabularyNameKind } from "./metadata-codec.js";
 import { MAX_PUBLIC_ADDRESS_LENGTH, parsePublicAddress } from "./public-address.js";
 import { isUnitBilledProtocol, validateUnitBillingModelForProtocolV1, validateUnitBillingModelV1 } from "../billing/unit.js";
@@ -95,63 +94,42 @@ export interface ValidationError {
   message: string;
 }
 
-/** Why a seller may not announce a name: buyers could not always match or show it as it is written. Null when they can. Buyers join provider names with commas. */
-export function announcedNameProblem(kind: "Provider" | "Service", name: string): string | null {
-  const provider = kind === "Provider";
-  const routable = provider ? isRoutableProviderName(name) : isRoutableName(name) && name.length <= MAX_SERVICE_NAME_LENGTH;
-  // Older sellers sign Latin-1 names, which buyers still route to; a new name is ASCII.
-  if (routable && /^[\x20-\x7e]+$/.test(name)) return null;
-  // Escaped, since the characters at fault may not show.
-  const quoted = JSON.stringify(name).replace(/[^\x20-\x7e]/g, (character) => `\\u${character.charCodeAt(0).toString(16).padStart(4, "0")}`);
-  return `${kind} name ${quoted} must not be empty, ${provider ? "" : `longer than ${MAX_SERVICE_NAME_LENGTH} characters, `}start or end with whitespace, or contain ${provider ? "a comma or " : ""}anything but printable ASCII`;
-}
+/** The announced maps keyed by service: a provider can offer a service here without listing it. */
+const SERVICE_MAPS = [
+  "servicePricing", "serviceCategories", "serviceApiProtocols", "serviceUnitBillingModels", "serviceCapabilities", "serviceHealth", "servicePerformance",
+] as const;
 
-/** Why each of a seller's provider names may not be announced, in their order: buyers match them in any letter case, so of two spellings neither can be. */
-export function providerNameProblems(names: readonly string[]): string[][] {
-  const keys = names.map((name) => name.trim().toLowerCase());
-  const spellings = new Map<string, Set<string>>();
-  for (const [i, key] of keys.entries()) spellings.set(key, (spellings.get(key) ?? new Set()).add(names[i]!));
-  return names.map((name, i) => {
-    const problem = announcedNameProblem("Provider", name);
-    const same = [...spellings.get(keys[i]!)!];
-    return [
-      ...(problem ? [problem] : []),
-      ...(same.length > 1 ? [`Provider names ${same.map((spelling) => JSON.stringify(spelling)).join(", ")} differ only in letter case or whitespace; use one exact spelling`] : []),
-    ];
-  });
+/** Visible characters an HTTP header can carry, without outer whitespace: buyers send and compare names in headers. */
+function isMatchableName(name: string): boolean {
+  return /^[\x20-\x7e\xa1-\xac\xae-\xff]+$/.test(name) && name === name.trim();
 }
 
 /**
- * The provider and service names a seller may not announce. Provider names are matched in any
- * letter case, so each needs one spelling; several upstreams may share one exact name. For a
- * seller's own listing only: a buyer leaves such names out instead (`routableProviders`).
+ * The provider and service names buyers cannot match in one way. Buyers match provider names in any
+ * letter case, so each needs one spelling; several upstreams may share one exact name. With
+ * `idsAnnounced`, buyers see IDs instead of the provider names, so only the collisions count.
  */
 export function announcedNameErrors(
   providers: readonly Pick<ProviderAnnouncement, "provider" | "services" | typeof SERVICE_MAPS[number]>[],
+  idsAnnounced = false,
 ): ValidationError[] {
   const errors: ValidationError[] = [];
   const spellings = new Map<string, string>();
   for (const [i, announcement] of providers.entries()) {
     const { provider, services } = announcement;
     const field = `providers[${i}].provider`;
-    const problem = announcedNameProblem("Provider", provider);
-    if (problem) errors.push({ field, message: problem });
-
+    if (!idsAnnounced && (!isMatchableName(provider) || provider.includes(","))) {
+      errors.push({ field, message: `Provider name ${JSON.stringify(provider)} must not be empty, start or end with whitespace, or contain a comma, control or invisible characters, or characters outside Latin-1` });
+    }
     const key = provider.trim().toLowerCase();
     const first = spellings.get(key) ?? provider;
     spellings.set(key, first);
     if (first !== provider) {
       errors.push({ field, message: `Provider name ${JSON.stringify(provider)} differs from ${JSON.stringify(first)} only in letter case or whitespace; use one exact spelling` });
     }
-    for (const [j, service] of services.entries()) {
-      const serviceProblem = announcedNameProblem("Service", service);
-      if (serviceProblem) errors.push({ field: `providers[${i}].services[${j}]`, message: serviceProblem });
-    }
-    for (const map of SERVICE_MAPS) {
-      for (const service of Object.keys(announcement[map] ?? {})) {
-        const serviceProblem = announcedNameProblem("Service", service);
-        if (serviceProblem) errors.push({ field: `providers[${i}].${map}`, message: serviceProblem });
-      }
+    for (const service of new Set([...services, ...SERVICE_MAPS.flatMap((map) => Object.keys(announcement[map] ?? {}))])) {
+      if (isMatchableName(service)) continue;
+      errors.push({ field: `providers[${i}].services`, message: `Service name ${JSON.stringify(service)} must not be empty, start or end with whitespace, or contain control or invisible characters, or characters outside Latin-1` });
     }
   }
   return errors;
@@ -446,6 +424,8 @@ export function validateMetadata(metadata: PeerMetadata): ValidationError[] {
       message: `Provider count ${metadata.providers.length} exceeds max ${MAX_PROVIDERS}`,
     });
   }
+
+  errors.push(...announcedNameErrors(metadata.providers));
 
   // each provider
   for (let i = 0; i < metadata.providers.length; i++) {

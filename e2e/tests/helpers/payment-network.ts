@@ -270,7 +270,6 @@ export function usePaymentNetwork(label: string) {
     buyerNode: null as AntseedNode | null,
     get rpcCallLog() { return rpcCallLog; },
     get sellerDataDir() { return sellerDataDir; },
-    get proxy() { return proxy; },
     setupRpc,
     setupProxyNetwork,
   };
