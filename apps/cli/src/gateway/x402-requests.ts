@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs'
 import * as http from 'node:http'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { chatResponseFailure } from '@antseed/api-adapter'
-import { canonicalHash, sha256Hex } from '@antseed/fingerprints'
+import { canonicalHash } from '@antseed/fingerprints'
 import { ANTSEED_FAULT_ATTRIBUTION_HEADER } from '@antseed/node'
 import { asJsonObject } from '@antseed/provider-core'
 import { z } from 'zod'
@@ -110,6 +110,13 @@ function soldRequest({ prices, maxOutputTokens }: X402RequestsConfig) {
   })
 }
 
+/** What the gateway reads of a payment on Canton: the facilitator checks the rest, and that these fit it. */
+const PayloadSchema = z.looseObject({
+  /** The hash of the transaction that the payer signed. Some write it with the prefix that says SHA-256. */
+  preparedTxHash: z.string().regex(/^(1220)?[0-9a-f]{64}$/i),
+  signature: z.string(),
+})
+
 /** What a request costs, and its body as a seller gets it. */
 interface Quote {
   model: string
@@ -136,7 +143,9 @@ interface Sale {
   requestHash: string
   requestBytes: number
   payment: PaymentPayload<unknown>
+  /** The transaction that the payer signed, whatever else the header says: the ledger executes it once, so it buys one answer. */
   paymentId: string
+  signature: string
   /** Who signed the payment, once it is checked. */
   payer: string
   /** Whether a seller is asked for the answer, which is not in the store yet. */
@@ -176,11 +185,10 @@ export class X402Requests {
 
   /** Answers a chat completion request of a client without an API key. */
   async sell(req: http.IncomingMessage, res: http.ServerResponse, gateway: Gateway): Promise<void> {
-    const signature = firstHeader(req.headers[PAYMENT_SIGNATURE_HEADER])
-    const payment = decodeHeaderJson<PaymentPayload<unknown>>(signature)
-    const paymentId = payment ? sha256Hex(JSON.stringify(payment)) : ''
+    const header = firstHeader(req.headers[PAYMENT_SIGNATURE_HEADER])
+    const signed = readPayment(header)
     // The request that a payment was used for can be longer than those that the file sells now.
-    const maxBytes = Math.max(this._config.maxInputBytes, this._store.getSoldRequestBytes(paymentId))
+    const maxBytes = Math.max(this._config.maxInputBytes, signed ? this._store.getSoldRequestBytes(signed.paymentId) : 0)
     const body = await readBody(req, maxBytes)
     if (!body) return sendError(res, 413, 'invalid_request_error', 'request_too_large', `Requests without an API key are limited to ${maxBytes} bytes`)
     const request = parseJsonBody(body, req.headers['content-type'])
@@ -192,10 +200,10 @@ export class X402Requests {
     }
     let sale: Sale | null = null
     try {
-      if (!payment) return await askToPay(signature ? 'invalid_payload' : 'PAYMENT-SIGNATURE header is required')
+      if (!signed) return await askToPay(header ? 'invalid_payload' : 'PAYMENT-SIGNATURE header is required')
       // An SDK that tries again by itself would pay again: x402 libraries sign a new payment for every call.
       res.setHeader('x-should-retry', 'false')
-      sale = this._start({ quote, requestHash: canonicalHash(request), requestBytes: body.length, payment, paymentId, payer: '', answering: false })
+      sale = this._start({ ...signed, quote, requestHash: canonicalHash(request), requestBytes: body.length, payer: '', answering: false })
       const refusal = await this._deliver(sale, res, gateway)
       if (refusal) await askToPay(refusal)
     } catch (error) {
@@ -270,11 +278,11 @@ export class X402Requests {
 
   /** Gets the answer, then the money, and sends the answer. Returns why the payment buys nothing, or null once the client is answered. */
   private async _deliver(sale: Sale, res: http.ServerResponse, gateway: Gateway): Promise<string | null> {
-    const { quote, requestHash, requestBytes, payment, paymentId } = sale
+    const { quote, requestHash, requestBytes, payment, paymentId, signature } = sale
     // The payment was sent to be settled then, and its client did not get the answer, or lost it. It gets that whatever the file sells now.
     const soldBefore = this._store.getSoldRequest(paymentId)
     if (soldBefore) {
-      if (soldBefore.requestHash !== requestHash) return DUPLICATE
+      if (soldBefore.requestHash !== requestHash || soldBefore.signature !== signature) return DUPLICATE
       sale.payer = soldBefore.payer
       return this._settleAndRespond(sale, soldBefore, res, gateway)
     }
@@ -290,7 +298,7 @@ export class X402Requests {
     // Its answer waits for it.
     if (res.destroyed) throw new Error(CLIENT_LEFT)
     // The key and its routing policy can have changed while a seller worked.
-    const sold = this._store.startAnswerPayment(answerId, this._terms(), paymentId, requestBytes, this._config.facilitator, requirements)
+    const sold = this._store.startAnswerPayment(answerId, this._terms(), paymentId, signature, requestBytes, this._config.facilitator, requirements)
     return this._settleAndRespond(sale, sold, res, gateway)
   }
 
@@ -347,8 +355,10 @@ export class X402Requests {
     // If so, the outcome of an earlier attempt is unknown, or another gateway on the same data folder still waits for it.
     const sentBefore = this._store.incrementAnswerPaymentAttempts(paymentId) > 1
     const { success, transaction, errorReason } = await facilitatorAt(facilitator, this._stop.signal).settleOrThrow(payment, requirements)
-    const settled = success || (sentBefore && transaction && errorReason === ALREADY_SETTLED)
-    if (settled && this._store.settleAnswerPayment(paymentId, transaction)) return { success: true, transaction }
+    const settled = success || (sentBefore && errorReason === ALREADY_SETTLED)
+    // A facilitator need not name the transaction that it settled before. Then its hash stands for it, as in the scheme's `settlement_pending`.
+    const settlement = { success: true, transaction: transaction || paymentId }
+    if (settled && this._store.settleAnswerPayment(paymentId, settlement.transaction)) return settlement
     const refusal = settled ? DUPLICATE : errorReason
     // The ledger refuses a payment that it has executed, so this one may have settled the other time.
     if (!this._store.cancelAnswerPayment(paymentId)) throw new Error(`a payment that was sent more than once is refused: ${refusal}`)
@@ -377,6 +387,13 @@ export class X402Requests {
 /** Logs one line, also when a facilitator or a seller has put more into its text. */
 function log({ onLog }: Gateway, line: string): void {
   onLog?.(line.replace(/\s+/g, ' '))
+}
+
+/** The payment in a header, or null if it holds none on Canton. */
+function readPayment(header: string): Pick<Sale, 'payment' | 'paymentId' | 'signature'> | null {
+  const payment = decodeHeaderJson<PaymentPayload<unknown>>(header)
+  const { data } = PayloadSchema.safeParse(payment?.payload)
+  return payment && data ? { payment, paymentId: data.preparedTxHash.slice(-64).toLowerCase(), signature: data.signature } : null
 }
 
 /** Signed payments go to this URL only: a redirect would take them elsewhere, maybe over plain HTTP. */

@@ -6,6 +6,7 @@ import { writeFileSync } from 'node:fs'
 import { networkInterfaces } from 'node:os'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
+import { sha256Hex } from '@antseed/fingerprints'
 import { x402RequestsConfig } from '../cli/commands/gateway/shared.js'
 import { GatewayAccounting } from './accounting.js'
 import { tempDataDir, waitFor } from './console-api/test-support.js'
@@ -32,6 +33,9 @@ const LIMITS = { ...NO_LIMITS, daily: 1_000_000_000 }
 const DAY_MS = 24 * 60 * 60 * 1000
 /** A payment is named after its payer: `alice-1`. */
 const payerOf = (payment: string) => payment.split('-')[0]!
+/** What its payer signs: the stubs find its name where a facilitator finds the transaction. */
+const payloadOf = (payment: string) => ({ preparedTransaction: payment.padEnd(12 * 1024), preparedTxHash: sha256Hex(payment), signature: `signature-of-${payment}` })
+const paymentIn = (body: string): string => JSON.parse(body).paymentPayload.payload.preparedTransaction.trim()
 const receiptOf = (payment: string) => ({ success: true, transaction: `update-of-${payment}`, network: 'canton:mainnet', payer: payerOf(payment) })
 /** One of the requests that the same payer can make: another number, another request. */
 const request = (maxTokens: number) => ({ max_tokens: maxTokens })
@@ -51,17 +55,17 @@ async function sell(t: TestContext, { shutdownDrainMs = 50, listenHost = '127.0.
       { scheme: 'upto', network: 'canton:mainnet' },
       { scheme: 'exact', network: 'canton:mainnet', extra: { ...FEE, carriages: ['inline'] } },
     ] }),
-    verify: (res, _req, body) => json(res, 200, { isValid: true, payer: payerOf(JSON.parse(body).paymentPayload.payload.hash) }),
+    verify: (res, _req, body) => json(res, 200, { isValid: true, payer: payerOf(paymentIn(body)) }),
     // Like the Canton ledger, it settles a payment once.
     settle: (res, _req, body) => {
-      const { hash } = JSON.parse(body).paymentPayload.payload
-      json(res, 200, paid.has(hash) ? { ...receiptOf(hash), success: false, errorReason: 'invalid_exact_canton_payment_already_settled' } : receiptOf(hash))
-      paid.add(hash)
+      const payment = paymentIn(body)
+      json(res, 200, paid.has(payment) ? { ...receiptOf(payment), success: false, errorReason: 'invalid_exact_canton_payment_already_settled' } : receiptOf(payment))
+      paid.add(payment)
     },
   }
   const logged: string[] = []
   const served: Array<{ path: string; headers: http.IncomingHttpHeaders; body: string }> = []
-  const settled: Array<{ paymentPayload: { payload: { hash: string } }; paymentRequirements: object }> = []
+  const settled: Array<{ paymentPayload: object; paymentRequirements: object }> = []
   const spendFeed: { state: SpendFeedState } = { state: 'reporting' }
   const listen = async (answer: Answer): Promise<http.Server> => {
     const server = http.createServer(async (req, res) => {
@@ -133,7 +137,7 @@ async function sell(t: TestContext, { shutdownDrainMs = 50, listenHost = '127.0.
   })
   /** Sends a request without a key, with a PAYMENT-SIGNATURE of over 16 KiB if it names a payment. */
   const open = (payment: string | null, body: object | string | Buffer = {}, headers: http.OutgoingHttpHeaders = {}, path = '/v1/chat/completions?beta=true'): http.ClientRequest => {
-    const signature = payment && encodeHeaderJson({ x402Version: 2, payload: { hash: payment, transaction: 'x'.repeat(12 * 1024) } })
+    const signature = payment && encodeHeaderJson({ x402Version: 2, payload: payloadOf(payment) })
     const req = http.request({ host: listenHost, port, path, method: 'POST', headers: { 'content-type': 'application/json', ...(signature ? { 'payment-signature': signature } : {}), ...headers } })
     req.end(typeof body === 'string' || Buffer.isBuffer(body) ? body : JSON.stringify({ model: 'deepseek-v4-flash', messages: [{ role: 'user', content: 'Hello' }], max_tokens: 500, ...body }))
     return req
@@ -193,7 +197,7 @@ test('a request without an API key is answered, and the answer is sent once its 
   assert.equal(settled.length, 0)
   answer()
   const settle = await settling
-  assert.deepEqual(settled[0]!.paymentRequirements, asked.required!.accepts[0])
+  assert.deepEqual(settled[0], { x402Version: 2, paymentPayload: { x402Version: 2, payload: payloadOf('alice-1') }, paymentRequirements: asked.required!.accepts[0] })
   // A normal request with the key of the sales takes nothing from a sale whose payment is settling.
   assert.equal((await ask(null, {}, { authorization: `Bearer ${salesSecret}` })).status, 200)
   settle()
@@ -543,12 +547,17 @@ test('a payment with an unknown outcome is answered 503, never 402', async (t) =
     paid.add(payment)
     answers.settle = answer
     await unknown(payment)
-    // The ledger refuses a payment that it has executed, and a facilitator need not know why, or in which transaction.
-    for (const [errorReason, transaction] of [['invalid_exact_canton_execute_failed', 'failed-update'], ['invalid_exact_canton_payment_already_settled', '']]) {
-      answers.settle = (res) => json(res, 200, { success: false, errorReason, transaction })
-      await unknown(payment)
-    }
+    // The ledger refuses a payment that it has executed, and a facilitator need not know why.
+    answers.settle = (res) => json(res, 200, { success: false, errorReason: 'invalid_exact_canton_execute_failed', transaction: 'failed-update' })
+    await unknown(payment)
   }
+  // One that knows need not name the transaction. What its payer signed stands for it then, also when the client asks again.
+  answers.settle = (res) => json(res, 200, { success: false, errorReason: 'invalid_exact_canton_payment_already_settled', transaction: '' })
+  for (let times = 0; times < 2; times += 1) {
+    const { status, answer, receipt } = await ask('payer0-1')
+    assert.deepEqual([status, answer.id, receipt], [200, 1, { ...receiptOf('payer0-1'), transaction: payloadOf('payer0-1').preparedTxHash }])
+  }
+  lost.shift()
 
   // By now a payment would not pass a check, and new ones cost more and go to another facilitator.
   answers.verify = (res) => json(res, 200, { isValid: false, invalidReason: 'invalid_exact_canton_expired' })
@@ -558,12 +567,12 @@ test('a payment with an unknown outcome is answered 503, never 402', async (t) =
     settle(res, req, body)
   }
   for (const index of lost.keys()) {
-    const payment = `payer${index}-1`
+    const payment = `payer${index + 1}-1`
     assert.equal((await ask(payment, request(5))).required!.error, 'duplicate_settlement')
     const { status, answer, receipt } = await ask(payment)
-    assert.deepEqual([status, answer.id, receipt], [200, index + 1, receiptOf(payment)])
+    assert.deepEqual([status, answer.id, receipt], [200, index + 2, receiptOf(payment)])
   }
-  assert.equal(served.length, lost.length)
+  assert.equal(served.length, lost.length + 1)
 })
 
 test('a signed payment goes nowhere else than to the facilitator in the file', async (t) => {
@@ -631,14 +640,30 @@ test('a payment that two gateways send at once buys its answer, also when one of
 test('one ledger transaction buys one answer, whatever header it comes in', async (t) => {
   const { store, facilitatorUrl, paid, answers, served, ask, holdBack } = await sell(t)
   const { settle } = answers
-  const askWith = (payment: object) => ask(null, {}, { 'payment-signature': encodeHeaderJson({ payload: { hash: 'alice-1' }, ...payment }) })
-  assert.equal((await ask('alice-1')).status, 200)
+  const askWith = (payload?: object, envelope: object = {}) => ask(null, {}, { 'payment-signature': encodeHeaderJson({ payload, ...envelope }) })
+  const paidFor = await ask('alice-1')
+  assert.equal(paidFor.status, 200)
   assert.equal((await ask('alice-1', request(5))).required!.error, 'duplicate_settlement')
+  // It is what the payer signed. The rest of the header, and how all of it is written, can change.
+  const signed = payloadOf('alice-1')
+  for (const [payload, envelope] of [
+    [Object.fromEntries(Object.entries(signed).reverse()), { x402Version: 3 }],
+    [{ ...signed, preparedTxHash: signed.preparedTxHash.toUpperCase() }],
+    [{ ...signed, preparedTxHash: `1220${signed.preparedTxHash}` }],
+  ]) {
+    const { status, answer, receipt } = await askWith(payload, envelope)
+    assert.deepEqual([status, answer, receipt], [200, paidFor.answer, receiptOf('alice-1')])
+  }
+  // Who knows only its hash doesn't get the answer.
+  assert.equal((await askWith({ ...signed, signature: 'signature-of-mallory' })).required!.error, 'duplicate_settlement')
+  for (const change of [{ preparedTxHash: signed.preparedTxHash.slice(1) }, { preparedTxHash: `00${signed.preparedTxHash}` }, { preparedTxHash: undefined }, { signature: undefined }]) {
+    assert.equal((await askWith({ ...signed, ...change })).required!.error, 'invalid_payload')
+  }
+  assert.equal((await askWith()).required!.error, 'invalid_payload')
   assert.equal(served.length, 1)
-  assert.equal((await askWith({ x402Version: 2 })).required!.error, 'invalid_exact_canton_payment_already_settled')
-  // Not even when the facilitator reports the settlement once more.
+  // Not even when the facilitator names the transaction for another payment.
   answers.settle = (res) => json(res, 200, receiptOf('alice-1'))
-  const { status, required, receipt, answer } = await askWith({ x402Version: 3 })
+  const { status, required, receipt, answer } = await ask('alice-2')
   assert.deepEqual([status, required!.error, receipt!.success, answer.choices], [402, 'duplicate_settlement', false, undefined])
   answers.settle = settle
   // One that bought something elsewhere buys nothing here.
@@ -648,20 +673,20 @@ test('one ledger transaction buys one answer, whatever header it comes in', asyn
   const checking = holdBack('verify')
   const first = ask('carol-1')
   const pass = await checking
-  assert.equal((await ask('carol-1')).status, 503)
+  assert.equal((await askWith(payloadOf('carol-1'), { x402Version: 3 })).status, 503)
   pass()
   assert.equal((await first).status, 200)
   // Nor do two payments share an answer, whichever gateway process sends them.
   const [requirements] = (await ask(null)).required!.accepts
   const answerId = store.insertUnpaidAnswer('dave', 'request', 'terms', Buffer.from('{}'))
-  store.startAnswerPayment(answerId, 'terms', 'dave-1', 2, facilitatorUrl, requirements!)
-  assert.throws(() => store.startAnswerPayment(answerId, 'terms', 'dave-2', 2, facilitatorUrl, requirements!), /another payment buys this answer/)
+  store.startAnswerPayment(answerId, 'terms', 'dave-1', 'signature', 2, facilitatorUrl, requirements!)
+  assert.throws(() => store.startAnswerPayment(answerId, 'terms', 'dave-2', 'signature', 2, facilitatorUrl, requirements!), /another payment buys this answer/)
   // A payment that has settled stays, also when the ledger refuses it once more.
   store.settleAnswerPayment('dave-1', 'update-of-dave-1')
   store.cancelAnswerPayment('dave-1')
   assert.equal(store.getSoldRequest('dave-1')!.transaction, 'update-of-dave-1')
   // A payment is not sent once another gateway has freed its answer.
-  store.startAnswerPayment(store.insertUnpaidAnswer('erin', 'request', 'terms', Buffer.from('{}')), 'terms', 'erin-1', 2, facilitatorUrl, requirements!)
+  store.startAnswerPayment(store.insertUnpaidAnswer('erin', 'request', 'terms', Buffer.from('{}')), 'terms', 'erin-1', 'signature', 2, facilitatorUrl, requirements!)
   store.incrementAnswerPaymentAttempts('erin-1')
   assert.equal(store.cancelAnswerPayment('erin-1'), true)
   assert.throws(() => store.incrementAnswerPaymentAttempts('erin-1'), /buys no answer any more/)
