@@ -4585,6 +4585,64 @@ for (const protocol of ['fal-video', 'venice-video'] as const) {
       }
     })
   }
+  // Every seller can only be asked for a video made from another one.
+  const fromVideo = (peer: PeerInfo, video: object = {}): PeerInfo => ({
+    ...peer,
+    providerServiceCapabilities: { openai: { services: { 'some-model': { supportedParameters: ['reference_video_urls'], video: { inputs: ['reference_video'], requiredInputs: ['reference_video'], ...video } } } } },
+  } as PeerInfo)
+  const reference = { reference_video_urls: ['https://example.com/clip.mp4'], resolution: '1080p' }
+  const referenceUnits: UnitBillingComponentV1[] = [{ unit: 'video_seconds', priceUsd: 0.5, match: { reference_video: 'true' } }]
+  const billing = fromVideo(makePricedSeller('b', 70, { openai: { protocols: [protocol], tokens: 1, units: referenceUnits } }))
+  for (const [what, refusing] of [
+    ['has no price for its reference video', fromVideo(makePricedSeller('a', 95, { openai: { protocols: [protocol], tokens: 1, units: perSecond(0.1) } }))],
+    ['announces other options', fromVideo(makePricedSeller('a', 95, { openai: { protocols: [protocol], tokens: 1, units: referenceUnits } }), { resolutions: ['720p'] })],
+  ] as Array<[string, PeerInfo]>) {
+    const chain = (peerIds: string[], strict = false): RoutingPolicy => ({ modelRoutes: { 'some-model': { peerIds, strict } } })
+    for (const [name, policy] of [
+      ['without a policy', null],
+      ['sorted by trust', { sort: 'trust' }],
+      ['sorted by latency', { sort: 'latency' }],
+      ['sorted by trust with free sellers preferred', { sort: 'trust', preferFreePeers: true }],
+      ['with a route chain that starts with the other one', chain([refusing.peerId, billing.peerId])],
+      ['with a route chain of only the other one', chain([refusing.peerId])],
+    ] as Array<[string, RoutingPolicy | null]>) {
+      test(`a video goes to the ready seller that bills it, not to a more trusted one that ${what}, ${name}: ${protocol}`, async (t) => {
+        const h = await startHarness(t, [refusing, billing], { adaptiveRouting: { random: () => 0, explorationRate: 0 } })
+        // Only the other one has been measured, so a sort by latency would put it first.
+        ;(h.proxy as any)._recordSellerSuccess(refusing.peerId, 'some-model', { firstTokenMs: 10, outputTokens: 0, streamed: true })
+        assert.equal((await sendMedia(h, protocol, policy ? withPolicy(policy) : {}, reference)).status, 200)
+        assert.deepEqual(h.dispatched.map((entry) => entry.peerId), [billing.peerId])
+        // A preview asks for no resolution, so there only a missing price rules a seller out.
+        if (policy && what.startsWith('has no price')) {
+          assert.deepEqual(await rankedFor(h, protocol, policy), [billing.peerId, refusing.peerId])
+        }
+      })
+    }
+    test(`a conversation does not keep a video at a seller that ${what} while a ready one bills it: ${protocol}`, async (t) => {
+      for (const policy of [null, { sort: 'trust' }] as Array<RoutingPolicy | null>) {
+        const h = await startHarness(t, [refusing, billing], { adaptiveRouting: { random: () => 0, explorationRate: 0 }, routingPreferences: ownOrder })
+        const headers = { ...(policy ? withPolicy(policy) : {}), 'x-antseed-prefer-peer': refusing.peerId }
+        const res = await sendMedia(h, protocol, headers, reference)
+        assert.equal(res.status, 200)
+        assert.deepEqual(h.dispatched.map((entry) => entry.peerId), [billing.peerId])
+        assert.notEqual(decodeServedSelection(res.headers.get(ROUTE_SELECTION_HEADER) ?? undefined)?.pick, 'conversation')
+        // While the one that bills it is failing, the conversation's seller is asked as before.
+        for (let index = 0; index < 10; index += 1) (h.proxy as any)._recordSellerFailure(billing.peerId, 'some-model', 'failed', 1)
+        assert.equal((await sendMedia(h, protocol, headers, reference)).status, 200)
+        assert.equal(h.dispatched[1]?.peerId, refusing.peerId)
+      }
+    })
+    test(`a strict route of sellers that can't take a video keeps its order and lets in no other, when its first one ${what}: ${protocol}`, async (t) => {
+      const other = { ...refusing, peerId: 'c'.repeat(40) as PeerInfo['peerId'] }
+      for (const order of [[refusing, other], [other, refusing]]) {
+        const h = await startHarness(t, [refusing, other, billing])
+        const policy = chain(order.map(({ peerId }) => peerId), true)
+        assert.equal((await sendMedia(h, protocol, withPolicy(policy), reference)).status, 200)
+        assert.deepEqual(h.dispatched.map((entry) => entry.peerId), [order[0]!.peerId])
+        assert.deepEqual(await rankedFor(h, protocol, policy), order.map(({ peerId }) => peerId))
+      }
+    })
+  }
   const sound = protocol === 'fal-video' ? { generate_audio: true } : { audio: true }
   const cheapUnits = { protocols: [protocol], tokens: 1, units: perSecond(0.1) }
   const dearUnits = { protocols: [protocol], tokens: 1, units: perSecond(0.5) }

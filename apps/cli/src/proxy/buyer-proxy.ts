@@ -2987,6 +2987,14 @@ export class BuyerProxy {
     if (rateLimited.length > 0) {
       candidates = [...candidates.filter((candidate) => !isRateLimited(candidate)), ...rateLimited]
     }
+    // No sort, route chain or conversation puts a seller that is expected to refuse the video before a ready one that
+    // takes it. Judged on the sellers a strict route left.
+    const takesVideo = (candidate: (typeof ranked)[number]): boolean =>
+      !refusesVideo(candidate) && !isCooling(candidate) && !isRateLimited(candidate) && !healthOf(candidate).unhealthy
+    const refusingLast = candidates.some(refusesVideo) && candidates.some(takesVideo)
+    if (refusingLast) {
+      candidates = [...candidates.filter(takesVideo), ...candidates.filter((candidate) => !takesVideo(candidate))]
+    }
     // Conversation affinity is a soft preference: it only reorders sellers the
     // policy already allows, and yields to an explicit per-model route.
     const preferredPeerId = input.preferredPeerId
@@ -2997,6 +3005,7 @@ export class BuyerProxy {
         && !isCoolingDown(this._peerHealth.get(candidate.peer.peerId), now)
         && !healthOf(candidate).unhealthy
         && !isRateLimited(candidate)
+        && !(refusingLast && refusesVideo(candidate))
       ))
       if (preferredIndex > 0) {
         const [preferred] = candidates.splice(preferredIndex, 1)
