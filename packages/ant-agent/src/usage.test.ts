@@ -1344,14 +1344,14 @@ describe('an output limit that what the buyer has locked pays for', () => {
   });
 
   /** Refuses a request with (one of) `refused` in it, in JSON or as a stream that opens with the error, else gives `calls`, one per call. */
-  const strict = (refused: string | string[], calls: string[], { isStreamed = false, status = 400, error = `Unsupported parameter: ${refused}` } = {}) => {
+  const strict = (refused: string | string[], calls: string[], { isStreamed = false, status = 400, error = `Unsupported parameter: ${refused}` as string | ((body: Json) => string) } = {}) => {
     const answers = upstream(calls);
     const attempts: Json[] = [];
     const refusal = (req: SerializedHttpRequest): SerializedHttpResponse | undefined => {
       const body = JSON.parse(decoder.decode(req.body)) as Json;
       attempts.push(body);
       if (![refused].flat().some((field) => field in body)) return undefined;
-      return { requestId: req.requestId, statusCode: status, headers: { 'content-type': isStreamed ? 'text/plain' : 'application/json' }, body: encoder.encode(JSON.stringify({ error: { message: error } })) };
+      return { requestId: req.requestId, statusCode: status, headers: { 'content-type': isStreamed ? 'text/plain' : 'application/json' }, body: encoder.encode(JSON.stringify({ error: { message: typeof error === 'string' ? error : error(body) } })) };
     };
     const inner: Provider = {
       ...answers,
@@ -1401,7 +1401,6 @@ describe('an output limit that what the buyer has locked pays for', () => {
 
   it.each([
     ['a field that the buyer set', { max_completion_tokens: 30_000 }, {}, undefined, 1],
-    ['an error about something else', {}, { error: 'The prompt is not valid' }, undefined, 1],
     ['an error that is no refusal', {}, { status: 500 }, undefined, 1],
   ])('does not move for %s', async (_name, extra, refusal, options, calls) => {
     for (const isStream of [false, true]) {
@@ -1425,25 +1424,52 @@ describe('an output limit that what the buyer has locked pays for', () => {
     }
   });
 
+  it('makes one more call for an error about something else, and gives the first one if that is refused too', async () => {
+    for (const format of ['openai', 'openai-responses'] as const) {
+      const field = format === 'openai' ? 'max_completion_tokens' : 'max_output_tokens';
+      for (const isStream of [false, true]) {
+        const { inner, attempts } = strict('model', [], { isStreamed: true, error: (body) => (field in body ? 'The prompt is not valid' : 'Still not valid') });
+        const provider = new AntAgentProvider(inner, AGENT.definition);
+        const { response, starts, received } = await ask(provider, paid({}, format), isStream);
+        expect(response.statusCode).toBe(400);
+        expect(decoder.decode(response.body)).toContain('The prompt is not valid');
+        if (isStream) expect({ starts, errors: received.match(/not valid/g), isSecondShown: received.includes('Still') }).toEqual({ starts: [400], errors: ['not valid'], isSecondShown: false });
+        await ask(provider, paid({}, format), isStream);
+        expect(limitFields(attempts)).toEqual([field, '', field, '']);
+      }
+    }
+  });
+
+  const tooLarge = (body: Json): string => `${limitFields([body])[0]} is too large`;
+  /** Names no field. */
+  const tooLong = (): string => "This model's maximum context length is 4097 tokens, however you requested 5360 tokens (1360 in your prompt; 4000 for the completion).";
   it.each([
-    ['openai', 'max_completion_tokens', undefined, ['max_completion_tokens', 'max_tokens', '']],
-    ['openai', 'max_tokens', { chatOutputLimitField: 'max_tokens' as const }, ['max_tokens', '']],
-    ['openai-responses', 'max_output_tokens', undefined, ['max_output_tokens', '']],
-  ] as const)('is left out if it is more than the model of the upstream can write, and the buyer still pays no more: %s, %s first', async (format, field, options, tried) => {
+    ['openai', 'both fields named', tooLarge, undefined, ['max_completion_tokens', 'max_tokens', '']],
+    ['openai', 'the first field named', (body: Json) => ('max_completion_tokens' in body ? tooLarge(body) : tooLong()), undefined, ['max_completion_tokens', 'max_tokens', '']],
+    ['openai', 'no field named', tooLong, undefined, ['max_completion_tokens', '']],
+    ['openai', 'the fixed field named', tooLarge, { chatOutputLimitField: 'max_tokens' as const }, ['max_tokens', '']],
+    ['openai', 'the fixed field not named', tooLong, { chatOutputLimitField: 'max_tokens' as const }, ['max_tokens', '']],
+    ['openai-responses', 'the field named', tooLarge, undefined, ['max_output_tokens', '']],
+    ['openai-responses', 'no field named', tooLong, undefined, ['max_output_tokens', '']],
+  ] as const)('is left out if it is more than the model of the upstream can write, and the buyer still pays no more: %s, %s', async (format, _name, error, options, tried) => {
     // At $15 per million tokens the answer alone is $0.225 of the $0.20.
     const long: Call = { fresh: 100, output: 15_000 };
-    for (const [isStream, isStreamed] of [[false, false], [true, false], [true, true]] as const) {
+    for (const [isStream, isStreamed, status] of [[false, false, 400], [false, false, 422], [true, false, 400], [true, true, 400], [true, true, 422]] as const) {
       const write = isStream ? sse : json;
-      const { inner, attempts } = strict(['max_completion_tokens', 'max_tokens', 'max_output_tokens'], [write(format, SMALL, false), write(format, long, true)], { isStreamed, error: `${field} is too large` });
-      const { response, starts, received } = await ask(new AntAgentProvider(inner, AGENT.definition, options), paid({}, format), isStream);
+      const { inner, attempts } = strict(['max_completion_tokens', 'max_tokens', 'max_output_tokens'], [write(format, SMALL, false), write(format, long, true), write(format, long, true)], { isStreamed, status, error });
+      const provider = new AntAgentProvider(inner, AGENT.definition, options);
+      const { response, starts, received } = await ask(provider, paid({}, format), isStream);
       expect(response.statusCode).toBe(200);
       expect(decoder.decode(response.body)).toContain(ANSWER);
-      if (isStream) expect({ starts, isErrorShown: received.includes('too large') }).toEqual({ starts: [200], isErrorShown: false });
+      if (isStream) expect({ starts, isErrorShown: /too large|maximum context/.test(received) }).toEqual({ starts: [200], isErrorShown: false });
       // The answer after the tool round gets none at once: the buyer can have a part of the stream by then.
       expect(limitFields(attempts)).toEqual([...tried, '']);
       const cost = costOf(paid({}, format), response);
       expect(cost).toBeLessThanOrEqual(200_000);
       expect(cost).toBeGreaterThan(199_000);
+      // Nothing is remembered: the next request starts with the same field.
+      expect((await ask(provider, paid({}, format), isStream)).response.statusCode).toBe(200);
+      expect(limitFields(attempts.slice(tried.length + 1))).toEqual(tried);
     }
   });
 
