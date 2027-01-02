@@ -259,7 +259,7 @@ function ModelMark({ model, size }: { model: ChatModel; size: number }) {
 // As the gateway console words it (TeeBadge): Full when the attestation reaches
 // the model provider, Partial when only the seller node is attested.
 const FULL_TEE = 'Full TEE: the seller node and its model provider both run in verified TEEs.';
-const PARTIAL_TEE = 'Partial TEE: only the seller node runs in a verified TEE. Its model provider is not TEE-attested and may see requests.';
+const PARTIAL_TEE = 'Partial TEE: the seller node runs in a verified TEE. Its model provider is not fully verified and may see requests.';
 
 /** The model's TEE tag: Full TEE when some seller is sealed end to end, Partial TEE when only seller nodes are. */
 function teeTag(model: ChatModel): { label: string; tone?: 'tee'; title: string } | null {

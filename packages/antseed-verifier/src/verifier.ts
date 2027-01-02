@@ -13,10 +13,12 @@ import {
 } from './caps/tee-tdx.js'
 import { PROVIDER_CLAIMS_CAP_ID } from './caps/provider-claims.js'
 import { readFileSync } from 'node:fs'
-import type { MeasuredImagePolicy } from './caps/measured-image.js'
+import { CODE_PROVEN_ID, MEASURED_IMAGE_ID, type MeasuredImagePolicy } from './caps/measured-image.js'
+import { APPROVED_PROVIDERS } from './approved-providers.js'
 import { readApprovedNodeBuilds } from './approved-node-measurements.js'
 import {
   NONCE_BYTES,
+  SELLER_BOUND_CAP_ID,
   VERIFIER_ID,
   claimId,
   decodeAttestResponse,
@@ -31,10 +33,6 @@ import {
  * evidenced are reported as informational claims.
  */
 
-/** measured-image derives from (targets) the provider quote; it has no own evidence. */
-const MEASURED_IMAGE_ID = 'seller-provider-measured-image'
-const SELLER_BOUND_ID = 'seller-bound'
-
 /**
  * The caps that must pass for ok=true. It defaults to the seller node's genuine TDX hardware
  * and the seller-identity binding (the provider TEE, measured-image, and gpu are then
@@ -44,7 +42,7 @@ const SELLER_BOUND_ID = 'seller-bound'
  * Note: requiring the provider TEE proves genuine, round-bound provider hardware, not that
  * the seller node kept the buyer's data private (a non-TEE seller node still sees plaintext).
  */
-const DEFAULT_REQUIRED_CAPS = [NODE_TEE_CAP_ID, SELLER_BOUND_ID]
+const DEFAULT_REQUIRED_CAPS = [NODE_TEE_CAP_ID, SELLER_BOUND_CAP_ID]
 
 /**
  * Buyer's required-cap set. Reads ANTSEED_VERIFIER_REQUIRED_CAPS (comma-separated), else the
@@ -73,13 +71,19 @@ function msg(err: unknown): string {
 
 /**
  * Buyer measured-image policy: the approved-measurement allow-list, read from
- * ANTSEED_VERIFIER_MEASURED_IMAGE_POLICY — inline JSON, or "@/path/to/policy.json". Without it,
- * measured-image reports ok:false ("no approved measurement set configured"). A parse failure
- * disables the policy instead of throwing the whole verification round.
+ * ANTSEED_VERIFIER_MEASURED_IMAGE_POLICY — inline JSON, or "@/path/to/policy.json". It replaces the
+ * built-in list of approved providers, which applies without it. A parse failure approves nothing
+ * (measured-image reports ok:false) instead of throwing the whole verification round. A buyer that
+ * requires measured-image or code-proven has to name its measurements: the built-in list never decides
+ * its verdict.
  */
 export function readMeasuredImagePolicy(): MeasuredImagePolicy | undefined {
   const raw = process.env['ANTSEED_VERIFIER_MEASURED_IMAGE_POLICY']?.trim()
-  if (!raw) return undefined
+  // A copy, so that a caller that edits the policy doesn't change what later rounds trust.
+  if (!raw) {
+    const required = readRequiredCaps()
+    return required.includes(MEASURED_IMAGE_ID) || required.includes(CODE_PROVEN_ID) ? undefined : { approvedMeasurements: structuredClone([...APPROVED_PROVIDERS]) }
+  }
   try {
     const json = raw.startsWith('@') ? readFileSync(raw.slice(1), 'utf8') : raw
     return JSON.parse(json) as MeasuredImagePolicy
@@ -165,10 +169,14 @@ export async function runVerify(
     }
   }
 
-  const ok = requiredCaps.every((id) => claims.some((c) => c.claim === claimId(id) && c.ok))
+  const failed = requiredCaps.filter((id) => !claims.some((c) => c.claim === claimId(id) && c.ok))
+  const ok = failed.length === 0
   const nodeClaimPassed = claims.some((c) => c.claim === claimId(NODE_TEE_CAP_ID) && c.ok)
   const sellerConfig = nodeClaimPassed ? round.sellerNode?.sellerConfig : undefined
-  return sellerConfig ? { ok, claims, metadata: { sellerConfig } } : { ok, claims }
+  // Not when something else is wrong too: asking again soon would not help then.
+  const codeProofPending = round.codeProofPending && failed.every((id) => id === MEASURED_IMAGE_ID || id === CODE_PROVEN_ID)
+  const metadata = { ...(sellerConfig ? { sellerConfig } : {}), ...(codeProofPending ? { codeProofPending } : {}) }
+  return Object.keys(metadata).length > 0 ? { ok, claims, metadata } : { ok, claims }
 }
 
 const verifierPlugin: AntseedVerifierPlugin = {

@@ -2,7 +2,8 @@ import { createHash, type KeyObject } from 'node:crypto'
 import { createRequire } from 'node:module'
 import { describe, it, expect } from 'vitest'
 import record from './image-build.fixture.json' with { type: 'json' }
-import { IMAGE_BUILD, IMAGES_BUILT_AFTER, composeImageDigest, imageBuildRecord, tokenImageDigest, verifyImageBuild } from './image-provenance.js'
+import records from './provider-code.fixture.json' with { type: 'json' }
+import { IMAGE_BUILD, IMAGES_BUILT_AFTER, composeImageDigest, githubRecords, imageBuildRecord, lookupCache, tokenImageDigest, verifyImageBuild } from './image-provenance.js'
 
 /** The build record GitHub serves for TEE seller image 0.1.234 (attestation of the Publish TEE seller image workflow on main). */
 const DIGEST = 'sha256:74972a3ce21531fcfc4bdd48a3cac95d20afe39f234cb7c472fae2e004e605bc'
@@ -32,6 +33,9 @@ describe('verifyImageBuild', () => {
   it('rejects a record from another workflow or branch', async () => {
     const other = await verifyImageBuild(record, { ...policy, workflow: IMAGE_BUILD.workflow.replace('refs/heads/main', 'refs/heads/dev') })
     expect(other).toMatchObject({ error: expect.stringMatching(/does not verify/) })
+    // The whole name must match: a workflow name that only starts the same is another workflow.
+    const prefix = await verifyImageBuild(record, { ...policy, workflow: IMAGE_BUILD.workflow.replace('/main', '/mai') })
+    expect(prefix).toMatchObject({ error: expect.stringMatching(/does not verify/) })
   })
 
   it('rejects a record whose statement was changed after signing', async () => {
@@ -70,13 +74,112 @@ describe('the seller image digest', () => {
   })
 })
 
+describe('lookupCache', () => {
+  it('shares one retry among callers that find the same expired failure', async () => {
+    const remember = lookupCache<string>(2)
+    let lookups = 0
+    const lookup = async () => { if (++lookups === 1) throw new Error('down'); return 'found' }
+    await expect(remember('a', lookup, 0)).rejects.toThrow('down')
+    expect(await Promise.all([1, 2, 3].map(() => remember('a', lookup, 11 * 60_000)))).toEqual(['found', 'found', 'found'])
+    expect(lookups).toBe(2)
+  })
+
+  it('waits longer after each failure, up to ten minutes', async () => {
+    const remember = lookupCache<string>(2, 10_000)
+    let lookups = 0
+    const lookup = async () => { lookups++; throw new Error('down') }
+    let now = 0
+    await expect(remember('a', lookup, now)).rejects.toThrow('down')
+    for (const seconds of [10, 20, 40, 80, 160, 320, 600, 600]) {
+      const before = lookups
+      await expect(remember('a', lookup, now + seconds * 1_000 - 1)).rejects.toThrow('down')
+      expect(lookups).toBe(before)
+      now += seconds * 1_000
+      await expect(remember('a', lookup, now)).rejects.toThrow('down')
+      expect(lookups).toBe(before + 1)
+    }
+  })
+
+  it('drops the least recently used key, and does not touch the seller image records', async () => {
+    const digest = `sha256:${'7'.repeat(64)}`
+    let calls = 0
+    const once = (async () => { calls++; return new Response(JSON.stringify({ attestations: [{ bundle: { a: 1 } }] })) }) as unknown as typeof fetch
+    await imageBuildRecord(digest, once)
+    const before = calls
+    const remember = lookupCache<string>(2)
+    const lookups: string[] = []
+    const get = (key: string) => remember(key, async () => { lookups.push(key); return key })
+    for (const key of ['a', 'b', 'a', 'c', 'a', 'b']) await get(key)
+    expect(lookups).toEqual(['a', 'b', 'c', 'b'])
+    for (let i = 0; i < 100; i++) await get(`boot ${i}`)
+    expect(await imageBuildRecord(digest, once)).toEqual({ a: 1 })
+    expect(calls).toBe(before)
+  })
+})
+
+describe('githubRecords', () => {
+  const DIGEST_8 = `sha256:${'8'.repeat(64)}`
+  /** Every record of these pages, and the addresses asked for. The last page repeats. */
+  const read = async (...pages: { body: string | ReadableStream; link?: string }[]) => {
+    const urls: string[] = []
+    const fetchImpl = (async (url: string) => {
+      const { body, link } = pages[Math.min(urls.length, pages.length - 1)]!
+      urls.push(url)
+      return new Response(body, link ? { headers: { link } } : {})
+    }) as unknown as typeof fetch
+    const found: unknown[] = []
+    for await (const one of githubRecords('example/repo', DIGEST_8, 'https://example.com/type', fetchImpl)) found.push(one)
+    return { found, urls }
+  }
+  const page = (...ids: number[]) => JSON.stringify({ attestations: ids.map((id) => ({ bundle: { id } })) })
+  const next = (cursor: string, base = `https://api.github.com/repositories/1/attestations/${DIGEST_8}`) => `<${base}?after=${cursor}>; rel="next", <https://docs.github.com/>; rel="deprecation"`
+
+  it('reads a full page of real records', async () => {
+    const body = JSON.stringify({ attestations: Array.from({ length: 30 }, () => ({ bundle: records.phala })) })
+    expect(body.length).toBeGreaterThan(256 * 1024)
+    expect((await read({ body })).found).toEqual(Array.from({ length: 30 }, () => records.phala))
+  })
+
+  it('stops reading an answer that is too large, also without a declared length', async () => {
+    let sent = 0
+    const endless = new ReadableStream({ pull: (c) => { sent += 64 * 1024; c.enqueue(new Uint8Array(64 * 1024)) } })
+    await expect(read({ body: endless })).rejects.toThrow(/too large/)
+    expect(sent).toBeLessThan(2 * 1024 * 1024)
+  })
+
+  it('follows the cursor to the next page, at the same address, and stops after a few', async () => {
+    const two = await read({ body: page(1), link: next('a%26b') }, { body: page(2) })
+    expect(two.found).toEqual([{ id: 1 }, { id: 2 }])
+    const first = `https://api.github.com/repos/example/repo/attestations/${DIGEST_8}?predicate_type=https%3A%2F%2Fexample.com%2Ftype`
+    expect(two.urls).toEqual([first, `${first}&after=a%26b`])
+    expect((await read(...[1, 2, 3, 4, 5, 6].map((id) => ({ body: page(id), link: next(`${id}`) })))).found).toHaveLength(5)
+  })
+
+  it('stops at an empty cursor, or one it has followed before', async () => {
+    expect((await read({ body: page(1), link: next('') })).urls).toHaveLength(1)
+    expect((await read({ body: page(1), link: next('again') })).urls).toHaveLength(2)
+    expect((await read(...['a', 'b', 'a'].map((cursor) => ({ body: page(1), link: next(cursor) })))).urls).toHaveLength(3)
+  })
+
+  it('ends the list at a link that leads anywhere else', async () => {
+    for (const base of [
+      `https://evil.example/repositories/1/attestations/${DIGEST_8}`,
+      `http://api.github.com/repositories/1/attestations/${DIGEST_8}`,
+      `https://api.github.com.evil.example/attestations/${DIGEST_8}`,
+      `https://api.github.com/repositories/1/attestations/sha256:${'9'.repeat(64)}`,
+      'https://api.github.com/user',
+      'not a url',
+    ]) expect((await read({ body: page(1), link: next('x', base) })).urls, base).toHaveLength(1)
+  })
+})
+
 describe('imageBuildRecord', () => {
   const answer = (status: number, body: unknown) => new Response(typeof body === 'string' ? body : JSON.stringify(body), { status })
   const blob = JSON.stringify(record)
   const blobDigest = `sha256:${createHash('sha256').update(blob).digest('hex')}`
   const registry = 'https://ghcr.io/v2/antseed/tee-seller'
   /** GHCR serving the record the way the publish workflow pushes it, and GitHub's API answering `github`. */
-  const routes = (digest: string, github: () => Response, { bundle = blob, hasRecord = true } = {}) => {
+  const routes = (digest: string, github: () => Response, { bundle = blob, hasRecord = true, layer = blobDigest } = {}) => {
     const urls: string[] = []
     const fetchImpl = (async (url: string) => {
       urls.push(url)
@@ -88,8 +191,8 @@ describe('imageBuildRecord', () => {
           { digest: 'sha256:prov', artifactType: 'application/vnd.dev.sigstore.bundle.v0.3+json', annotations: { 'dev.sigstore.bundle.predicateType': 'https://slsa.dev/provenance/v1' } },
         ] })
       }
-      if (url === `${registry}/manifests/sha256:prov`) return answer(200, { layers: [{ mediaType: 'application/vnd.dev.sigstore.bundle.v0.3+json', digest: blobDigest }] })
-      if (url === `${registry}/blobs/${blobDigest}`) return answer(200, bundle)
+      if (url === `${registry}/manifests/sha256:prov`) return answer(200, { layers: [{ mediaType: 'application/vnd.dev.sigstore.bundle.v0.3+json', digest: layer }] })
+      if (url === `${registry}/blobs/${layer}`) return answer(200, bundle)
       if (url.startsWith('https://api.github.com/')) return github()
       return answer(404, {})
     }) as unknown as typeof fetch
@@ -113,6 +216,14 @@ describe('imageBuildRecord', () => {
     const { urls, fetchImpl } = routes(corrupted, githubRecord, { bundle: blob.replace('dsseEnvelope', 'dsseEnvelopX') })
     expect(await imageBuildRecord(corrupted, fetchImpl, 0)).toEqual({ from: 'github' })
     expect(urls.at(-1)).toBe(`https://api.github.com/repos/Antseed/antseed/attestations/${corrupted}?predicate_type=https%3A%2F%2Fslsa.dev%2Fprovenance%2Fv1`)
+  })
+
+  it('falls back to GitHub when the registry has an empty record under its right digest', async () => {
+    const digest = `sha256:${'6'.repeat(64)}`
+    const layer = `sha256:${createHash('sha256').update('null').digest('hex')}`
+    const { urls, fetchImpl } = routes(digest, githubRecord, { bundle: 'null', layer })
+    for (const now of [0, 3_600_000]) expect(await imageBuildRecord(digest, fetchImpl, now)).toEqual({ from: 'github' })
+    expect(urls.filter((u) => u.startsWith('https://api.github.com/'))).toHaveLength(1)
   })
 
   it('answers undefined without a record, and tries again after a while', async () => {

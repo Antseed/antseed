@@ -3,7 +3,7 @@ import { secp256k1 } from '@noble/curves/secp256k1.js'
 import { keccak_256 } from '@noble/hashes/sha3.js'
 import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js'
 import type { Capability, CapabilityCollectInput, CapabilityVerifyInput } from '../capability.js'
-import { bundleDigest, claimId, normalizePeerId, parseEvidenceConfigKey, sellerBoundPreimage } from '../shared.js'
+import { SELLER_BOUND_CAP_ID, bundleDigest, claimId, normalizePeerId, parseEvidenceConfigKey, sellerBoundPreimage } from '../shared.js'
 
 /**
  * Capability 'seller-bound': turns provider verification into seller verification. The
@@ -15,7 +15,7 @@ import { bundleDigest, claimId, normalizePeerId, parseEvidenceConfigKey, sellerB
  * therefore ties the whole bundle to this seller and this round.
  */
 
-const CAP_ID = 'seller-bound'
+const CAP_ID = SELLER_BOUND_CAP_ID
 
 /** Recover the 40-hex (lowercase, no 0x) EVM address that produced an r‖s‖v signature. */
 export function recoverEvmAddress(digest: Uint8Array, sig: Uint8Array): string {

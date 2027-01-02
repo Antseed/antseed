@@ -42,6 +42,13 @@ export interface CapabilityVerifyInput {
 export interface VerifyRound {
   /** Set by a passing seller node cap: the https origins its measured config sends prompts to, plus optional bounded attested config. */
   sellerNode?: { upstreams: string[]; sellerConfig?: AttestedSellerConfig }
+  /**
+   * Set by a passing provider cap whose quote is bound to this round, when a verified seller node
+   * fetched it from the one origin it sends prompts to: that origin.
+   */
+  provider?: { origin: string }
+  /** Set when an approved provider lacks only the proof of its code, and the seller says it may have that later. */
+  codeProofPending?: boolean
 }
 
 /** Input to a capability's seller-side evidence collection. */

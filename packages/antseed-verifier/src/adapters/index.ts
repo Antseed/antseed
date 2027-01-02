@@ -16,6 +16,9 @@ export interface ProviderEvidence {
   ingredients?: Pick<BindingIngredients, 'peerId' | 'e2ePubkey' | 'keysetDigest'>
   /** Provider GPU CC evidence for seller-provider-gpu-cc, when the provider offers it. */
   gpuEvidence?: NvidiaGpuEvidence
+  /** The provider's dstack event log and app-compose.json, when its report has them. */
+  eventLog?: unknown
+  appCompose?: string
   /** The https origin the quote was fetched from, without following redirects. */
   origin?: string
 }
@@ -23,6 +26,8 @@ export interface ProviderEvidence {
 /** A provider adapter. It uses the buyer nonce and the process env to fetch the provider's evidence. */
 export interface ProviderAdapter {
   id: string
+  /** The origin `fetchEvidence` will use, for a provider that can prove its code. Makes no request. */
+  origin?(env: Record<string, string | undefined>): string | undefined
   fetchEvidence(nonce: Uint8Array, env: Record<string, string | undefined>): Promise<ProviderEvidence>
 }
 

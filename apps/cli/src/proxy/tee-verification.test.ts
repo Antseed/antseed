@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { onlineManager } from '@tanstack/query-core';
 import { TEE_BADGE_MAX_AGE_MS, TEE_MAX_AGE_MS, type AttestedSellerConfig } from '@antseed/node/tee-status';
-import type { VerifyOutcome } from '../plugins/verifier.js';
+import { runVerifier, type VerifyOutcome } from '../plugins/verifier.js';
 import { TeeVerification } from './tee-verification.js';
 
 const peer = { peerId: 'a'.repeat(40), capabilities: ['verifier.antseed-verifier'] };
@@ -96,6 +96,99 @@ test('routing and display share failure backoff up to one hour', async () => {
       now += 1;
     }
   }
+});
+
+/** A buyer whose seller has no proof of its provider's code until `has()` says so. */
+function proofBuyer(has: () => boolean, requireProof: boolean) {
+  const proven = 'antseed-verifier:seller-provider-code-proven';
+  const sdk = {
+    type: 'verifier', name: 'antseed-verifier', displayName: 'test', version: '1.0.0', description: 'test',
+    verify: async () => ({
+      ok: has() || !requireProof,
+      claims: [
+        ...['seller-node-tee-genuine', 'seller-bound', 'seller-provider-tee-genuine'].map((id) => ({ claim: `antseed-verifier:${id}`, ok: true })),
+        { claim: proven, ok: has() },
+      ],
+      ...(has() ? {} : { metadata: { codeProofPending: true } }),
+    }),
+  } as unknown as Awaited<ReturnType<NonNullable<Parameters<typeof runVerifier>[5]>>>;
+  return () => runVerifier(strict, peer.peerId, peer.capabilities, () => async () => assert.fail('no request expected'), undefined, async () => sdk);
+}
+
+test('a buyer that requires the proof of the provider\'s code is not blocked for five minutes while the seller still looks it up', async () => {
+  let now = 100;
+  let has = false;
+  let runs = 0;
+  const service = new TeeVerification(strict, () => now);
+  const check = proofBuyer(() => has, true);
+  const verify = () => service.verify(peer, strict, () => { runs += 1; return check(); });
+  assert.equal((await verify()).ok, false);
+  has = true;
+  now += 14_999;
+  assert.equal((await verify()).ok, false);
+  assert.notEqual(service.teeFailure(peer), null);
+  assert.equal(runs, 1);
+  now += 1;
+  assert.equal(service.teeFailure(peer), null);
+  assert.equal((await verify()).ok, true);
+  assert.equal(runs, 2);
+});
+
+test('a pending proof that a request does not need costs it no early check', async () => {
+  let now = 100;
+  const service = new TeeVerification(strict, () => now);
+  await service.verify(peer, strict, proofBuyer(() => false, false));
+  now += TEE_MAX_AGE_MS - 1;
+  assert.equal((await service.verify(peer, strict, async () => assert.fail('checked early'))).ok, true);
+});
+
+test('a badge without the proof is left alone for a day, and a request\'s own check brings the proof sooner', async () => {
+  let now = 100;
+  const service = new TeeVerification(strict, () => now);
+  await service.verifyForDisplay(peer, proofBuyer(() => false, false));
+  now += TEE_MAX_AGE_MS;
+  await service.verifyForDisplay(peer, async () => assert.fail('checked early'));
+  assert.equal(service.teeProvenScope(peer), 'seller-node');
+  await service.verify(peer, strict, proofBuyer(() => true, false));
+  assert.equal(service.teeProvenScope(peer), 'end-to-end');
+});
+
+test('a buyer that requires a proof that never comes asks less and less often, and at least every five minutes', async () => {
+  let now = 100;
+  let runs = 0;
+  const service = new TeeVerification(strict, () => now);
+  const check = proofBuyer(() => false, true);
+  const verify = () => service.verify(peer, strict, () => { runs += 1; return check(); });
+  await verify();
+  for (const seconds of [15, 30, 60, 120, 240, 300, 300]) {
+    const before = runs;
+    now += seconds * 1_000 - 1;
+    await verify();
+    assert.equal(runs, before);
+    now += 1;
+    await verify();
+    assert.equal(runs, before + 1);
+  }
+});
+
+test('a pending proof neither starts nor raises the backoff of a real failure', async () => {
+  let now = 100;
+  const service = new TeeVerification(strict, () => now);
+  const check = proofBuyer(() => false, true);
+  for (const wait of [15_000, 30_000]) {
+    assert.equal((await service.verify(peer, strict, check)).ok, false);
+    now += wait;
+  }
+  await service.verify(peer, strict, failAttestation);
+  assert.equal(service.snapshot([peer]).evidence[0]?.expiresAt, now + TEE_MAX_AGE_MS);
+  now += TEE_MAX_AGE_MS - 1;
+  assert.equal((await service.verify(peer, strict, async () => pass)).ok, false);
+  // A pass clears the failures before it, also one whose proof is pending.
+  now += 1;
+  await service.verify(peer, strict, proofBuyer(() => false, false));
+  now += TEE_MAX_AGE_MS;
+  await service.verify(peer, strict, failAttestation);
+  assert.equal(service.snapshot([peer]).evidence[0]?.expiresAt, now + TEE_MAX_AGE_MS);
 });
 
 test('a display failure stays in date after a newer identity failure expires', async () => {
@@ -398,7 +491,10 @@ test('a seller counts as proven TEE only once its own attestation passed, while 
   assert.equal(failed.teeProvenScope(peer), null);
 
   const sealed = new TeeVerification(strict, () => now);
-  await sealed.verifyForDisplay(peer, async () => ({ ...pass, claims: [{ claim: 'antseed-verifier:seller-provider-tee-genuine', ok: true }] }));
+  await sealed.verifyForDisplay(peer, async () => ({ ...pass, claims: [
+    { claim: 'antseed-verifier:seller-provider-tee-genuine', ok: true },
+    { claim: 'antseed-verifier:seller-provider-code-proven', ok: true },
+  ] }));
   assert.equal(sealed.teeProvenScope(peer), 'end-to-end');
 });
 

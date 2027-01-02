@@ -5,7 +5,7 @@ import { parseVerifierCapabilities } from '@antseed/node/verifier-capabilities'
 import { selectVerifier, verifierSupportFingerprint, type VerifierPolicy, type VerifyOutcome } from '../plugins/verifier.js'
 
 type Peer = { peerId: string; capabilities?: string[] }
-type Entry = { outcome?: Omit<VerifyOutcome, 'ok'>; checkedAt: number; seq: number; failures?: number; expiresAt?: number; rejection?: Entry; rechecked?: boolean }
+type Entry = { outcome?: Omit<VerifyOutcome, 'ok'>; checkedAt: number; seq: number; failures?: number; expiresAt?: number; rejection?: Entry; rechecked?: boolean; pendings?: number }
 
 /**
  * What is known of a seller: its last settled TEE verdict under any buyer identity. Verdicts are
@@ -39,6 +39,8 @@ function normalizePeerId(id: string): string {
 }
 
 const TEE_FAILURE_MAX_RETRY_DELAY_MS = 60 * 60 * 1_000
+/** The first wait for a seller that has no proof of its provider's code yet: it looks for at most 10 seconds. */
+const CODE_PROOF_RETRY_DELAY_MS = 15_000
 
 export class TeeVerification {
   readonly sessionId = randomUUID()
@@ -151,15 +153,21 @@ export class TeeVerification {
         this.activeChecks += 1
         try {
           const { ok: _allowed, ...outcome } = await Promise.resolve().then(run)
-          if (outcome.transient) return { checkedAt, seq, outcome, failures: entry?.failures, rejection }
+          if (outcome.transient) return { checkedAt, seq, outcome, failures: entry?.failures, rejection, pendings: entry?.pendings }
           const rechecked = rejection !== undefined && overtaken
           if (chosen !== TEE_VERIFIER_ID || outcome.verified === true) return { checkedAt, seq, outcome, rechecked }
+          // All this buyer misses is a proof that the seller may have soon, so it asks again early.
+          if (outcome.codeProofPending) {
+            const pendings = (entry?.pendings ?? 0) + 1
+            const expiresAt = checkedAt + Math.min(CODE_PROOF_RETRY_DELAY_MS * 2 ** (pendings - 1), TEE_MAX_AGE_MS)
+            return { checkedAt, seq, outcome, failures: entry?.failures, expiresAt, rechecked, pendings }
+          }
           const failures = (entry?.failures ?? 0) + 1
           const jitter = failures === 1 ? 1 : 1 + (this.random() - 0.5) * 0.4
           const delay = Math.round(Math.min(TEE_MAX_AGE_MS * 2 ** (failures - 1) * jitter, TEE_FAILURE_MAX_RETRY_DELAY_MS))
           return { checkedAt, seq, outcome, failures, expiresAt: checkedAt + delay, rechecked }
         } catch (error: unknown) {
-          return { checkedAt, seq, failures: entry?.failures, rejection, outcome: {
+          return { checkedAt, seq, failures: entry?.failures, rejection, pendings: entry?.pendings, outcome: {
             verified: false, transient: true, reason: error instanceof Error ? error.message : 'Verification unavailable',
           } }
         } finally {
@@ -204,7 +212,7 @@ export class TeeVerification {
   /**
    * How far the seller's TEE reaches, from its last settled attestation
    * still in date, when that one passed: `end-to-end` when its model provider
-   * is attested too, `seller-node` when only the seller is. Null until a
+   * is also proven to run its public code in a TEE, `seller-node` otherwise. Null until a
    * check passes (or when none can run): advertising the TEE verifier is only
    * a claim. A newer failure ends it, even once that failure is past its
    * date: only a pass checked after it brings the scope back.

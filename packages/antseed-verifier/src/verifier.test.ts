@@ -1,21 +1,13 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { randomBytes } from 'node:crypto'
 import { gzipSync } from 'node:zlib'
-import type { SellerRequest, SellerResponse, VerifyContext } from './antseed-node-types.js'
+import type { SellerResponse, VerifyContext } from './antseed-node-types.js'
 import { runVerify } from './verifier.js'
-import {
-  ATTEST_PATH,
-  VERIFIER_ID,
-  bundleDigest,
-  claimId,
-  computeReportData,
-  decodeAttestRequest,
-  encodeAttestResponse,
-  sellerBoundPreimage,
-} from './shared.js'
+import { BINDING, PEER, makeCtx, sign, signBundle } from './verifier-round.fixture.js'
+import { ATTEST_PATH, VERIFIER_ID, claimId, computeReportData, encodeAttestResponse } from './shared.js'
 import { encodeConfidentialSpaceEvidence, encodeTeeTdxEvidence, type TdMeasurements, type VerifyQuoteFn } from './caps/tee-tdx.js'
 import { CS_AUDIENCE, CS_ISSUER, CS_SECRETS_ENV, CS_SELLER_CONFIG_ENV, CS_SELLER_CONFIG_GZ_ENV, MAX_SELLER_CONFIG_BYTES, confidentialSpaceNonce, type VerifyConfidentialSpaceTokenFn } from './confidential-space.js'
-import { evmAddressFromPrivateKey, signerFromPrivateKey } from './caps/seller-bound.js'
+import { signerFromPrivateKey } from './caps/seller-bound.js'
 import { PROVIDER_CLAIMS_CAP_ID, claimsReportData } from './caps/provider-claims.js'
 import { MAX_ATTESTED_BODY_INJECT_LENGTH, MAX_ATTESTED_CONFIG_JSON_LENGTH } from './index.js'
 import { TEST_IMAGE, appCompose, bootEvents, referenceCompose, testBuilds, withSellerConfigContent } from './dstack-build.fixture.js'
@@ -24,14 +16,6 @@ import {
   MAX_ATTESTED_CONFIG_JSON_LENGTH as NODE_MAX_ATTESTED_CONFIG_JSON_LENGTH,
   parseAttestedSellerConfig,
 } from '../../node/src/verification/tee-status.js'
-
-// A seller key pair. seller-bound signatures must recover to this peer id.
-const PRIV = '03'.repeat(32)
-const PEER = evmAddressFromPrivateKey(PRIV)
-const sign = signerFromPrivateKey(PRIV)
-
-/** Session hash of the buyer's connection, as the buyer's node reports it on the response. */
-const BINDING = 'c'.repeat(64)
 
 // The stub DCAP's measurements (MRTD 07…, RTMR0-2 zero, RTMR3 measuring APP) are an approved seller build for these tests.
 const APP = appCompose(referenceCompose())
@@ -82,11 +66,6 @@ const rd64 = (commitment: Uint8Array): Uint8Array => {
 
 const ok200 = (body: Uint8Array): SellerResponse => ({ statusCode: 200, headers: {}, body })
 
-/** seller-bound signature over the evidence bundle, as the prover produces it. */
-async function signBundle(nonce: Uint8Array, bundle: Record<string, Uint8Array>, signer = sign): Promise<Uint8Array> {
-  return signer(sellerBoundPreimage(nonce, bundleDigest(bundle), PEER))
-}
-
 /** Minimal required bundle: the node quote bound to nonce and peer, plus a seller-bound signature over it. */
 async function nodeEvidence(nonce: Uint8Array, signer = sign): Promise<Uint8Array> {
   const bundle = { 'seller-node-tee-genuine': nodeQuoteEvidence(nonce) }
@@ -101,27 +80,6 @@ async function fullBundleEvidence(nonce: Uint8Array, signer = sign, providerOrig
     'seller-provider-tee-genuine': encodeTeeTdxEvidence(randomBytes(64), undefined, undefined, providerOrigin ? { origin: providerOrigin } : undefined),
   }
   return encodeAttestResponse({ ...bundle, 'seller-bound': await signBundle(nonce, bundle, signer) })
-}
-
-function makeCtx(
-  responder: (nonce: Uint8Array, caps: string[]) => SellerResponse | Promise<SellerResponse>,
-  peerId = PEER,
-): { ctx: VerifyContext; seen: { req?: SellerRequest; nonce?: Uint8Array; caps?: string[]; bindChannel?: boolean } } {
-  const seen: { req?: SellerRequest; nonce?: Uint8Array; caps?: string[]; bindChannel?: boolean } = {}
-  const ctx: VerifyContext = {
-    peerId,
-    verifierId: VERIFIER_ID,
-    attestPath: ATTEST_PATH,
-    fetchFromSeller: async (req) => {
-      const { nonce, caps, bindChannel } = decodeAttestRequest(req.body ?? new Uint8Array())
-      seen.req = req
-      seen.nonce = nonce
-      seen.caps = caps
-      seen.bindChannel = bindChannel
-      return { channelBinding: BINDING, ...(await responder(nonce, caps)) }
-    },
-  }
-  return { ctx, seen }
 }
 
 const findClaim = (r: { claims: { claim: string; ok: boolean; detail?: string }[] }, id: string) =>
@@ -158,9 +116,9 @@ describe('runVerify — happy path (one claim per capability)', () => {
     expect(findClaim(r, BOUND)?.ok).toBe(true)
     // provider tee is present and genuine, but informational. It is not in the required set.
     expect(findClaim(r, PROVIDER)?.ok).toBe(true)
-    // measured-image derives from the provider quote but never passes without a policy.
+    // measured-image derives from the provider quote, and this provider is not on the built-in list.
     expect(findClaim(r, MEASURED)?.ok).toBe(false)
-    expect(findClaim(r, MEASURED)?.detail).toMatch(/no approved measurement set configured/)
+    expect(findClaim(r, MEASURED)?.detail).toMatch(/matches no approved measurement/)
   })
 
   it('fails the provider tee when the attested provider is not where the seller sends prompts', async () => {
@@ -246,11 +204,11 @@ describe('runVerify — measured-image policy from env', () => {
     }
   })
 
-  it('still reports measured-image ok:false with no policy configured', async () => {
+  it('still reports measured-image ok:false with no policy configured, for a provider that is not on the built-in list', async () => {
     const { ctx } = makeCtx(async (nonce) => ok200(await fullBundleEvidence(nonce)))
     const r = await runVerify(ctx, okVerify)
     expect(findClaim(r, MEASURED)?.ok).toBe(false)
-    expect(findClaim(r, MEASURED)?.detail).toMatch(/no approved measurement set configured/)
+    expect(findClaim(r, MEASURED)?.detail).toMatch(/matches no approved measurement/)
   })
 })
 

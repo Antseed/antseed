@@ -27,16 +27,25 @@ With the [`antseed-verifier`](https://github.com/Antseed/antseed/tree/main/packa
 | `seller-node-tee-genuine` | The seller node runs an approved TEE seller build in a genuine Intel TDX enclave, on your own connection: the quote checks out against Intel's DCAP certificate chain with an acceptable TCB and debug off, its measurements show an approved TEE seller image on a released dstack OS, under rules that keep the seller's upstreams readable, and it was created for your nonce and bound to the seller's peer id and to the encrypted connection your buyer holds with the seller. Replayed or relayed quotes, unapproved builds and non-TDX machines fail. |
 | `seller-bound` | The seller's identity key signed the whole evidence bundle, so the enclave belongs to the peer you are paying. |
 
-Four more claims are reported for your own policy but do not decide the verdict:
+Five more claims are reported for your own policy but do not decide the verdict:
 
 | Claim | Reports |
 |---|---|
 | `seller-provider-tee-genuine` | The downstream inference provider's TEE quote is genuine TDX, and bound to this round when the provider declares a binding scheme. |
 | `seller-provider-gpu-cc` | The provider's GPUs run NVIDIA Confidential Computing, checked against NVIDIA's attestation service. |
-| `seller-provider-measured-image` | The provider quote's measurements match an allow list you control. |
+| `seller-provider-measured-image` | The provider quote's measurements match an allow list: yours, or a built-in list of approved providers. The built-in list checks the provider's own address, its base system, and that the software it runs is its public GitHub code. It has [limits](#limits-of-the-built-in-list). |
+| `seller-provider-code-proven` | One entry of that list proves all of it in this check: a fresh quote from the provider's own address, its base system, and its signed public code. `seller-provider-measured-image` can pass on less when the list is yours. It has the same [limits](#limits-of-the-built-in-list). |
 | `seller-provider-claims` | Named provider claims, each marked self-vouched or TEE-attested. |
 
 A passing seller-node check **does not guarantee that downstream inference runs inside a TEE**; provider, GPU, and measured-image claims are not guaranteed by the badge. Whether the model is what the provider claims is a separate check, done by [fingerprinting](/blog/model-verification-fingerprint-swarm).
+
+### Limits of the built-in list
+
+The built-in list approves one provider, Phala. When `seller-provider-measured-image` or `seller-provider-code-proven` passes because of it:
+
+- The check covers the copy of the provider's gateway that answered it. Prompts are tied to the provider's address, not to that copy.
+- The exact match with public GitHub code covers Phala's gateway, not the software on the model servers behind it.
+- Settings the provider's operator passes in at runtime are not measured.
 
 ## CLI
 
@@ -86,7 +95,7 @@ These environment variables tune the `antseed-verifier` SDK on the buyer:
 | Variable | Effect |
 |---|---|
 | `ANTSEED_VERIFIER_STRICT_TCB` | `true` accepts only TCB status `UpToDate`. By default `SWHardeningNeeded` is also accepted. |
-| `ANTSEED_VERIFIER_MEASURED_IMAGE_POLICY` | Allow list for `seller-provider-measured-image`, as inline JSON or `@/path/to/policy.json`. |
+| `ANTSEED_VERIFIER_MEASURED_IMAGE_POLICY` | Allow list for `seller-provider-measured-image` and `seller-provider-code-proven`, as inline JSON or `@/path/to/policy.json`. It replaces the built-in list. If you make either one required with `ANTSEED_VERIFIER_REQUIRED_CAPS`, you have to set this: the built-in list is informational and never decides the verdict. For `seller-provider-code-proven`, an entry needs the provider's origin, its base system and its `code` rule: copy a whole entry of the built-in list, as the [verifier's README](https://github.com/Antseed/antseed/tree/main/packages/antseed-verifier#a-policy-for-seller-provider-code-proven) shows. |
 | `ANTSEED_VERIFIER_NRAS_URL`, `ANTSEED_VERIFIER_NRAS_JWKS_URL` | Override NVIDIA attestation service endpoints for `seller-provider-gpu-cc`. |
 
 ## Gateway Console
@@ -105,7 +114,7 @@ The desktop app runs a gateway, so it has no verification setting of its own: op
 
 1. After a seller is selected and before any payment negotiation, the buyer challenges it on the reserved route `/_antseed/attest/<verifier-id>` over the existing encrypted connection. Attestation is never metered or charged.
 2. The check has a 30-second timeout.
-3. Routing reuses a passing check for at most five minutes. An initial failed TEE check is cached for five minutes, and each consecutive failure doubles the base retry delay, with some randomness and a limit of one hour.
+3. Routing reuses a passing check for at most five minutes. An initial failed TEE check is cached for five minutes, and each consecutive failure doubles the base retry delay, with some randomness and a limit of one hour. When the seller says that only the proof of its provider's code is not there yet, the seller can be checked again after 15 seconds, then after longer waits of up to five minutes.
 4. On failure, best-effort mode routes anyway and logs `did not pass ... (optional — routing anyway)`. Required mode fails the request with `502` and the failed claims.
 
 ## The trust boundary

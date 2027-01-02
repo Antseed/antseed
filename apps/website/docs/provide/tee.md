@@ -126,9 +126,11 @@ node deploy/tee-seller/compose.mjs --image ghcr.io/antseed/tee-seller@sha256:<di
   --env ANTSEED_VERIFIER_PROVIDER_BINDING_PUBKEY_FIELD=e2e_pubkey > docker-compose.json
 ```
 
-Buyers count the provider's quote (and show **Full TEE**) only when the provider is where your node sends prompts: your config has one upstream origin, and your node fetched the quote from that same origin. The fetch doesn't follow redirects, and the node reports the origin it used (images with verifier 0.1.6 or later). A second upstream, such as a fallback to a non-TEE API, evidence from another host, or an older image fails `seller-provider-tee-genuine` with the reason. Your node's own attestation is unaffected.
+Buyers count the provider's quote only when the provider is where your node sends prompts: your config has one upstream origin, and your node fetched the quote from that same origin. The fetch doesn't follow redirects, and the node reports the origin it used (images with verifier 0.1.6 or later). A second upstream, such as a fallback to a non-TEE API, evidence from another host, or an older image fails `seller-provider-tee-genuine` with the reason. Your node's own attestation is unaffected.
 
-The SDK is provider-agnostic: no vendor hosts or schemas are built in, so pointing it at a different confidential-inference backend is configuration only. For a worked example against a live third-party TDX provider, see the [SDK's end-to-end guide](https://github.com/Antseed/antseed/blob/main/packages/antseed-verifier/docs/e2e-report-data-schemes.md).
+A counted quote is not enough for **Full TEE**. It shows that the provider runs on genuine TEE hardware, not what it runs there, and it could be a relay to a model API outside any TEE. Buyers show **Full TEE** only when `seller-provider-code-proven` passes too: a quote bound to the current check shows that an approved provider runs its signed public code. By default that is only Phala, and your seller image has to be recent enough to send the proof. Every other seller that passes shows **Partial TEE**.
+
+Sending a provider's evidence is provider-agnostic: pointing the SDK at a different confidential-inference backend is configuration only. For a worked example against a live third-party TDX provider, see the [SDK's end-to-end guide](https://github.com/Antseed/antseed/blob/main/packages/antseed-verifier/docs/e2e-report-data-schemes.md).
 
 For an ACI-compatible provider, use the [`aci` adapter](https://github.com/Antseed/antseed/blob/main/packages/antseed-verifier/REDPILL.md):
 
@@ -140,6 +142,10 @@ node deploy/tee-seller/compose.mjs --image ghcr.io/antseed/tee-seller@sha256:<di
 ```
 
 `ANTSEED_VERIFIER_PROVIDER_ACI_URL` is allowed as a literal compose setting; the legacy fallback `ACI_ATTESTATION_URL` is not. Use a keyless endpoint: a separate hidden `ACI_API_KEY` is rejected unless the seller config names it as a provider's `apiKeyEnv`.
+
+For a provider on the [verifier's built-in list](https://github.com/Antseed/antseed/blob/main/packages/antseed-verifier/src/approved-providers.ts), your node also sends proof of the software the provider runs: its boot log, its deployment file and GitHub's signed record. It collects them itself through the provider's adapter: `aci` for Phala, whose report the evidence URL setting can't read. It looks the signed record up when it starts and when the provider has a new release, and answers without the proof until it has the record. Only the provider's stable releases count. An older seller image doesn't send this proof, so `seller-provider-measured-image` and `seller-provider-code-proven` fail until you update.
+
+Both claims have [three limits](/docs/verify-tee#limits-of-the-built-in-list): they cover the copy of the provider's gateway that answered the check, while your node's prompts are tied to the provider's address and not to that copy; the exact GitHub match covers Phala's gateway, not the software on the model servers behind it; and settings the provider's operator passes in at runtime are not measured.
 
 ## 6. Test the full loop as a buyer
 

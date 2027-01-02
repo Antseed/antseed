@@ -339,7 +339,7 @@ export function registerGatewayPeersCommand(gateway: Command): void {
       }
       console.log(table.toString())
       if (peers.some((peer) => peer.tee)) {
-        console.log(chalk.dim('TEE: full = seller node and its model provider attested; partial = seller node only, its model provider may see requests; unverified = advertised, not attested yet.'))
+        console.log(chalk.dim('TEE: full = seller node and its model provider verified; partial = seller node only, its model provider is not fully verified and may see requests; unverified = advertised, not attested yet.'))
       }
     }))
 }

@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest'
 import { createHash } from 'node:crypto'
-import { DSTACK_RUNTIME_EVENT_TYPE, composeHashFromEventLog, parseDstackEventLog, runtimeEventDigest, rtmr3Events, type DstackEvent } from './dstack-event-log.js'
+import { DSTACK_RUNTIME_EVENT_TYPE, composeHashFromEventLog, measuredAppFromEventLog, parseDstackEventLog, runtimeEventDigest, rtmr3Events, type DstackEvent } from './dstack-event-log.js'
 
 const COMPOSE = 'ab'.repeat(32)
 
@@ -62,6 +62,7 @@ describe('composeHashFromEventLog', () => {
   it('rejects a CVM that ran init scripts outside the compose file', () => {
     const log = bootLog(undefined, [event('init-script-hash', '33'.repeat(32))])
     expect(composeHashFromEventLog(log, replay(log))).toEqual({ error: 'the CVM ran init scripts outside the approved compose file' })
+    expect(measuredAppFromEventLog(log, replay(log))).toMatchObject({ composeHash: COMPOSE, initScriptHashes: [expect.any(String)] })
   })
 
   it('rejects an init script disguised by moving a ":" between name and payload (same v1 digest)', () => {

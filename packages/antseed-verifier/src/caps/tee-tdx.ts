@@ -120,6 +120,8 @@ export interface ParsedTdxQuote {
   builtImages?: ApprovedSellerImage[]
   /** Why the evidence's build record approves no image, when it carried one. */
   imageBuildError?: string
+  /** Provider evidence: what ties the measured app to public code (TeeTdxEvidence.code), unchecked. */
+  code?: unknown
   /** Provider evidence: the https origin the seller fetched it from (TeeTdxEvidence.origin). */
   origin?: string
   /** Set when DCAP or token verification, or evidence decoding, threw. */
@@ -147,6 +149,8 @@ interface TeeTdxEvidence {
   vmConfig?: string
   appCompose?: string
   imageBuild?: unknown
+  /** Provider evidence: the public records of the app the provider runs (ProviderCodeProof in provider-code.ts). */
+  code?: unknown
   /**
    * Provider evidence: the https origin the seller's prover fetched it from, without following
    * redirects. Only the prover writes it, so a buyer relies on it only when the seller node is
@@ -159,7 +163,7 @@ export function encodeTeeTdxEvidence(
   quote: Uint8Array,
   collateral?: unknown,
   binding?: ReportDataBinding,
-  extra?: { eventLog?: DstackEvent[]; rawEventLog?: string; vmConfig?: string; appCompose?: string; imageBuild?: unknown; origin?: string },
+  extra?: Omit<TeeTdxEvidence, 'quote' | 'collateral' | 'binding'>,
 ): Uint8Array {
   const blob: TeeTdxEvidence = {
     quote: Buffer.from(quote).toString('base64'),
@@ -170,6 +174,7 @@ export function encodeTeeTdxEvidence(
     ...(extra?.vmConfig !== undefined ? { vmConfig: extra.vmConfig } : {}),
     ...(extra?.appCompose !== undefined ? { appCompose: extra.appCompose } : {}),
     ...(extra?.imageBuild !== undefined ? { imageBuild: extra.imageBuild } : {}),
+    ...(extra?.code !== undefined ? { code: extra.code } : {}),
     ...(extra?.origin !== undefined ? { origin: extra.origin } : {}),
   }
   return new TextEncoder().encode(JSON.stringify(blob))
@@ -220,6 +225,7 @@ function decodeTeeTdxEnvelope(envelope: unknown): Omit<TeeTdxEvidence, 'quote'> 
     ...(parsed.vmConfig !== undefined ? { vmConfig: parsed.vmConfig } : {}),
     ...(parsed.appCompose !== undefined ? { appCompose: parsed.appCompose } : {}),
     ...(parsed.imageBuild !== undefined ? { imageBuild: parsed.imageBuild } : {}),
+    ...(parsed.code !== undefined ? { code: parsed.code } : {}),
     ...(parsed.origin !== undefined ? { origin: parsed.origin } : {}),
   }
 }
@@ -287,29 +293,18 @@ export async function verifyTdxEvidence(
       return { quoteEvidence: evidence, status: '', td: null, error: `Confidential Space token verification failed: ${msg(err)}` }
     }
   }
-  let quote: Uint8Array
-  let collateral: unknown
-  let binding: ReportDataBinding | undefined
-  let eventLog: DstackEvent[] | undefined
-  let appCompose: string | undefined
-  let rawEventLog: string | undefined
-  let vmConfig: string | undefined
-  let imageBuild: unknown
-  let origin: string | undefined
+  let decoded: ReturnType<typeof decodeTeeTdxEnvelope>
   try {
-    ;({ quote, collateral, binding, eventLog, appCompose, rawEventLog, vmConfig, imageBuild, origin } = decodeTeeTdxEnvelope(envelope))
+    decoded = decodeTeeTdxEnvelope(envelope)
   } catch (err) {
     return { quoteEvidence: evidence, status: '', td: null, error: `malformed tee-tdx evidence: ${msg(err)}` }
   }
+  const { quote, collateral, imageBuild, ...fromSeller } = decoded
   try {
     const raw = await verifyQuote(quote, collateral, nowSecs)
-    return {
-      quoteEvidence: evidence, status: raw.status, td: raw.td,
-      ...(binding ? { binding } : {}), ...(eventLog !== undefined ? { eventLog } : {}), ...(appCompose !== undefined ? { appCompose } : {}),
-      ...(rawEventLog !== undefined ? { rawEventLog } : {}), ...(vmConfig !== undefined ? { vmConfig } : {}),
-      ...(origin !== undefined ? { origin } : {}), ...(await verifiedImageBuild(imageBuild)),
-    }
+    return { ...fromSeller, quoteEvidence: evidence, status: raw.status, td: raw.td, ...(await verifiedImageBuild(imageBuild)) }
   } catch (err) {
+    const { binding } = fromSeller
     return { quoteEvidence: evidence, status: '', td: null, ...(binding ? { binding } : {}), error: `quote verification failed: ${msg(err)}` }
   }
 }
@@ -555,7 +550,9 @@ export function makeTdxCap(
       const result: ClaimResult = { claim, ok: true, detail: `genuine Intel TDX quote (TCB ${p.status}); ${scope}; ${freshness}` }
       if (!build) {
         const notUpstream = opts?.sellerNode ? undefined : unattestedUpstreams(input.round?.sellerNode, p.origin)
-        return notUpstream ? { claim, ok: false, detail: `genuine Intel TDX quote (TCB ${p.status}), but ${notUpstream}` } : result
+        if (notUpstream) return { claim, ok: false, detail: `genuine Intel TDX quote (TCB ${p.status}), but ${notUpstream}` }
+        if (!opts?.sellerNode && binding && input.round?.sellerNode && p.origin) input.round.provider = { origin: p.origin }
+        return result
       }
       const origins = recordSellerNode(input, 'dstack', build)
       return [result, { claim: claimId(NODE_UPSTREAMS_CLAIM), ok: true, detail: origins.join(', ') }]

@@ -8,6 +8,7 @@ import {
   teeScope,
   teeUpstreams,
   TEE_PROVIDER_CLAIM,
+  TEE_PROVIDER_CODE_CLAIM,
   TEE_REQUIRED_CLAIMS,
   TEE_UPSTREAMS_CLAIM,
   type AttestedSellerConfig,
@@ -38,11 +39,22 @@ describe('seller-node TEE evidence', () => {
     expect(isFreshSellerNodeEvidence({ ...evidence, unavailable: true }, 150)).toBe(false);
     expect(isFreshSellerNodeEvidence({ ...evidence, checking: true }, 150)).toBe(false);
   });
-  it('is end-to-end only when the provider TEE claim passes', () => {
+  it('is end-to-end only when the provider TEE is genuine and its code is proven', () => {
+    const genuine = { claim: TEE_PROVIDER_CLAIM, ok: true };
+    const proven = { claim: TEE_PROVIDER_CODE_CLAIM, ok: true };
     expect(teeScope({ claims })).toBe('seller-node');
-    expect(teeScope({ claims: [...claims, { claim: TEE_PROVIDER_CLAIM, ok: true }] })).toBe('end-to-end');
-    expect(teeScope({ claims: [...claims, { claim: TEE_PROVIDER_CLAIM, ok: false }] })).toBe('seller-node');
-    expect(teeScope({ claims: [...claims, { claim: TEE_PROVIDER_CLAIM, ok: true }, { claim: TEE_PROVIDER_CLAIM, ok: false }] })).toBe('seller-node');
+    expect(teeScope({ claims: [...claims, genuine, proven] })).toBe('end-to-end');
+    // A genuine TDX quote alone could come from a VM that relays prompts to a model API outside any TEE.
+    expect(teeScope({ claims: [...claims, genuine] })).toBe('seller-node');
+    expect(teeScope({ claims: [...claims, genuine, { ...proven, ok: false }] })).toBe('seller-node');
+    // A match with a buyer's own list can hold for an old quote or another app on the same base system.
+    const listed = { claim: 'antseed-verifier:seller-provider-measured-image', ok: true };
+    expect(teeScope({ claims: [...claims, genuine, listed] })).toBe('seller-node');
+    expect(teeScope({ claims: [...claims, genuine, listed, { ...proven, ok: false }] })).toBe('seller-node');
+    expect(teeScope({ claims: [...claims, proven] })).toBe('seller-node');
+    expect(teeScope({ claims: [...claims, { ...genuine, ok: false }, proven] })).toBe('seller-node');
+    expect(teeScope({ claims: [...claims, genuine, { ...genuine, ok: false }, proven] })).toBe('seller-node');
+    expect(teeScope({ claims: [...claims, genuine, proven, { ...proven, ok: false }] })).toBe('seller-node');
   });
   it('reads the attested upstream hosts of a passing seller node', () => {
     const upstreams = { claim: TEE_UPSTREAMS_CLAIM, ok: true, detail: 'https://api.example.com, https://backup.example:8443, nonsense' };

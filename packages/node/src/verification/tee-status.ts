@@ -7,6 +7,8 @@ export const TEE_REQUIRED_CLAIMS = [
 ] as const
 /** Optional claim: the downstream inference provider also runs in a genuine TEE. */
 export const TEE_PROVIDER_CLAIM = 'antseed-verifier:seller-provider-tee-genuine'
+/** Optional claim: a quote bound to this round shows that an approved provider's TEE runs its signed public code. */
+export const TEE_PROVIDER_CODE_CLAIM = 'antseed-verifier:seller-provider-code-proven'
 /** Reported with a passing seller node: the https origins its measured config sends prompts to, comma-separated. */
 export const TEE_UPSTREAMS_CLAIM = 'antseed-verifier:seller-node-upstreams'
 
@@ -56,7 +58,9 @@ export interface DesktopTeeStatus {
 
 /**
  * How far a verified seller's TEE reaches: `end-to-end` when the upstream provider is attested
- * too, `seller-node` when only the seller node is (e.g. it forwards to a non-TEE model API).
+ * too and proven to run its signed public code, `seller-node` otherwise. A genuine provider quote alone is not
+ * enough: the VM behind it may relay prompts to a model API outside any TEE. Nor is a match with a
+ * buyer's own measurement list, which can hold for an old quote or for another app on the same base system.
  */
 export type TeeScope = 'end-to-end' | 'seller-node'
 
@@ -70,7 +74,9 @@ export function passedSellerNodeClaims(claims: readonly TeeClaim[]): boolean {
 }
 
 export function teeScope(evidence: Pick<TeeEvidence, 'claims'>): TeeScope {
-  return passedClaim(evidence.claims, TEE_PROVIDER_CLAIM) ? 'end-to-end' : 'seller-node'
+  return passedClaim(evidence.claims, TEE_PROVIDER_CLAIM) && passedClaim(evidence.claims, TEE_PROVIDER_CODE_CLAIM)
+    ? 'end-to-end'
+    : 'seller-node'
 }
 
 /** The hosts a verified seller node forwards prompts to, as its attested config names them. */

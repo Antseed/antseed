@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto'
 import type { Prover, SellerRequest, SellerResponse } from './antseed-node-types.js'
 import './caps/index.js' // side-effect: register the capability menu
 import { listCapabilities } from './capability.js'
@@ -5,9 +6,14 @@ import { evmAddressFromPrivateKey, signerFromPrivateKey } from './caps/seller-bo
 import { NODE_TEE_CAP_ID, PROVIDER_TEE_CAP_ID, encodeTeeTdxEvidence, tdxConfigKey } from './caps/tee-tdx.js'
 import { GPU_CAP_ID, gpuConfigKey } from './caps/gpu-nvidia.js'
 import { claimsConfigKey } from './caps/provider-claims.js'
+import { withProofPending, withProviderCode, type ProviderReport } from './provider-code.js'
 import { loadAdapter } from './adapters/index.js'
+import { approvedProviderAt } from './approved-providers.js'
 import {
   CHANNEL_BINDING_HEADER,
+  MAX_ATTEST_RESPONSE_BYTES,
+  NONCE_BYTES,
+  SELLER_BOUND_CAP_ID,
   VERIFIER_ID,
   decodeAttestRequest,
   encodeAttestResponse,
@@ -49,6 +55,9 @@ const PROVIDER_CLAIMS_FIELD = 'ANTSEED_VERIFIER_PROVIDER_CLAIMS_FIELD'
 const PROVIDER_BINDING_SCHEME = 'ANTSEED_VERIFIER_PROVIDER_BINDING_SCHEME'
 const PROVIDER_BINDING_PUBKEY_FIELD = 'ANTSEED_VERIFIER_PROVIDER_BINDING_PUBKEY_FIELD'
 
+/** What the seller-bound entry adds to a response, with room to spare. */
+const SIGNATURE_ROOM_BYTES = 1024
+
 function msg(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
 }
@@ -82,21 +91,17 @@ function logOutcome(shape: string, lines: string[]): void {
  * provider's evidence in-process (the adapter handles that provider's auth and response shape)
  * and map it onto the provider caps, instead of the generic http evidence route. The evidence
  * is also exposed as evidence:<capId> config so seller-bound binds it. A failure omits the
- * provider caps, like an unconfigured http route.
+ * provider caps, like an unconfigured http route. Returns the parts of the provider's report that
+ * prove its code.
  */
 async function collectViaAdapter(
   nonce: Uint8Array,
   caps: string[],
-  evidence: Record<string, Uint8Array>,
-  config: Record<string, string>,
+  put: (capId: string, bytes: Uint8Array) => void,
   log: string[],
-): Promise<void> {
+): Promise<ProviderReport | undefined> {
   const id = process.env[PROVIDER_ADAPTER]?.trim()
   if (!id) return
-  const put = (capId: string, bytes: Uint8Array): void => {
-    evidence[capId] = bytes
-    config[evidenceConfigKey(capId)] = Buffer.from(bytes).toString('base64')
-  }
   try {
     const adapter = await loadAdapter(id)
     const ev = await adapter.fetchEvidence(nonce, process.env)
@@ -107,6 +112,7 @@ async function collectViaAdapter(
     if (ev.gpuEvidence && caps.includes(GPU_CAP_ID)) {
       put(GPU_CAP_ID, new TextEncoder().encode(JSON.stringify(ev.gpuEvidence)))
     }
+    return { eventLog: ev.eventLog, appCompose: ev.appCompose }
   } catch (err) {
     log.push(`[${VERIFIER_ID}] provider adapter "${id}" not offered: ${msg(err)}\n`)
   }
@@ -228,26 +234,51 @@ const prover: Prover = {
     const sign = buildSigner(peerId, log)
 
     const evidence: Record<string, Uint8Array> = {}
+    // Also exposed to later dependent collectors (seller-bound signs over all of it).
+    const put = (capId: string, bytes: Uint8Array): void => {
+      evidence[capId] = bytes
+      config[evidenceConfigKey(capId)] = Buffer.from(bytes).toString('base64')
+    }
     const skipped: string[] = []
     let shape = caps.includes(NODE_TEE_CAP_ID) ? `${config[tdxConfigKey(NODE_TEE_CAP_ID, 'source')]}` : ''
     // A selected provider adapter pre-fills the provider caps in-process, before the collect loop.
-    await collectViaAdapter(nonce, caps, evidence, config, log)
+    const report = await collectViaAdapter(nonce, caps, put, log)
+    // The proof of the provider's code is looked up while the other caps are collected. It goes along only
+    // if it is ready by then, so a slow lookup never costs a buyer the caps it requires.
+    const providerEvidence = evidence[PROVIDER_TEE_CAP_ID]
+    const proving = report && providerEvidence && withProviderCode(providerEvidence, report, (reason) => {
+      log.push(`[${VERIFIER_ID}] provider code not proven, so buyers do not approve it: ${reason}\n`)
+    })
+    const addProof = async (): Promise<void> => {
+      if (!proving) return
+      // One turn of the event loop: enough for a record that was found before, and no wait for a lookup.
+      let bytes = await Promise.race([proving, new Promise<undefined>((resolve) => { setImmediate(() => resolve(undefined)) })])
+      if (!bytes) {
+        log.push(`[${VERIFIER_ID}] provider code proof not ready yet; a later round has it\n`)
+        bytes = withProofPending(providerEvidence)
+      }
+      if (encodeAttestResponse({ ...evidence, [PROVIDER_TEE_CAP_ID]: bytes }).length > MAX_ATTEST_RESPONSE_BYTES - SIGNATURE_ROOM_BYTES) {
+        log.push(`[${VERIFIER_ID}] provider code proof left out: the response would be too large for buyers\n`)
+        return
+      }
+      put(PROVIDER_TEE_CAP_ID, bytes)
+    }
     // Registry order guarantees a dependency (tee-tdx) is collected before its dependents.
     for (const cap of listCapabilities()) {
       if (!caps.includes(cap.id) || !cap.collect) continue
       shape += ` ${cap.id}`
       if (evidence[cap.id]) continue // already provided by the adapter
+      if (cap.id === SELLER_BOUND_CAP_ID) await addProof() // it signs over the whole bundle
       try {
-        const bytes = await cap.collect({ nonce, peerId, config, sign })
-        evidence[cap.id] = bytes
-        // Expose to later dependent collectors (seller-bound binds to the tee-tdx evidence).
-        config[evidenceConfigKey(cap.id)] = Buffer.from(bytes).toString('base64')
+        put(cap.id, await cap.collect({ nonce, peerId, config, sign }))
       } catch (err) {
         // Unsupported by this seller's infra (or a dependency was missing) — omit the cap.
         skipped.push(cap.id)
         log.push(`[${VERIFIER_ID}] capability "${cap.id}" not offered: ${msg(err)}\n`)
       }
     }
+
+    if (!evidence[SELLER_BOUND_CAP_ID]) await addProof()
 
     // One-line collection summary, so the seller sees which caps produced evidence this round.
     const collected = Object.keys(evidence)
@@ -260,5 +291,21 @@ const prover: Prover = {
     return { statusCode: 200, headers: { 'content-type': 'application/json' }, body: encodeAttestResponse(evidence) }
   },
 }
+
+/**
+ * Look up the signed record of the provider's release before the first buyer asks. It asks nothing of a
+ * provider that has no code to prove. Never throws.
+ */
+async function prepareProviderCode(id: string): Promise<void> {
+  const adapter = await loadAdapter(id).catch(() => undefined)
+  if (!approvedProviderAt(adapter?.origin?.(process.env))?.code) return
+  let evidence: Uint8Array | undefined
+  const report = await collectViaAdapter(randomBytes(NONCE_BYTES), [PROVIDER_TEE_CAP_ID], (_, bytes) => { evidence = bytes }, [])
+  if (report && evidence) await withProviderCode(evidence, report, () => undefined)
+}
+
+// A seller loads this module when it starts; only a seller sets the adapter.
+const startAdapter = process.env[PROVIDER_ADAPTER]?.trim()
+if (startAdapter) void prepareProviderCode(startAdapter)
 
 export default prover

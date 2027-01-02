@@ -35,7 +35,7 @@ export type NetworkModelType = NetworkServiceOffer['type']
 export type NetworkModelPeerOffer = {
   unitBillingModels?: NetworkServiceOffer['unitBillingModels']
   advertisedVerifierIds?: string[]
-  /** For a proven TEE seller: whether its model provider is attested too (`end-to-end`) or only the seller (`seller-node`). */
+  /** For a proven TEE seller: `end-to-end` when its model provider is also proven to run its public code in a TEE, `seller-node` otherwise. */
   teeScope?: TeeScope
   peerId: string
   displayName?: string

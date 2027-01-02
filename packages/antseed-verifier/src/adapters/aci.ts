@@ -13,7 +13,7 @@ const TIMEOUT_MS = 20_000
 
 interface AciReport {
   workload_keyset_digest?: string
-  attestation?: { evidence?: { quote?: string } }
+  attestation?: { evidence?: { quote?: string; event_log?: unknown; app_compose?: unknown } }
 }
 
 /** Validate ACI's workload_keyset_digest ("sha256:<64 hex>") and return it verbatim. */
@@ -24,8 +24,17 @@ function keysetDigest(raw: unknown): string {
   return raw
 }
 
+function attestationUrl(env: Record<string, string | undefined>): string | undefined {
+  return env['ANTSEED_VERIFIER_PROVIDER_ACI_URL'] ?? env['ACI_ATTESTATION_URL']
+}
+
+function origin(env: Record<string, string | undefined>): string | undefined {
+  const url = attestationUrl(env)
+  return url && URL.canParse(url) ? new URL(url).origin : undefined
+}
+
 async function fetchEvidence(nonce: Uint8Array, env: Record<string, string | undefined>): Promise<ProviderEvidence> {
-  const url = env['ANTSEED_VERIFIER_PROVIDER_ACI_URL'] ?? env['ACI_ATTESTATION_URL']
+  const url = attestationUrl(env)
   if (!url) throw new Error('ANTSEED_VERIFIER_PROVIDER_ACI_URL is required (or ACI_ATTESTATION_URL; e.g. https://<gateway>/v1/aci/attestation)')
 
   const nonceHex = Buffer.from(nonce).toString('hex')
@@ -39,7 +48,8 @@ async function fetchEvidence(nonce: Uint8Array, env: Record<string, string | und
   if (!resp.ok) throw new Error(`aci attestation HTTP ${resp.status}`)
 
   const report = (await resp.json()) as AciReport
-  const quoteHex = report?.attestation?.evidence?.quote
+  const evidence = report?.attestation?.evidence
+  const quoteHex = evidence?.quote
   if (typeof quoteHex !== 'string' || quoteHex.length === 0) {
     throw new Error('aci report has no attestation.evidence.quote')
   }
@@ -47,9 +57,11 @@ async function fetchEvidence(nonce: Uint8Array, env: Record<string, string | und
     quote: new Uint8Array(Buffer.from(quoteHex.replace(/^0x/, ''), 'hex')),
     bindingScheme: 'aci-keyset-v1',
     ingredients: { keysetDigest: keysetDigest(report.workload_keyset_digest) },
+    ...(evidence?.event_log !== undefined ? { eventLog: evidence.event_log } : {}),
+    ...(typeof evidence?.app_compose === 'string' ? { appCompose: evidence.app_compose } : {}),
     origin: new URL(full).origin,
   }
 }
 
-const adapter: ProviderAdapter = { id: 'aci', fetchEvidence }
+const adapter: ProviderAdapter = { id: 'aci', origin, fetchEvidence }
 export default adapter
