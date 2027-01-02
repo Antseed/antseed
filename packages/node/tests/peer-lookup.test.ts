@@ -14,7 +14,8 @@ import {
 } from '../src/discovery/dht-node.js';
 import type { DHTNode } from '../src/discovery/dht-node.js';
 import type { MetadataResolver, PeerEndpoint } from '../src/discovery/metadata-resolver.js';
-import { METADATA_VERSION, type PeerMetadata } from '../src/discovery/peer-metadata.js';
+import { METADATA_VERSION, MIN_SUPPORTED_METADATA_VERSION, type PeerMetadata, type ProviderAnnouncement } from '../src/discovery/peer-metadata.js';
+import { AntseedNode } from '../src/node.js';
 
 // These tests answer the metadata request through the global fetch; metadata-request.test.ts makes real ones.
 vi.mock('../src/discovery/unpooled-http.js', () => ({
@@ -45,6 +46,57 @@ function buildMetadata(overrides?: Partial<PeerMetadata>): PeerMetadata {
 }
 
 describe('PeerLookup', () => {
+  describe.each([MIN_SUPPORTED_METADATA_VERSION, METADATA_VERSION])('a signed v%i listing with names buyers cannot match', (version) => {
+    const price = { inputUsdPerMillion: 1, outputUsdPerMillion: 2 };
+    const offer = (provider: string, services: string[], extra: Partial<ProviderAnnouncement> = {}): ProviderAnnouncement =>
+      ({ provider, services, defaultPricing: price, maxConcurrency: 1, currentLoad: 0, ...extra });
+    /** The peer a buyer routes to after it looked the seller up and checked its signature. */
+    const discovered = async (providers: ProviderAnnouncement[], tamper: Partial<PeerMetadata> = {}) => {
+      const wallet = Wallet.createRandom();
+      const unsigned = buildMetadata({ version, peerId: wallet.address.slice(2).toLowerCase() as any, providers, signature: '' });
+      const signature = Buffer.from(signData(wallet, encodeMetadataForSigning(unsigned))).toString('hex');
+      const lookup = new PeerLookup({
+        ...DEFAULT_LOOKUP_CONFIG,
+        dht: { lookup: async () => [{ host: '192.0.2.1', port: 6882 }] } as unknown as DHTNode,
+        metadataResolver: { resolve: async () => ({ ...unsigned, signature, ...tamper }) },
+      });
+      const [result] = await lookup.findByPeerId(unsigned.peerId);
+      return result ? new AntseedNode({ role: 'buyer' })['_lookupResultToPeerInfo'](result) : null;
+    };
+
+    it('keeps the other providers and leaves out the one named with a comma', async () => {
+      const peer = await discovered([offer('open,ai', ['model-a']), offer('anthropic', ['model-b'])]);
+      expect(peer?.providers).toEqual(['anthropic']);
+      expect(Object.keys(peer!.providerPricing!)).toEqual(['anthropic']);
+      expect(peer!.metadata!.providers.map((p) => p.provider)).toEqual(['anthropic']);
+      expect(peer!.defaultInputUsdPerMillion).toBe(1);
+    });
+
+    it('leaves out every spelling of a provider name that has several, and keeps one that only a padded name resembles', async () => {
+      const peer = await discovered([offer('openai', ['model-a']), offer('OpenAI', ['model-a']), offer('anthropic', ['model-b']), offer(' anthropic ', ['model-b']), offer('Venice', ['model-c']), offer('Venice', ['model-d'])]);
+      expect(peer?.providers).toEqual(['anthropic', 'Venice', 'Venice']);
+    });
+
+    it('leaves out one service and what describes it, and a provider left with no service', async () => {
+      const described = { servicePricing: { 'model-a': price, 'model-b ': price }, serviceApiProtocols: { 'model-a': ['openai-chat-completions' as const], 'model-b ': ['openai-chat-completions' as const] } };
+      const peer = await discovered([
+        offer('openai', ['model-a', 'model-b '], described),
+        // An empty service list would read as "any service".
+        offer('anthropic', ['model-c ']),
+        offer('venice', [], { serviceApiProtocols: described.serviceApiProtocols }),
+      ]);
+      expect(peer?.providers).toEqual(['openai', 'venice']);
+      const [openai, venice] = peer!.metadata!.providers;
+      expect(openai!.services).toEqual(['model-a']);
+      expect([openai!.servicePricing, openai!.serviceApiProtocols, venice!.serviceApiProtocols].map((map) => Object.keys(map!))).toEqual([['model-a'], ['model-a'], ['model-a']]);
+      expect(Object.keys(peer!.providerPricing!['openai']!.services!)).toEqual(['model-a']);
+    });
+
+    it('is still dropped when its signature does not cover what it lists', async () => {
+      expect(await discovered([offer('open,ai', ['model-a']), offer('anthropic', ['model-b'])], { providers: [offer('anthropic', ['model-b'])] })).toBeNull();
+    });
+  });
+
   it('findAll fans out across every subnet (and the wildcard) and unions the results', async () => {
     // Build a synthetic network where each subnet topic returns one unique
     // endpoint, plus the wildcard topic returns one legacy endpoint that

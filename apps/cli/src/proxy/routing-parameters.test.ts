@@ -2,9 +2,12 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { PeerInfo } from '@antseed/node'
 import {
+  findFailingServiceRoutes,
   findMissingRequiredParameters,
   findUnannouncedRequestParameters,
   parseRequiredParametersHeader,
+  pickProviderForPeer,
+  resolvePeerRoutePlan,
 } from './routing.js'
 
 const encode = (value: unknown): Uint8Array => new TextEncoder().encode(JSON.stringify(value))
@@ -173,3 +176,21 @@ test('skips unparseable bodies and requests without a resolved service or protoc
   assert.deepEqual(findUnannouncedRequestParameters(imagePeer, 'openai', 'gpt-image-1', null, request), [])
 })
 
+test('a provider announced with capital letters is matched in any letter case', () => {
+  const health = { status: 'failing' as const, reason: 'timeout' as const }
+  const peer = makePeer({
+    providers: ['OpenAI'],
+    providerPricing: { OpenAI: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }, services: { 'model-a': { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } } } },
+    providerServiceApiProtocols: { OpenAI: { services: { 'model-a': ['openai-responses'] } } },
+    providerServiceHealth: { OpenAI: { services: { 'model-a': health } } },
+  })
+  for (const provider of [null, 'openai']) {
+    assert.deepEqual(findFailingServiceRoutes([peer], 'openai-responses', 'model-a', provider, []), [{ peerId: peer.peerId, serviceId: 'model-a', health }])
+  }
+  // A model the seller does not list falls back to the protocols it announces for the provider.
+  assert.equal(resolvePeerRoutePlan(peer, 'openai-responses', 'model-b', null, { serviceFilterMode: 'lenient' })?.selection?.requiresTransform, false)
+  assert.equal(resolvePeerRoutePlan(peer, 'openai-responses', 'model-b', null), null)
+
+  const request = { ...makeRequest({ model: 'model-a' }), path: '/v1/messages' }
+  assert.equal(pickProviderForPeer(makePeer({ providers: ['openai', 'Anthropic'] }), request), 'anthropic')
+})

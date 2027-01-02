@@ -1,6 +1,6 @@
 import { computeCostUsdc, isExposedResponseHeader, usageForBilling, type PeerInfo, type SerializedHttpRequest, type SerializedHttpResponse } from '@antseed/node'
 import { ROUTE_SELECTION_HEADER } from './route-selection.js'
-import { pickProviderForPeer } from './routing.js'
+import { announcedProvider, pickProviderForPeer } from './routing.js'
 import { extractRequestedService } from './request-utils.js'
 import { FREE_TIER_SERVED_COVERED, FREE_TIER_SERVED_HEADER } from '@antseed/node/free-tier-program'
 
@@ -81,13 +81,13 @@ function setPricingHeaders(headers: Record<string, string>, pricing: ResolvedPri
  */
 function setUnitPricedHeader(headers: Record<string, string>, peer: PeerInfo, provider: string, service: string | null): void {
   if (!service) return
-  const models = peer.providerServiceUnitBillingModels?.[provider]?.services?.[service]
+  const models = peer.providerServiceUnitBillingModels?.[announcedProvider(peer, provider)]?.services?.[service]
   const priced = Object.values(models ?? {}).some((model) => (model?.components ?? []).some((component) => component.priceUsd > 0))
   headers['x-antseed-unit-priced'] = priced ? '1' : '0'
 }
 
 function resolvePeerPricing(peer: PeerInfo, provider: string, service: string | null): ResolvedPricing {
-  const providerPricing = peer.providerPricing?.[provider]
+  const providerPricing = peer.providerPricing?.[announcedProvider(peer, provider)]
   if (providerPricing) {
     const servicePricing = service ? providerPricing.services?.[service] : undefined
     if (servicePricing) {

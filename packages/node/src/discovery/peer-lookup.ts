@@ -11,7 +11,7 @@ import {
 import type { PeerMetadata } from "./peer-metadata.js";
 import { encodeMetadataForSigning } from "./metadata-codec.js";
 import type { MetadataResolver, PeerEndpoint } from "./metadata-resolver.js";
-import { validateMetadata } from "./metadata-validator.js";
+import { matchableProviders, validateMetadata } from "./metadata-validator.js";
 import { debugLog, debugWarn } from "../utils/debug.js";
 
 function shuffle<T>(arr: T[]): T[] {
@@ -434,7 +434,8 @@ export class PeerLookup {
       + `providers=${metadata.providers.length}`,
     );
     this.clockSkewSuspected = false;
-    return { metadata, host: peer.host, port: peer.port };
+    // Only now: the signature covers the listing as the seller wrote it.
+    return { metadata: { ...metadata, providers: matchableProviders(metadata.providers) }, host: peer.host, port: peer.port };
   }
 
   async verifyMetadataSignature(metadata: PeerMetadata): Promise<boolean> {

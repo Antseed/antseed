@@ -38,6 +38,18 @@ test('recommendations keep allowed destinations in router order, each naming its
   ])
 })
 
+test('a provider announced with capital letters is a candidate, named or not', () => {
+  const capitalized = {
+    ...peer, providers: ['OpenAI'],
+    providerPricing: { OpenAI: peer.providerPricing!['openai'] }, providerServiceApiProtocols: { OpenAI: peer.providerServiceApiProtocols!['openai'] },
+  } as PeerInfo
+  const named = (provider: string) => ({ ...request, headers: { ...request.headers, 'x-antseed-provider': provider } })
+  for (const sent of [request, named('openai'), named('OpenAI')]) {
+    assert.deepEqual(eligibleRouterCandidates(sent, [capitalized], [], null, () => true).map(({ provider, serviceId }) => [provider, serviceId]), [['OpenAI', 'model-a']])
+  }
+  assert.deepEqual(eligibleRouterCandidates(named('other'), [capitalized], [], null, () => true), [])
+})
+
 test('a recommendation becomes an ordinary inference request with its own ID', () => {
   const pinned = { ...request, headers: { ...request.headers, 'x-antseed-pin-peer': 'c'.repeat(40), 'x-antseed-prefer-peer': 'd'.repeat(40), 'x-antseed-provider': 'openai' } }
   const exact = requestForRecommendation(pinned, { serviceId: 'model-a', peerId: peer.peerId, provider: 'anthropic' }, 'attempt-1')

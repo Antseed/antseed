@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -113,5 +113,57 @@ describe('seller providers', () => {
     await node.stop();
     expect(stopA).toHaveBeenCalledTimes(1);
     expect(stopB).toHaveBeenCalledTimes(1);
+  });
+
+  describe('are checked by name before the seller starts', () => {
+    const named = (...names: string[]) => names.map((name) => provider(name, { services: ['model-a'] }));
+    const published = async (providers: Provider[], ids = false) => {
+      const announcer = ((await startSeller(providers, ids)) as unknown as { _announcer: PeerAnnouncer })._announcer;
+      await announcer.refreshMetadata();
+      return announcer.getLatestMetadata()?.providers.map((p) => p.provider);
+    };
+    /** Why the start fails. Nothing may be opened by then. */
+    const refusal = async (providers: Provider[], ids = false) => {
+      const message = await startSeller(providers, ids).then(() => 'started', (error: Error) => error.message);
+      if (message !== 'started') expect(existsSync(join(dirs.at(-1)!, 'metering.db'))).toBe(false);
+      return message;
+    };
+
+    it.each([[['OpenAI']], [['openai', 'openai']], [['My Provider', 'anthropic']]])('starts and announces %j', async (names) => {
+      expect(await published(named(...names))).toEqual(names);
+    });
+
+    it.each([false, true])('refuses two spellings of one provider name (provider IDs announced: %s)', async (ids) => {
+      expect(await refusal(named('openai', 'OpenAI'), ids)).toContain('providers[1].provider: Provider name "OpenAI" differs from "openai"');
+      expect(await refusal(named('openai', ' openai '), ids)).toContain('providers[1].provider: Provider name " openai " differs from "openai"');
+    });
+
+    it('refuses a name buyers cannot match, also of a service it only prices or describes', async () => {
+      const price = { inputUsdPerMillion: 1, outputUsdPerMillion: 1 };
+      expect(await refusal(named('open,ai'))).toContain('providers[0].provider: Provider name "open,ai"');
+      for (const bad of [{ services: ['model-a', 'model-b '] }, { pricing: { defaults: price, services: { 'model-b ': price } } },
+        { services: [], serviceApiProtocols: { 'model-b ': ['openai-chat-completions' as const] } }]) {
+        expect(await refusal([provider('openai', bad)])).toContain('providers[0].services: Service name "model-b "');
+      }
+    });
+
+    it('starts when a name buyers never see is unusual', async () => {
+      expect(await published(named('open,ai'), true)).toHaveLength(1);
+      const unlisted = { services: ['model-a'], serviceApiProtocols: { 'model-b ': ['openai-chat-completions' as const] } };
+      expect(await published([provider('openai', unlisted)])).toEqual(['openai']);
+      // Any-service providers: the announcer leaves out an entry that describes nothing.
+      for (const empty of [{ serviceApiProtocols: { 'model-b ': [] } }, { serviceCategories: { 'model-b ': [' '] } }, { serviceCapabilities: { 'model-b ': {} } }, { serviceUnitBillingModels: { 'model-b ': {} } }]) {
+        expect(await published([provider('openai', { services: [], ...empty }), provider('anthropic')])).toEqual(['openai', 'anthropic']);
+      }
+    });
+
+    it('does not announce a name buyers cannot match that a provider adds while it runs', async () => {
+      const services = ['model-a'];
+      const node = await startSeller([provider('openai', { services })]);
+      const announcer = (node as unknown as { _announcer: PeerAnnouncer })._announcer;
+      await announcer.refreshMetadata();
+      services.push('model-b ');
+      await expect(announcer.refreshMetadata()).rejects.toThrow('Service name "model-b "');
+    });
   });
 });

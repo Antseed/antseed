@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import {
+  announcedNameErrors,
   validateMetadata,
   MAX_METADATA_SIZE,
   MAX_PROVIDERS,
@@ -15,7 +16,7 @@ import {
   MAX_SERVICE_API_PROTOCOLS_PER_SERVICE,
   MAX_PEER_CAPABILITIES,
 } from '../src/discovery/metadata-validator.js';
-import { METADATA_VERSION, SERVICE_CAPABILITIES_METADATA_VERSION, SERVICE_UNIT_BILLING_METADATA_VERSION, type PeerMetadata } from '../src/discovery/peer-metadata.js';
+import { METADATA_VERSION, MIN_SUPPORTED_METADATA_VERSION, SERVICE_CAPABILITIES_METADATA_VERSION, SERVICE_UNIT_BILLING_METADATA_VERSION, type PeerMetadata, type ProviderAnnouncement } from '../src/discovery/peer-metadata.js';
 
 function validMetadata(overrides?: Partial<PeerMetadata>): PeerMetadata {
   return {
@@ -220,6 +221,48 @@ describe('validateMetadata', () => {
       })
     );
     expect(errors.some((e) => e.field.includes('servicePricing'))).toBe(true);
+  });
+
+  describe('provider and service names', () => {
+    const price = { inputUsdPerMillion: 1, outputUsdPerMillion: 2 };
+    const listing = (...listed: Partial<ProviderAnnouncement>[]) =>
+      listed.map((entry) => ({ provider: 'openai', services: ['model-a'], defaultPricing: price, maxConcurrency: 10, currentLoad: 0, ...entry }));
+    const errorsFor = (...listed: Partial<ProviderAnnouncement>[]) =>
+      announcedNameErrors(listing(...listed)).map((error) => `${error.field}: ${error.message}`);
+    const badNames = [' name', 'name ', '\tname', 'name\u00a0', 'na\nme', 'na\u0000me', 'na\u007fme', 'na\u200bme', 'n\u0430me', ' ', ''];
+
+    it('rejects a provider name buyers cannot match', () => {
+      for (const provider of [...badNames, 'one,two']) {
+        expect(errorsFor({ provider })).toEqual([expect.stringContaining(`providers[0].provider: Provider name ${JSON.stringify(provider)} must not be empty`)]);
+      }
+    });
+
+    it('rejects a service name buyers cannot match, listed or only described', () => {
+      for (const service of badNames) {
+        const error = expect.stringContaining(`providers[0].services: Service name ${JSON.stringify(service)} must not be empty`);
+        expect(errorsFor({ services: ['model-a', service] })).toEqual([error]);
+        expect(errorsFor({ servicePricing: { 'model-a': price, [service]: price } })).toEqual([error]);
+        expect(errorsFor({ services: [], serviceApiProtocols: { [service]: ['openai-chat-completions'] } })).toEqual([error]);
+      }
+    });
+
+    it('rejects provider names that differ only in letter case or outer whitespace', () => {
+      expect(errorsFor({ provider: 'openai' }, { provider: 'OpenAI' }))
+        .toEqual(['providers[1].provider: Provider name "OpenAI" differs from "openai" only in letter case or whitespace; use one exact spelling']);
+      expect(errorsFor({ provider: 'openai' }, { provider: ' openai ' }).join()).toContain('Provider name " openai " differs from "openai"');
+    });
+
+    it('accepts names buyers can match', () => {
+      for (const provider of ['OpenAI', 'my provider', 'caf\u00e9']) expect(errorsFor({ provider, services: [provider, 'vendor/model:free'] })).toEqual([]);
+      expect(errorsFor({ provider: 'OpenAI' }, { provider: 'OpenAI' }, { provider: 'anthropic' })).toEqual([]);
+      // Service names keep their letter case: these are two services.
+      expect(errorsFor({ services: ['model-a', 'Model-A'] })).toEqual([]);
+    });
+
+    it.each([MIN_SUPPORTED_METADATA_VERSION, METADATA_VERSION])('do not make a v%i listing from an older seller invalid', (version) => {
+      const providers = listing({ provider: 'one,two' }, { provider: 'openai' }, { provider: 'OpenAI', services: ['model-b '] });
+      expect(validateMetadata(validMetadata({ version, providers }))).toEqual([]);
+    });
   });
 
   it('should reject negative default input price', () => {

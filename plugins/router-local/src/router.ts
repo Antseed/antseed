@@ -102,8 +102,7 @@ export class LocalRouter implements Router {
         continue;
       }
 
-      const max = this._resolveBuyerMaxPrice(provider, requestedService);
-      if (this._maxPriceRejection(offer, max) !== null) {
+      if (this._capRejection(offer, provider, requestedService) !== null) {
         continue;
       }
 
@@ -175,7 +174,7 @@ export class LocalRouter implements Router {
     if (!provider) return 'no provider for this model';
     const offer = this._resolvePeerOfferPrice(peer, provider, requestedService);
     if (!offer) return 'no valid price advertised';
-    return this._maxPriceRejection(offer, this._resolveBuyerMaxPrice(provider, requestedService));
+    return this._capRejection(offer, provider, requestedService);
   }
 
   private _namedProvider(req: SerializedHttpRequest, peer: PeerInfo): string | null {
@@ -283,22 +282,23 @@ export class LocalRouter implements Router {
     return null;
   }
 
-  private _resolveBuyerMaxPrice(provider: string, service: string | null): TokenPricingUsdPerMillion {
-    const providerPricing = this._maxPricing.providers?.[provider];
-
-    if (service) {
-      const serviceOverride = providerPricing?.services?.[service];
-      if (serviceOverride && this._isValidBuyerMaxPrice(serviceOverride)) {
-        return serviceOverride;
-      }
+  /**
+   * Why the buyer's caps reject an offer, or null when they allow it. The seller chooses the letter
+   * case of its provider name, so the caps for every spelling of it apply.
+   */
+  private _capRejection(offer: TokenPricingUsdPerMillion, provider: string, service: string | null): string | null {
+    const wanted = provider.toLowerCase();
+    let applied = false;
+    for (const [name, { services, defaults }] of Object.entries(this._maxPricing.providers ?? {})) {
+      if (name.toLowerCase() !== wanted) continue;
+      const override = service && services && Object.hasOwn(services, service) ? services[service] : undefined;
+      const cap = override && this._isValidBuyerMaxPrice(override) ? override : defaults;
+      if (!cap || !this._isValidBuyerMaxPrice(cap)) continue;
+      applied = true;
+      const rejection = this._maxPriceRejection(offer, cap);
+      if (rejection) return rejection;
     }
-
-    const providerDefaults = providerPricing?.defaults;
-    if (providerDefaults && this._isValidBuyerMaxPrice(providerDefaults)) {
-      return providerDefaults;
-    }
-
-    return this._maxPricing.defaults;
+    return applied ? null : this._maxPriceRejection(offer, this._maxPricing.defaults);
   }
 
   private _isFiniteNonNegative(value: number | undefined): value is number {

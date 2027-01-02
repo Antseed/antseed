@@ -1,5 +1,5 @@
 import type { AntseedRouterPlugin } from '@antseed/node';
-import { WELL_KNOWN_TOOL_HINTS, formatToolHints } from '@antseed/router-core';
+import { WELL_KNOWN_TOOL_HINTS, formatToolHints, type TokenPricingUsdPerMillion } from '@antseed/router-core';
 import { LocalRouter, type BuyerMaxPricingConfig } from './router.js';
 
 function isNonNegativeFinite(value: unknown): value is number {
@@ -45,7 +45,8 @@ function parseMaxPricingJson(raw: string | undefined): BuyerMaxPricingConfig | u
       throw new Error('ANTSEED_MAX_PRICING_JSON.providers must be an object');
     }
 
-    const providersOut: NonNullable<BuyerMaxPricingConfig['providers']> = {};
+    // Without a prototype, so a provider or service named __proto__ keeps its cap.
+    const providersOut: NonNullable<BuyerMaxPricingConfig['providers']> = Object.create(null);
     for (const [provider, rawProviderConfig] of Object.entries(providersRaw as Record<string, unknown>)) {
       if (!rawProviderConfig || typeof rawProviderConfig !== 'object' || Array.isArray(rawProviderConfig)) {
         throw new Error(`ANTSEED_MAX_PRICING_JSON.providers.${provider} must be an object`);
@@ -76,7 +77,7 @@ function parseMaxPricingJson(raw: string | undefined): BuyerMaxPricingConfig | u
           throw new Error(`ANTSEED_MAX_PRICING_JSON.providers.${provider}.services must be an object`);
         }
 
-        const servicesOut: NonNullable<BuyerMaxPricingConfig['providers']>[string]['services'] = {};
+        const servicesOut: Record<string, TokenPricingUsdPerMillion> = Object.create(null);
         for (const [service, servicePricingRaw] of Object.entries(servicePricing as Record<string, unknown>)) {
           if (!servicePricingRaw || typeof servicePricingRaw !== 'object' || Array.isArray(servicePricingRaw)) {
             throw new Error(`ANTSEED_MAX_PRICING_JSON.providers.${provider}.services.${service} must be an object`);

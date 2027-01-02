@@ -1,6 +1,7 @@
-import type { DomainVerificationMethod, PeerMetadata } from "./peer-metadata.js";
+import type { DomainVerificationMethod, PeerMetadata, ProviderAnnouncement } from "./peer-metadata.js";
 import { isServiceHealthTime, MAX_SERVICE_HEALTH_TIME_MS, METADATA_VERSION, MIN_SUPPORTED_METADATA_VERSION, SERVICE_CAPABILITIES_METADATA_VERSION, SERVICE_HEALTH_METADATA_VERSION, SERVICE_HEALTH_REASONS, SERVICE_HEALTH_SOURCES, SERVICE_HEALTH_STATUSES, SERVICE_PERFORMANCE_METADATA_VERSION, SERVICE_UNIT_BILLING_METADATA_VERSION, WELL_KNOWN_SERVICE_API_PROTOCOLS, validateServiceCapabilityFields, parseServicePerformance, type ServiceHealth } from "./peer-metadata.js";
 import { encodeMetadata, getMetadataCodec, metadataVersionIntroducing, type MetadataVocabulary, type MetadataVocabularyNameKind } from "./metadata-codec.js";
+import { serviceMap } from "./metadata/wire.js";
 import { MAX_PUBLIC_ADDRESS_LENGTH, parsePublicAddress } from "./public-address.js";
 import { isUnitBilledProtocol, validateUnitBillingModelForProtocolV1, validateUnitBillingModelV1 } from "../billing/unit.js";
 
@@ -92,6 +93,75 @@ function isValidGithubRepository(value: string): boolean {
 export interface ValidationError {
   field: string;
   message: string;
+}
+
+/** The announced maps keyed by service: a provider can offer a service here without listing it. */
+const SERVICE_MAPS = [
+  "servicePricing", "serviceCategories", "serviceApiProtocols", "serviceUnitBillingModels", "serviceCapabilities", "serviceHealth", "servicePerformance",
+] as const;
+
+/** Visible characters an HTTP header can carry, without outer whitespace: buyers send and compare names in headers. */
+function isMatchableName(name: string): boolean {
+  return /^[\x20-\x7e\xa1-\xac\xae-\xff]+$/.test(name) && name === name.trim();
+}
+
+/** As service names, except that buyers join provider names with commas. */
+function isMatchableProviderName(name: string): boolean {
+  return isMatchableName(name) && !name.includes(",");
+}
+
+/**
+ * The provider and service names buyers cannot match in one way. Buyers match provider names in any
+ * letter case, so each needs one spelling; several upstreams may share one exact name. With
+ * `idsAnnounced`, buyers see IDs instead of the provider names, so only the collisions count.
+ * For a seller's own listing: older sellers still sign such names, and buyers leave only those
+ * offers out (`matchableProviders`).
+ */
+export function announcedNameErrors(
+  providers: readonly Pick<ProviderAnnouncement, "provider" | "services" | typeof SERVICE_MAPS[number]>[],
+  idsAnnounced = false,
+): ValidationError[] {
+  const errors: ValidationError[] = [];
+  const spellings = new Map<string, string>();
+  for (const [i, announcement] of providers.entries()) {
+    const { provider, services } = announcement;
+    const field = `providers[${i}].provider`;
+    if (!idsAnnounced && !isMatchableProviderName(provider)) {
+      errors.push({ field, message: `Provider name ${JSON.stringify(provider)} must not be empty, start or end with whitespace, or contain a comma, control or invisible characters, or characters outside Latin-1` });
+    }
+    const key = provider.trim().toLowerCase();
+    const first = spellings.get(key) ?? provider;
+    spellings.set(key, first);
+    if (first !== provider) {
+      errors.push({ field, message: `Provider name ${JSON.stringify(provider)} differs from ${JSON.stringify(first)} only in letter case or whitespace; use one exact spelling` });
+    }
+    for (const service of new Set([...services, ...SERVICE_MAPS.flatMap((map) => Object.keys(announcement[map] ?? {}))])) {
+      if (isMatchableName(service)) continue;
+      errors.push({ field: `providers[${i}].services`, message: `Service name ${JSON.stringify(service)} must not be empty, start or end with whitespace, or contain control or invisible characters, or characters outside Latin-1` });
+    }
+  }
+  return errors;
+}
+
+/**
+ * The offers of a listing that buyers can match in one way. Of several spellings of a provider name
+ * none stays: the seller matches them in any letter case too, so each could be served and billed as another.
+ */
+export function matchableProviders(providers: readonly ProviderAnnouncement[]): ProviderAnnouncement[] {
+  const named = providers.filter(({ provider }) => isMatchableProviderName(provider));
+  return named.flatMap((announcement) => {
+    const key = announcement.provider.toLowerCase();
+    if (named.some(({ provider }) => provider !== announcement.provider && provider.toLowerCase() === key)) return [];
+    const services = announcement.services.filter(isMatchableName);
+    // An empty service list would offer any service.
+    if (services.length === 0 && announcement.services.length > 0) return [];
+    const maps = SERVICE_MAPS.flatMap((map) => {
+      const entries = Object.entries(announcement[map] ?? {});
+      const kept = entries.filter(([service]) => isMatchableName(service));
+      return kept.length === entries.length ? [] : [[map, Object.assign(serviceMap(), Object.fromEntries(kept))]];
+    });
+    return [{ ...announcement, services, ...Object.fromEntries(maps) }];
+  });
 }
 
 /**

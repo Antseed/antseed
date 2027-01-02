@@ -85,6 +85,12 @@ export function findMissingRequiredParameters(
   return requiredParameters.filter((parameter) => !supported.has(parameter.toLowerCase()))
 }
 
+/** The peer's own spelling of a provider name given in any letter case: the key of its prices, protocols and health. */
+export function announcedProvider(peer: PeerInfo, provider: string): string {
+  const wanted = provider.toLowerCase()
+  return peer.providers.find((name) => name.toLowerCase() === wanted) ?? provider
+}
+
 // `strict` drops peers that don't advertise the requested service; `lenient`
 // falls back to the provider's protocol set so a pinned peer still dispatches
 // and surfaces the seller's real upstream error.
@@ -128,7 +134,7 @@ function getPeerProviderProtocols(
     peer as PeerInfo & {
       providerServiceApiProtocols?: Record<string, { services: Record<string, ServiceApiProtocol[]> }>
     }
-  ).providerServiceApiProtocols?.[provider]?.services
+  ).providerServiceApiProtocols?.[announcedProvider(peer, provider)]?.services
   if (fromMetadata) {
     if (normalizedRequestedService) {
       const directMatchKey = Object.keys(fromMetadata).find(
@@ -293,7 +299,7 @@ export function findFailingServiceRoutes(
     for (const provider of providers) {
       const plan = resolvePeerRoutePlan(peer, requestProtocol, requestedService, provider, { serviceFilterMode: 'lenient' })
       if (!plan?.serviceId) continue
-      const health = providerServiceHealthFor(peer.providerServiceHealth, plan.provider, plan.serviceId)
+      const health = providerServiceHealthFor(peer.providerServiceHealth, announcedProvider(peer, plan.provider), plan.serviceId)
       if (!isServiceHealthFailing(health)) continue
       if (findMissingRouteParameters(peer, plan, requestedService, requiredParameters).length > 0) continue
       routes.push({ peerId: peer.peerId, serviceId: plan.serviceId, health })
@@ -668,7 +674,7 @@ export function pickProviderForPeer(peer: PeerInfo, request: SerializedHttpReque
     return explicit
   }
 
-  if (request.path.startsWith('/v1/messages') && peer.providers.includes('anthropic')) {
+  if (request.path.startsWith('/v1/messages') && peer.providers.some((provider) => provider.toLowerCase() === 'anthropic')) {
     return 'anthropic'
   }
 
