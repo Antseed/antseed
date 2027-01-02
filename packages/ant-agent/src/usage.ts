@@ -189,6 +189,8 @@ const TOOL_ROUND_OUTPUT_ESTIMATE = 1_024;
 const ANSWER_OUTPUT_ESTIMATE = 4_096;
 /** What a tool round leaves for the answer at least, or the request's limit if that is less. Less than the answer is expected to need, because most rounds write far less than they may, and a round can turn out to be the answer. */
 const ANSWER_OUTPUT_MINIMUM = 1_024;
+/** How much more input than its estimate a model call is expected to have at most: tokenizers differ. */
+const INPUT_MARGIN = 1.1;
 /** The lowest output limit that every format takes. */
 const LOWEST_OUTPUT_LIMIT = 16;
 
@@ -205,13 +207,15 @@ export class LoopUsage {
   private _sum = NONE;
   /** How much more input the latest tool round had than its request was estimated at: the next call reads all of it again. */
   private _unestimatedInput = 0;
+  /** Whether the latest model call was to stay within what the buyer locked. */
+  private _isLimited = false;
   private readonly _startedAt = Date.now();
   private readonly _outputLimit: number;
   /** The answers a chat request asks for. */
   readonly choiceCount: number;
 
-  /** `request` is `_requestBody` parsed, as the buyer sent it. `_reserve` is undefined if nothing limits the cost, or if the agent adds no tools and so no model calls, `_signal` aborts when the buyer cancels the request, `_chatLimitField` takes the output limit of a chat that has none. */
-  constructor(readonly format: RequestFormat, private readonly _requestBody: Uint8Array, request: Json, private readonly _reserve?: Reserve, private readonly _signal?: AbortSignal, private readonly _chatLimitField?: ChatOutputLimitField) {
+  /** `request` is `_requestBody` parsed, as the buyer sent it. `_reserve` is undefined if nothing limits the cost, or if the agent adds no tools and so no model calls, `_signal` aborts when the buyer cancels the request, `chatLimitField` takes the output limit of a chat that has none. */
+  constructor(readonly format: RequestFormat, private readonly _requestBody: Uint8Array, request: Json, private readonly _reserve?: Reserve, private readonly _signal?: AbortSignal, public chatLimitField: ChatOutputLimitField = 'max_completion_tokens') {
     this.choiceCount = Math.max(1, count(request.n));
     this._outputLimit = requestedMaxOutputTokens(_requestBody);
   }
@@ -270,6 +274,24 @@ export class LoopUsage {
     return withinWholes({ ...bounded, fresh, cached, output });
   }
 
+  /** No more than what the buyer locked pays for, if the answer was to stay within it: the upstream can count more than was estimated. What is too much is taken off the input first. */
+  private _withinReserve(tokens: Tokens): Tokens {
+    if (!this._reserve || !this._isLimited) return tokens;
+    const { usdc, pricing } = this._reserve;
+    if (computeCostUsdc(tokens.fresh, tokens.output, pricing, tokens.cached) <= usdc) return tokens;
+    const { fresh, cached, output } = tokens;
+    const kept = { fresh, cached, output };
+    const prices = { fresh: pricing.inputUsdPerMillion, cached: pricing.cachedInputUsdPerMillion ?? pricing.inputUsdPerMillion, output: pricing.outputUsdPerMillion };
+    let excess = fresh * prices.fresh + cached * prices.cached + output * prices.output - Number(usdc);
+    for (const kind of ['fresh', 'cached', 'output'] as const) {
+      if (excess <= 0 || prices[kind] <= 0) continue;
+      const cut = Math.min(kept[kind], Math.ceil(excess / prices[kind]));
+      kept[kind] -= cut;
+      excess -= cut * prices[kind];
+    }
+    return withinWholes({ ...tokens, ...kept });
+  }
+
   /** Count a tool round, if it completed. */
   add(response: SerializedHttpResponse, requestBody: Uint8Array): void {
     this.calls += 1;
@@ -279,7 +301,7 @@ export class LoopUsage {
   }
 
   private _inputOf(body: Json): number {
-    return this._unestimatedInput + estimatePromptTokensForChecks(body, encoder.encode(JSON.stringify(body)));
+    return Math.ceil((this._unestimatedInput + estimatePromptTokensForChecks(body, encoder.encode(JSON.stringify(body)))) * INPUT_MARGIN);
   }
 
   /** Whether the buyer pays for another tool round and an answer after it, each as long as the request allows, and has locked enough for what both are expected to cost. `body` is the request of the round. */
@@ -307,7 +329,8 @@ export class LoopUsage {
    * is left for the call.
    */
   limited(body: Json, isRound: boolean): Json | undefined {
-    if (!this._reserve || (!isRound && this.calls === 0)) return body;
+    this._isLimited = this._reserve !== undefined && (isRound || this.calls > 0);
+    if (!this._reserve || !this._isLimited) return body;
     const { usdc, pricing: { inputUsdPerMillion: inputPrice, outputUsdPerMillion: outputPrice } } = this._reserve;
     const input = this._inputOf(body);
     // A dollar per million tokens is one base unit of USDC per token.
@@ -317,7 +340,7 @@ export class LoopUsage {
     const affordable = left < answer ? 0 : price > 0 ? (left - answer) / price : Infinity;
     if (affordable >= outputBudget(this._outputLimit).perCall) return body;
     const perAnswer = Math.floor(affordable / this.choiceCount);
-    return perAnswer < LOWEST_OUTPUT_LIMIT ? undefined : withOutputLimit(body, this.format, perAnswer, this._chatLimitField);
+    return perAnswer < LOWEST_OUTPUT_LIMIT ? undefined : withOutputLimit(body, this.format, perAnswer, this.chatLimitField);
   }
 
   /** The answer to a request that gets none. */
@@ -331,7 +354,7 @@ export class LoopUsage {
    * What the answer has to report: every call if it completed and the buyer got `all` of it, its own call if only a
    * `part`, nothing if `none`. Undefined if what it says itself is right (not if it `isChanged`). `requestBody` is
    * the request of that call, with what the agent added. If the buyer cancelled the request, it is no more than the buyer
-   * counts for that.
+   * counts for that, and never more than what the buyer locked pays for.
    */
   total(answer: SerializedHttpResponse, requestBody: Uint8Array, isChanged = false, delivered: 'all' | 'part' | 'none' = 'all'): Tokens | undefined {
     if (answer.statusCode >= 400) return undefined;
@@ -339,10 +362,11 @@ export class LoopUsage {
     const isWhole = delivered === 'all' && own.isComplete;
     const total = delivered === 'none' ? NONE : isWhole ? plus(this._sum, own.tokens) : own.tokens;
     const bounded = this.isCancelled ? this._boundedOnce(total) : this._bounded(total);
-    if (!this.isCancelled && this.calls === 0 && !isChanged && delivered === 'all' && (own.estimated || bounded === total)) return undefined;
+    const covered = this._withinReserve(bounded);
+    if (!this.isCancelled && this.calls === 0 && !isChanged && delivered === 'all' && covered === bounded && (own.estimated || bounded === total)) return undefined;
     // An error in place of the answer gets no usage.
     if (own.estimated && own.isFailed && this.sent.length === 0) return undefined;
-    return bounded;
+    return covered;
   }
 
   /** Whether buyer and seller bill what was sent, with `events` after it. */

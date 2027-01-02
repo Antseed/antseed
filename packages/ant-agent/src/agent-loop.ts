@@ -32,7 +32,7 @@ export interface AgentLoopOptions {
   maxIterations?: number;
   /** Additional tools available to the agent loop. Auto-prefixed with `antseed_`. */
   tools?: AntAgentTool[];
-  /** Where a chat request without an output limit gets the one that the buyer's reserve pays for. Default: `max_completion_tokens`. Set `max_tokens` for an upstream that only knows that. */
+  /** Where a chat request without an output limit gets the one that the buyer's reserve pays for. Default: `max_completion_tokens`, or the other field for a model whose upstream refuses that. */
   chatOutputLimitField?: ChatOutputLimitField;
 }
 
@@ -192,8 +192,75 @@ function addAgent(request: Record<string, unknown>, { definition, tools }: Resol
   return hasTools ? injectTools(body, tools, format) : body;
 }
 
-/** A request that an agent answers: `body` is the first one to send, in at most `maxIterations` tool rounds and the answer. */
-interface AgentRequest { body: Record<string, unknown>; agent: ResolvedAgent; format: RequestFormat; usage: LoopUsage; maxIterations: number; reqTag: string }
+type ModelCalls = Pick<Provider, 'handleRequest' | 'handleRequestStream'>;
+
+/** Per provider: the models whose upstream refused the default field for an output limit, and the one it takes. */
+const acceptedLimitFields = new WeakMap<Provider, Map<string, ChatOutputLimitField>>();
+const MAX_REMEMBERED_MODELS = 256;
+
+/** Whether an upstream says that it does not take a request as it is. */
+const isRefusal = (statusCode: number): boolean => statusCode === 400 || statusCode === 422;
+
+/**
+ * The model calls of a chat that the buyer set no output limit for. OpenAI's reasoning models refuse `max_tokens`, and
+ * some other upstreams `max_completion_tokens`. A call that is refused for the field the agent added is made once more
+ * with the other one, which is remembered for the model if that works. Nothing of the refused call is passed on, and
+ * once the buyer has a part of the stream no call is repeated.
+ */
+function withEitherLimitField(inner: Provider, model: string, usage: LoopUsage): ModelCalls {
+  const remembered = acceptedLimitFields.get(inner) ?? new Map<string, ChatOutputLimitField>();
+  acceptedLimitFields.set(inner, remembered);
+  usage.chatLimitField = remembered.get(model) ?? usage.chatLimitField;
+
+  /** What one call gave, and what passes on what it streamed. */
+  type Attempt = { response: SerializedHttpResponse; passOn: () => void };
+  const callWithField = async (req: SerializedHttpRequest, attempt: (req: SerializedHttpRequest) => Promise<Attempt>): Promise<SerializedHttpResponse> => {
+    const first = await attempt(req);
+    const field = usage.chatLimitField;
+    const { [field]: limit, ...rest } = JSON.parse(decoder.decode(req.body)) as Record<string, unknown>;
+    const isFieldRefused = typeof limit === 'number' && isRefusal(first.response.statusCode) && decoder.decode(first.response.body).includes(field);
+    if (!isFieldRefused || usage.isCancelled || usage.sent.length > 0) {
+      first.passOn();
+      return first.response;
+    }
+    const other = field === 'max_tokens' ? 'max_completion_tokens' : 'max_tokens';
+    debugLog(`[AntAgent] the upstream refused ${field} for ${model}, trying ${other}`);
+    const second = await attempt({ ...req, body: encoder.encode(JSON.stringify({ ...rest, [other]: limit })) });
+    if (second.response.statusCode < 400) {
+      if (remembered.size >= MAX_REMEMBERED_MODELS) remembered.delete(remembered.keys().next().value!);
+      remembered.set(model, other);
+      usage.chatLimitField = other;
+    }
+    // If it takes neither, the first answer is about the field it was asked to take.
+    const answer = isRefusal(second.response.statusCode) ? first : second;
+    answer.passOn();
+    return answer.response;
+  };
+
+  return {
+    handleRequest: (req) => callWithField(req, async (one) => ({ response: await inner.handleRequest(one), passOn: () => {} })),
+    handleRequestStream: (req, callbacks) => callWithField(req, async (one) => {
+      let isHeld = false;
+      const held: (() => void)[] = [];
+      const pass = (send: () => void): void => {
+        if (isHeld) held.push(send);
+        else send();
+      };
+      const response = await inner.handleRequestStream!(one, {
+        ...callbacks,
+        onResponseStart: (start) => {
+          isHeld = isRefusal(start.statusCode);
+          pass(() => { callbacks.onResponseStart(start); });
+        },
+        onResponseChunk: (chunk) => { pass(() => { void callbacks.onResponseChunk(chunk); }); },
+      });
+      return { response, passOn: () => { for (const send of held) send(); } };
+    }),
+  };
+}
+
+/** A request that an agent answers: `body` is the first one to send with `upstream`, in at most `maxIterations` tool rounds and the answer. */
+interface AgentRequest { upstream: ModelCalls; body: Record<string, unknown>; agent: ResolvedAgent; format: RequestFormat; usage: LoopUsage; maxIterations: number; reqTag: string }
 
 /** Parses the request, finds its agent, adds the prompt and the tools, and sets how many tool rounds it may have. Without an agent only `req` is given, the request to pass on. */
 function prepare(
@@ -221,11 +288,14 @@ function prepare(
 
   const format = detectRequestFormat(req.path);
   const usage = new LoopUsage(format, req.body, sent, hasTools ? reserve : undefined, signal, options?.chatOutputLimitField);
+  const isLimitOurs = format === 'openai' && hasTools && reserve !== undefined && !options?.chatOutputLimitField
+    && typeof sent.max_tokens !== 'number' && typeof sent.max_completion_tokens !== 'number';
+  const upstream = isLimitOurs ? withEitherLimitField(inner, String(sent.model), usage) : inner;
   const body = addAgent(sent, agent, format, hasTools);
   // No tool round if the buyer has not locked enough for one and an answer.
   const maxIterations = hasTools && !usage.hasRoomForRound(body) ? 0 : options?.maxIterations ?? DEFAULT_MAX_ITERATIONS;
   // The prompt must not tell the model to use tools that it is not offered.
-  return { req, loop: { body: maxIterations === 0 ? addAgent(sent, agent, format, false) : body, agent, format, usage, maxIterations, reqTag } };
+  return { req, loop: { upstream, body: maxIterations === 0 ? addAgent(sent, agent, format, false) : body, agent, format, usage, maxIterations, reqTag } };
 }
 
 /**
@@ -240,7 +310,7 @@ export async function runAgentLoop(
   const { req, loop } = prepare(inner, request, resolve, options);
   if (!loop) return inner.handleRequest(req);
 
-  const { agent, format, usage, maxIterations, reqTag } = loop;
+  const { upstream, agent, format, usage, maxIterations, reqTag } = loop;
   let { body } = loop;
 
   // Force non-streaming for the buffered loop
@@ -256,7 +326,7 @@ export async function runAgentLoop(
       body: encoder.encode(JSON.stringify(round)),
     };
 
-    const response = await inner.handleRequest(augReq);
+    const response = await upstream.handleRequest(augReq);
 
     let responseBody: Record<string, unknown>;
     try {
@@ -283,7 +353,7 @@ export async function runAgentLoop(
     ...req,
     body: encoder.encode(JSON.stringify(last)),
   };
-  return usage.finish(await inner.handleRequest(finalReq), finalReq.body);
+  return usage.finish(await upstream.handleRequest(finalReq), finalReq.body);
 }
 
 /**
@@ -302,7 +372,7 @@ export async function runAgentLoopStream(
   const { req, loop } = prepare(inner, request, resolve, options, callbacks.signal);
   if (!loop) return inner.handleRequestStream!(req, callbacks);
 
-  const { agent, format, usage, maxIterations, reqTag } = loop;
+  const { upstream, agent, format, usage, maxIterations, reqTag } = loop;
   let { body } = loop;
   let streamHeaders: SerializedHttpResponse['headers'] | undefined;
   let messageStartSent = false;
@@ -409,7 +479,7 @@ export async function runAgentLoopStream(
       read.push(chunk.data);
       onChunk(chunk);
     };
-    const response = await inner.handleRequestStream!(callReq, {
+    const response = await upstream.handleRequestStream!(callReq, {
       // Without a signal a video plugin refuses the download: this loop reads a stream as text and would damage the file.
       signal: req.path.includes('/video/') ? undefined : callbacks.signal,
       onResponseStart: (start) => {
@@ -462,7 +532,7 @@ export async function runAgentLoopStream(
         ...req,
         body: encoder.encode(JSON.stringify({ ...retry, stream: false })),
       };
-      const retried = await inner.handleRequest(augReqNonStream);
+      const retried = await upstream.handleRequest(augReqNonStream);
       if (usage.isCancelled) return endCancelled();
       if (streamHeaders) return finishReturned(retried, augReqNonStream.body);
       const cleanedResponse = usage.finish(retried, augReqNonStream.body);

@@ -663,10 +663,10 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
     });
     const h = setup({ reserveEstimateOverdraftUsdc: 0n, availableBalance: FIRST_RESERVE, agent });
     const spentAfter: bigint[] = [];
-    for (let chat = 1; chat <= 4; chat++) {
+    for (let chat = 1; chat <= 3; chat++) {
       const received: Uint8Array[] = [];
-      const response = await h.send(h.chatRequest(`chat-${chat}`), { onResponseStart() {}, onResponseChunk: ({ data }) => { received.push(data); } }).catch((err: unknown) => err as Error);
-      if (response instanceof Error || response.statusCode !== 200) break;
+      const response = await h.send(h.chatRequest(`chat-${chat}`), { onResponseStart() {}, onResponseChunk: ({ data }) => { received.push(data); } });
+      expect(response.statusCode, `chat ${chat}`).toBe(200);
       expect(Buffer.concat(received).toString()).toContain('Seeds.');
       // All the buyer had is in the reserve now.
       vi.spyOn(DepositsClient.prototype, 'getBuyerBalance').mockResolvedValue({ available: 0n, reserved: FIRST_RESERVE, lastActivityAt: 0n });
@@ -677,9 +677,12 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
       spentAfter.push(spent);
     }
     expect(spentAfter).toEqual([400_000n, 800_000n, FIRST_RESERVE]);
+    // The fourth chat is refused, and the seller closes the channel with all it delivered.
+    const refused = await h.send(h.chatRequest('chat-4'), { onResponseStart() {}, onResponseChunk() {} });
+    expect(refused.statusCode).toBe(402);
+    expect(JSON.parse(Buffer.from(refused.body).toString())).toMatchObject({ error: 'payment_required', code: 'insufficient_deposits' });
     expect(modelCalls).toBe(10);
     expect(h.topUp).not.toHaveBeenCalled();
-    // The fourth chat is refused, and the seller has closed the channel with all it delivered.
     expect(h.chain.size).toBe(1);
     await vi.waitFor(() => expect([...h.chain.values()]).toMatchObject([{ settled: FIRST_RESERVE, status: 2 }]));
   });

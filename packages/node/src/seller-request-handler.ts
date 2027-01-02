@@ -254,14 +254,17 @@ type RequestedService = BilledRequestBody | { service: string; contentType?: und
  */
 export const RESERVE_BUDGET_HEADER = 'x-antseed-reserve-budget-usdc';
 
-/** A provider that can make several model calls for a request and keeps them within RESERVE_BUDGET_HEADER. Only the services it says so for get the header, and what it is told is held for the request while it runs. The seller's other paid requests then hold their estimates too, because all share the buyer's channel. */
+/** A provider that can make several model calls for a request and keeps them within RESERVE_BUDGET_HEADER. Only the services it says so for get the header, and a request to one of them runs alone among the paid requests on the buyer's channel. The seller's other ones hold their estimates for that, because all share the channel. */
 export interface ReserveBudgetProvider extends Provider { usesReserveBudget(service: string): boolean }
 
 /** Whether `provider` says that it keeps the model calls of `service` within the reserve it is told. */
 const isToldReserve = (provider: Provider, service: string): boolean => (provider as Partial<ReserveBudgetProvider>).usesReserveBudget?.(service) === true;
 
-/** A payment no channel can reach: a wait for it ends only with its time limit, or with the channel. */
-const UNREACHABLE_PAYMENT_USDC = 2n ** 256n;
+/**
+ * More than any channel can lock, also after a top-up. A wait for such a payment ends only with its time limit, or with
+ * the channel. A request that is told its reserve holds as much, so that no other one starts beside it.
+ */
+const MORE_THAN_ANY_RESERVE_USDC = 2n ** 256n;
 
 function setTrustedHeader(headers: Record<string, string>, name: string, value: string): void {
   for (const key of Object.keys(headers)) {
@@ -402,7 +405,7 @@ export class SellerRequestHandler {
   /**
    * Per channel: the estimated cost of the paid requests admitted on it, before the buyer's first
    * SpendingAuth, whose spend is not recorded yet. If the seller has a ReserveBudgetProvider, it is that of
-   * every paid request at any time, and all that was left for a request that is told its budget.
+   * every paid request at any time, and more than any reserve for a request that is told its budget.
    * Admission checks it with the recorded spend against the reserve, so a buyer that signs nothing
    * cannot start far more work at once than the reserve covers.
    */
@@ -1011,17 +1014,19 @@ export class SellerRequestHandler {
           // it fits, so two requests never both pass on the same total, and keeps
           // it through the payment checks below (released when it ends, however
           // it ends).
-          // A request of a provider that is told its budget can spend all of it, so
-          // it holds all that is left, also once the buyer has paid. Any other paid
-          // request on a channel of that seller holds its estimate then too, and has
-          // to fit in the rest without the overdraft, or waits until one has ended.
+          // A request of a provider that is told its budget can spend all of it, and
+          // another one can cost more than its estimate. So it runs alone on the
+          // channel, also once the buyer has paid and if a top-up lands meanwhile.
+          // Any other paid request of that seller holds its estimate then too, and
+          // has to fit beside others without the overdraft, or waits for them.
+          // One that costs nothing waits for none.
           const holdIfFits = (reserveNow: bigint): boolean => {
             const inFlightEstimate = this._inFlightEstimates.get(session.sessionId) ?? 0n;
             const left = reserveNow - spm.getCumulativeSpend(session.sessionId) - inFlightEstimate;
             const fits = reserveNow <= 0n || inFlightEstimate === 0n
-              || getInFlightHoldCost() <= left + (holdsWhenPaid ? 0n : reserveEstimateOverdraft ?? 0n);
-            // At least something for all that is left, so that a second request never starts beside it once a top-up lands.
-            if (fits) this._holdChannelEstimate(usageHold, session.sessionId, !usesReserveBudget ? getInFlightHoldCost() : left > 0n ? left : 1n);
+              || (holdsWhenPaid && getInFlightHoldCost() === 0n)
+              || (!usesReserveBudget && getInFlightHoldCost() <= left + (holdsWhenPaid ? 0n : reserveEstimateOverdraft ?? 0n));
+            if (fits) this._holdChannelEstimate(usageHold, session.sessionId, usesReserveBudget ? MORE_THAN_ANY_RESERVE_USDC : getInFlightHoldCost());
             return fits;
           };
           const isUnpaid = accepted === 0n && spent === 0n;
@@ -1037,7 +1042,7 @@ export class SellerRequestHandler {
             // from the catch-up wait on, so that payment never admits work past
             // newer unpaid spend or past the reserve.
             const outcome = await this._awaitChannelRoom(spm, session.sessionId, requestSignal(request.requestId), {
-              payment: holdsWhenPaid ? UNREACHABLE_PAYMENT_USDC : 1n,
+              payment: holdsWhenPaid ? MORE_THAN_ANY_RESERVE_USDC : 1n,
               stillWaiting: () => spm.getChannelByPeer(buyerPeerId)?.sessionId === session.sessionId
                 && (holdsWhenPaid || (spm.getAcceptedCumulative(session.sessionId) === 0n
                   && spm.getCumulativeSpend(session.sessionId) === 0n)),
@@ -1408,9 +1413,7 @@ export class SellerRequestHandler {
         // Held in the same step, as it is now: the spend and the reserve can have changed since the request was admitted.
         usageHold.releaseChannelEstimate?.();
         const left = lockedReserve - spm!.getCumulativeSpend(billedChannelId) - (this._inFlightEstimates.get(billedChannelId) ?? 0n);
-        // At least its estimate: with nothing left it still makes one model call, which the next request has to count on.
-        const held = left > getInFlightHoldCost() ? left : getInFlightHoldCost();
-        this._holdChannelEstimate(usageHold, billedChannelId, held);
+        this._holdChannelEstimate(usageHold, billedChannelId, MORE_THAN_ANY_RESERVE_USDC);
         setTrustedHeader(request.headers, RESERVE_BUDGET_HEADER, String(left > 0n ? left : 0n));
       }
       this.adjustProviderLoad(provider.name, 1);

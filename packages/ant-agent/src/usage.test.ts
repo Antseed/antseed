@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { estimateTokensFromBytesSampled, usageForBilling, type Provider, type SerializedHttpRequest, type SerializedHttpResponse } from '@antseed/node';
 import { runAgentLoop, runAgentLoopStream } from './agent-loop.js';
+import { AntAgentProvider } from './provider.js';
 import { parseSSEResponse } from './sse-parser.js';
 import { knowledgeTool, withOutputLimit } from './tools.js';
 import { LoopUsage } from './usage.js';
@@ -1204,8 +1205,9 @@ describe.each(FORMATS)('what the buyer has locked for a request (%s)', (format) 
   /** The output limit of a request, for all of its answers. */
   const limitOf = (body: Json): number => Number(body.max_completion_tokens ?? body[limit]) * Number(body.n ?? 1);
   /** An upstream whose every call writes as much as it may, or `most`: a tool call while it is offered one, else the answer. */
-  const greedy = (write: typeof json, most = 100_000) => {
+  const greedy = (write: typeof json, most = 100_000, inputOf = (estimate: number, _call: number) => estimate) => {
     const requests: Json[] = [];
+    const calls: Call[] = [];
     const inner = upstream([]);
     const next = (req: SerializedHttpRequest): Provider => {
       const body = JSON.parse(decoder.decode(req.body)) as Json;
@@ -1213,9 +1215,11 @@ describe.each(FORMATS)('what the buyer has locked for a request (%s)', (format) 
       const mayCall = body.tools !== undefined && (body.tool_choice as Json | undefined)?.type !== 'none';
       // The limit and how the answer is sent are no part of the prompt.
       const { [limit]: _limit, max_completion_tokens: _chatLimit, stream: _stream, ...prompt } = body;
-      return upstream([write(format, { fresh: estimateTokensFromBytesSampled(encoder.encode(JSON.stringify(prompt))), output: Math.min(most, limitOf(body) || most) }, !mayCall)]);
+      const call = { fresh: inputOf(estimateTokensFromBytesSampled(encoder.encode(JSON.stringify(prompt))), calls.length), output: Math.min(most, limitOf(body) || most) };
+      calls.push(call);
+      return upstream([write(format, call, !mayCall)]);
     };
-    return { ...inner, requests, handleRequest: async (req: SerializedHttpRequest) => next(req).handleRequest(req), handleRequestStream: (async (req, callbacks) => next(req).handleRequestStream!(req, callbacks)) as NonNullable<Provider['handleRequestStream']> };
+    return { ...inner, requests, calls, handleRequest: async (req: SerializedHttpRequest) => next(req).handleRequest(req), handleRequestStream: (async (req, callbacks) => next(req).handleRequestStream!(req, callbacks)) as NonNullable<Provider['handleRequestStream']> };
   };
   const run = (inner: Provider, req: SerializedHttpRequest, write: typeof json, agent = AGENT) => (write === json
     ? runAgentLoop(inner, req, () => agent)
@@ -1231,6 +1235,34 @@ describe.each(FORMATS)('what the buyer has locked for a request (%s)', (format) 
       expect(decoder.decode(response.body)).toContain(ANSWER);
       expect(costOf(req, response)).toBeGreaterThan(150_000);
       expect(costOf(req, response)).toBeLessThanOrEqual(200_000);
+    }
+  });
+
+  it.each([['a little', (estimate: number) => Math.floor(estimate * 1.08), false], ['far', (estimate: number, call: number) => estimate + 4_000 * call, true]])('never costs more than that if the upstream counts %s more input than estimated', async (_name, inputOf, isCut) => {
+    const question = { role: 'user', content: 'What comes first? '.repeat(1_500) };
+    for (const write of [json, sse]) {
+      const inner = greedy(write, 100_000, inputOf);
+      const req = ask('300000', { ...(format === 'openai-responses' ? { input: [question] } : { messages: [question] }) });
+      const response = await run(inner, req, write);
+      expect(inner.calls.length).toBeGreaterThan(1);
+      expect(decoder.decode(response.body)).toContain(ANSWER);
+      const cost = costOf(req, response);
+      expect(cost).toBeLessThanOrEqual(300_000);
+      expect(cost).toBeGreaterThan(290_000);
+      // The margin covers a little more. Of far more, which no round before showed, the seller bears what the buyer has not locked, on the input.
+      expect(price(...inner.calls) > cost).toBe(isCut);
+      expect(usageForBilling(req.body, response).usage.outputTokens).toBe(inner.calls.reduce((sum, { output }) => sum + output, 0));
+    }
+  });
+
+  it('never costs more than that in a single call that could have been a tool round, but what it did in one that could not', async () => {
+    const answer: Call = { fresh: 25_000, output: 1_000 };
+    for (const write of [json, sse]) {
+      for (const [usdc, cost] of [['60000', 60_000], ['10000', price(answer)], ['0', price(answer)]] as const) {
+        const req = ask(usdc);
+        const response = await run(upstream([write(format, answer, true)]), req, write);
+        expect(costOf(req, response)).toBe(cost);
+      }
     }
   });
 
@@ -1309,6 +1341,102 @@ describe('an output limit that what the buyer has locked pays for', () => {
       for (const body of answers.requests) expect(body[field]).toBeGreaterThan(1_000);
       expect(costOf(req, response)).toBe(price(SMALL, SMALL));
     }
+  });
+
+  /** Refuses a chat with `refused` in it, in JSON or as a stream that opens with the error, else gives `calls`, one per call. */
+  const strict = (refused: string, calls: string[], { isStreamed = false, status = 400, error = `Unsupported parameter: ${refused}` } = {}) => {
+    const answers = upstream(calls);
+    const attempts: Json[] = [];
+    const refusal = (req: SerializedHttpRequest): SerializedHttpResponse | undefined => {
+      const body = JSON.parse(decoder.decode(req.body)) as Json;
+      attempts.push(body);
+      if (!(refused in body)) return undefined;
+      return { requestId: req.requestId, statusCode: status, headers: { 'content-type': isStreamed ? 'text/plain' : 'application/json' }, body: encoder.encode(JSON.stringify({ error: { message: error } })) };
+    };
+    const inner: Provider = {
+      ...answers,
+      handleRequest: async (req) => refusal(req) ?? answers.handleRequest(req),
+      handleRequestStream: async (req, callbacks) => {
+        const response = refusal(req);
+        if (!response) return answers.handleRequestStream!(req, callbacks);
+        callbacks.onResponseStart({ ...response, body: new Uint8Array(0) });
+        callbacks.onResponseChunk({ requestId: req.requestId, data: response.body, done: true });
+        return response;
+      },
+    };
+    return { inner, attempts };
+  };
+  const paid = (extra: Json = {}): SerializedHttpRequest => ({ ...request('openai', extra), headers: { 'x-antseed-reserve-budget-usdc': '200000' } });
+  /** Sends `req` as a seller's agent does, and gives the answer with what the buyer got of a stream. */
+  const ask = async (provider: AntAgentProvider, req: SerializedHttpRequest, isStream: boolean) => {
+    const starts: number[] = [];
+    const received: Uint8Array[] = [];
+    const response = isStream
+      ? await provider.handleRequestStream!(req, { onResponseStart: ({ statusCode }) => { starts.push(statusCode); }, onResponseChunk: ({ data }) => { received.push(data); } })
+      : await provider.handleRequest(req);
+    return { response, starts, received: Buffer.concat(received).toString() };
+  };
+  const limitFields = (bodies: Json[]): string[] => bodies.map((body) => Object.keys(body).filter((key) => key.startsWith('max_')).join());
+
+  it.each([['in JSON', false, false], ['as a stream', true, false], ['as a stream that opens with the error', true, true]])('moves to max_tokens for an upstream that refuses the other field, and stays there: %s', async (_name, isStream, isStreamed) => {
+    const write = isStream ? sse : json;
+    for (const status of [400, 422]) {
+      const { inner, attempts } = strict('max_completion_tokens', [write('openai', SMALL, false), write('openai', SMALL, true), write('openai', SMALL, true)], { isStreamed, status });
+      const provider = new AntAgentProvider(inner, AGENT.definition);
+      const first = await ask(provider, paid(), isStream);
+      expect(first.response.statusCode).toBe(200);
+      expect(costOf(paid(), first.response)).toBe(price(SMALL, SMALL));
+      if (isStream) {
+        // Nothing of the refused call reached the buyer.
+        expect(first.starts).toEqual([200]);
+        expect(first.received).toContain(ANSWER);
+        expect(first.received).not.toContain('Unsupported');
+      }
+      expect(limitFields(attempts)).toEqual(['max_completion_tokens', 'max_tokens', 'max_tokens']);
+      expect(attempts[1]!.max_tokens).toBe(attempts[0]!.max_completion_tokens);
+      expect((await ask(provider, paid(), isStream)).response.statusCode).toBe(200);
+      expect(limitFields(attempts.slice(3))).toEqual(['max_tokens']);
+    }
+  });
+
+  it.each([
+    ['a field that the buyer set', { max_completion_tokens: 30_000 }, {}, undefined, 1],
+    ['a field that the seller set', {}, {}, { chatOutputLimitField: 'max_completion_tokens' as const }, 1],
+    ['an error about something else', {}, { error: 'The prompt is not valid' }, undefined, 1],
+    ['an error that is no refusal', {}, { status: 500 }, undefined, 1],
+  ])('does not move for %s', async (_name, extra, refusal, options, calls) => {
+    for (const isStream of [false, true]) {
+      const { inner, attempts } = strict('max_completion_tokens', [], refusal);
+      const { response } = await ask(new AntAgentProvider(inner, AGENT.definition, options), paid(extra), isStream);
+      expect(response.statusCode).toBe((refusal as { status?: number }).status ?? 400);
+      expect(attempts).toHaveLength(calls);
+      expect(limitFields(attempts)).toEqual(['max_completion_tokens']);
+    }
+  });
+
+  it('gives the first error, once, if the upstream takes neither field', async () => {
+    for (const isStream of [false, true]) {
+      const { inner, attempts } = strict('model', [], { isStreamed: true, error: 'max_completion_tokens is too large' });
+      const provider = new AntAgentProvider(inner, AGENT.definition);
+      const { response, starts, received } = await ask(provider, paid(), isStream);
+      expect(response.statusCode).toBe(400);
+      if (isStream) expect({ starts, errors: received.match(/too large/g) }).toEqual({ starts: [400], errors: ['too large'] });
+      await ask(provider, paid(), isStream);
+      expect(limitFields(attempts)).toEqual(['max_completion_tokens', 'max_tokens', 'max_completion_tokens', 'max_tokens']);
+    }
+  });
+
+  it('makes no second call once the buyer cancelled', async () => {
+    const { inner, attempts } = strict('max_completion_tokens', []);
+    const cancel = new AbortController();
+    const provider = new AntAgentProvider({ ...inner, handleRequestStream: async (req, callbacks) => {
+      const response = await inner.handleRequestStream!(req, callbacks);
+      cancel.abort();
+      return response;
+    } }, AGENT.definition);
+    const response = await provider.handleRequestStream!(paid(), { signal: cancel.signal, onResponseStart: () => {}, onResponseChunk: () => {} });
+    expect(response.statusCode).toBe(499);
+    expect(attempts).toHaveLength(1);
   });
 
   it('is not set for a Messages request that forbids to call tools: no second model call can follow', async () => {
