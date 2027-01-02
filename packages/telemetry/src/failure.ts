@@ -11,6 +11,7 @@ export type FailureReason =
   | 'seller_dropped_before_output'
   | 'seller_dropped_mid_answer'
   | 'seller_5xx'
+  | 'upstream_error'
   | 'request_rejected'
   | 'rate_limited'
   | 'no_seller_available'
@@ -27,6 +28,7 @@ export const FAILURE_REASONS: ReadonlySet<string> = new Set<FailureReason>([
   'seller_dropped_before_output',
   'seller_dropped_mid_answer',
   'seller_5xx',
+  'upstream_error',
   'request_rejected',
   'rate_limited',
   'no_seller_available',

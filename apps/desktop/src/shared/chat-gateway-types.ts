@@ -1,4 +1,6 @@
 /** Plain data the chat IPC carries between the main process, preload and renderer. Types only. */
+import type { ImagePriceRange } from './offer-prices.js';
+
 export type ChatServiceProtocol = 'anthropic-messages' | 'openai-responses' | 'openai-chat-completions';
 
 export type ChatModel = {
@@ -26,10 +28,13 @@ export type ChatModel = {
   sellers: number;
   /** Some seller serves it for $0 to everyone (not only to stakers). */
   free: boolean;
-  /** Cheapest price per image for an image model; null otherwise. */
+  /**
+   * Lowest price per image any seller lists for an image model; null otherwise. Not always what an image costs: it
+   * can be one of several prices of a seller (`imageUsdBySeller`), and $0 doesn't mean free (see `free`).
+   */
   minImageUsd: number | null;
-  /** An image model's price per image, by seller (lowercase, no 0x): what the seller picker shows. */
-  imageUsdBySeller?: Record<string, number>;
+  /** An image model's prices per image, by seller (lowercase, no 0x): what the seller picker shows. */
+  imageUsdBySeller?: Record<string, ImagePriceRange>;
   /**
    * A video model's cheapest price across its sellers: per second of video at
    * the cheapest resolution, plus any fixed charge per video. Absent when none lists one.
