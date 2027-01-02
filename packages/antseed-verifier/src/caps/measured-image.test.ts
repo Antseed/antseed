@@ -2,7 +2,6 @@ import { describe, it, expect } from 'vitest'
 import { randomBytes } from 'node:crypto'
 import { measuredImageCapability, type MeasuredImagePolicy } from './measured-image.js'
 import type { ParsedTdxQuote, TdMeasurements } from './tee-tdx.js'
-import type { ClaimResult } from '../antseed-node-types.js'
 import { claimId } from '../shared.js'
 
 const CLAIM = claimId('seller-provider-measured-image')
@@ -30,8 +29,8 @@ function parsed(t: TdMeasurements | null, bound = false): ParsedTdxQuote {
 }
 
 async function verify(t: TdMeasurements | null, policy?: MeasuredImagePolicy, bound = false) {
-  const [measured] = await measuredImageCapability.verify({ nonce: NONCE, peerId: PEER, parsedQuote: parsed(t, bound), policy }) as ClaimResult[]
-  return measured!
+  const [measured] = await measuredImageCapability.verify({ nonce: NONCE, peerId: PEER, parsedQuote: parsed(t, bound), policy })
+  return measured
 }
 
 const hex = (b: Uint8Array) => Buffer.from(b).toString('hex')

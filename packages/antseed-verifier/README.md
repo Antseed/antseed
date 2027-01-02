@@ -67,7 +67,7 @@ The **buyer** needs no special hardware. Optional policy knobs:
 | `ANTSEED_VERIFIER_REQUIRED_CAPS` | comma-separated capabilities that gate the overall `ok` (default `seller-node-tee-genuine,seller-bound`). For example, a provenance buyer sets `seller-provider-tee-genuine,seller-bound` to require the downstream provider's TEE |
 | `ANTSEED_VERIFIER_CS_JWKS_URL` | buyer: override Google's Confidential Space token signing keys URL |
 | `ANTSEED_VERIFIER_NODE_BUILDS` | buyer: extra approved dstack OS releases, OS image hashes and seller images, JSON `{ "os": [{ name, mrtd, rtmr0, rtmr1, rtmr2 }], "osImages": [{ name, hash }], "images": [{ version, digest }] }` (inline or `@/path/to/file.json`), added to the built-in lists. `osImages` hashes are 64 lowercase hex |
-| `ANTSEED_VERIFIER_MEASURED_IMAGE_POLICY` | approved-measurement allow-list (inline JSON or `@/path.json`) for `measured-image`, `{ "approvedMeasurements": [{ mrtd, rtmr0?, rtmr1?, rtmr2?, rtmr3?, origins? }] }`. It replaces the built-in list, which also does not apply when `ANTSEED_VERIFIER_REQUIRED_CAPS` names `seller-provider-measured-image` or `seller-provider-code-proven`. An entry with `origins` counts only for a round-bound quote a verified seller node fetched from one of them |
+| `ANTSEED_VERIFIER_MEASURED_IMAGE_POLICY` | approved-measurement allow-list (inline JSON or `@/path.json`) for `measured-image`, `{ "approvedMeasurements": [{ mrtd, rtmr0?, rtmr1?, rtmr2?, rtmr3?, origins?, provider?, code? }] }`. It replaces the built-in list, which also does not apply when `ANTSEED_VERIFIER_REQUIRED_CAPS` names `seller-provider-measured-image` or `seller-provider-code-proven`. An entry with `origins` counts only for a round-bound quote a verified seller node fetched from one of them. An entry with `code` also needs `origins`, and counts only when the provider runs that signed public code. See [a policy for `seller-provider-code-proven`](#a-policy-for-seller-provider-code-proven) |
 | `ANTSEED_VERIFIER_STRICT_TCB` | `true` requires TCB exactly `UpToDate` (default also accepts `SWHardeningNeeded`) |
 | `ANTSEED_VERIFIER_NRAS_URL` / `_NRAS_JWKS_URL` | override NVIDIA NRAS endpoints for `gpu-cc` |
 
@@ -81,6 +81,34 @@ seller's GetQuote `vmConfig` and `rawEventLog` against the quote's already-verif
 and accepts the returned `osImageHash` if it is in `APPROVED_OS_IMAGES` / `osImages`. `eventLog`
 stays the RTMR3 events so older buyers are unaffected. The lite path needs an updated seller image
 that sends those fields.
+
+### A policy for `seller-provider-code-proven`
+
+A buyer that adds `seller-provider-code-proven` to `ANTSEED_VERIFIER_REQUIRED_CAPS` has to set its own policy, and one entry in it has to prove everything. Copy a reviewed entry from [`src/approved-providers.ts`](src/approved-providers.ts) whole: `mrtd`, `rtmr1`, `rtmr2`, `origins` and the complete `code` rule. Without any one of them the claim fails.
+
+```json
+{
+  "approvedMeasurements": [
+    {
+      "provider": "Phala",
+      "origins": ["https://inference.phala.com"],
+      "mrtd": "<mrtd>",
+      "rtmr1": "<rtmr1>",
+      "rtmr2": "<rtmr2>",
+      "code": {
+        "kind": "signed-release",
+        "repository": "<repository>",
+        "signer": "<signer>",
+        "predicateType": "<predicateType>",
+        "file": "<file>",
+        "builtAfter": "<builtAfter>"
+      }
+    }
+  ]
+}
+```
+
+`signer` is a regular expression: in JSON, write each of its backslashes twice (`\\.` for `\.`). Your copy doesn't follow later changes to the built-in list.
 
 ## Appendix: provider adapters
 

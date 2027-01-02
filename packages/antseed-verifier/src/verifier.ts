@@ -13,7 +13,7 @@ import {
 } from './caps/tee-tdx.js'
 import { PROVIDER_CLAIMS_CAP_ID } from './caps/provider-claims.js'
 import { readFileSync } from 'node:fs'
-import { CODE_PROVEN_ID, type MeasuredImagePolicy } from './caps/measured-image.js'
+import { CODE_PROVEN_ID, MEASURED_IMAGE_ID, type MeasuredImagePolicy } from './caps/measured-image.js'
 import { APPROVED_PROVIDERS } from './approved-providers.js'
 import { readApprovedNodeBuilds } from './approved-node-measurements.js'
 import {
@@ -32,9 +32,6 @@ import {
  * overall verdict passes only when every required capability passed; extra caps the seller
  * evidenced are reported as informational claims.
  */
-
-/** measured-image derives from (targets) the provider quote; it has no own evidence. */
-const MEASURED_IMAGE_ID = 'seller-provider-measured-image'
 
 /**
  * The caps that must pass for ok=true. It defaults to the seller node's genuine TDX hardware

@@ -26,6 +26,8 @@ export interface ProviderEvidence {
 /** A provider adapter. It uses the buyer nonce and the process env to fetch the provider's evidence. */
 export interface ProviderAdapter {
   id: string
+  /** The origin `fetchEvidence` will use, for a provider that can prove its code. Makes no request. */
+  origin?(env: Record<string, string | undefined>): string | undefined
   fetchEvidence(nonce: Uint8Array, env: Record<string, string | undefined>): Promise<ProviderEvidence>
 }
 

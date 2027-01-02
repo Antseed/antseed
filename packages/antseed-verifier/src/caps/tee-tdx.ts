@@ -293,30 +293,18 @@ export async function verifyTdxEvidence(
       return { quoteEvidence: evidence, status: '', td: null, error: `Confidential Space token verification failed: ${msg(err)}` }
     }
   }
-  let quote: Uint8Array
-  let collateral: unknown
-  let binding: ReportDataBinding | undefined
-  let eventLog: DstackEvent[] | undefined
-  let appCompose: string | undefined
-  let rawEventLog: string | undefined
-  let vmConfig: string | undefined
-  let imageBuild: unknown
-  let code: unknown
-  let origin: string | undefined
+  let decoded: ReturnType<typeof decodeTeeTdxEnvelope>
   try {
-    ;({ quote, collateral, binding, eventLog, appCompose, rawEventLog, vmConfig, imageBuild, code, origin } = decodeTeeTdxEnvelope(envelope))
+    decoded = decodeTeeTdxEnvelope(envelope)
   } catch (err) {
     return { quoteEvidence: evidence, status: '', td: null, error: `malformed tee-tdx evidence: ${msg(err)}` }
   }
+  const { quote, collateral, imageBuild, ...fromSeller } = decoded
   try {
     const raw = await verifyQuote(quote, collateral, nowSecs)
-    return {
-      quoteEvidence: evidence, status: raw.status, td: raw.td,
-      ...(binding ? { binding } : {}), ...(eventLog !== undefined ? { eventLog } : {}), ...(appCompose !== undefined ? { appCompose } : {}),
-      ...(rawEventLog !== undefined ? { rawEventLog } : {}), ...(vmConfig !== undefined ? { vmConfig } : {}),
-      ...(code !== undefined ? { code } : {}), ...(origin !== undefined ? { origin } : {}), ...(await verifiedImageBuild(imageBuild)),
-    }
+    return { ...fromSeller, quoteEvidence: evidence, status: raw.status, td: raw.td, ...(await verifiedImageBuild(imageBuild)) }
   } catch (err) {
+    const { binding } = fromSeller
     return { quoteEvidence: evidence, status: '', td: null, ...(binding ? { binding } : {}), error: `quote verification failed: ${msg(err)}` }
   }
 }
