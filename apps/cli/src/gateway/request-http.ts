@@ -43,7 +43,7 @@ export function sendError(res: http.ServerResponse, status: number, type: string
   sendJson(res, status, { error: { message, type, code } })
 }
 
-/** A whole body, or null once it exceeds `maxBytes` (the rest is drained, not kept). */
+/** A whole body, or null as soon as it exceeds `maxBytes` (the rest is drained, not kept). */
 export async function readBody(req: http.IncomingMessage, maxBytes = MAX_BODY_BYTES): Promise<Buffer | null> {
   if (Number(req.headers['content-length']) > maxBytes) {
     req.resume()
@@ -52,13 +52,17 @@ export async function readBody(req: http.IncomingMessage, maxBytes = MAX_BODY_BY
   const joined: Buffer[] = []
   const chunks: Buffer[] = []
   let size = 0
-  for await (const chunk of req) {
+  for await (const chunk of req.iterator({ destroyOnReturn: false })) {
     size += (chunk as Buffer).length
-    if (size <= maxBytes) chunks.push(chunk as Buffer)
+    if (size > maxBytes) break
+    chunks.push(chunk as Buffer)
     // A client can send single bytes, and each chunk takes up many times that.
     if (chunks.length === 1024) joined.push(Buffer.concat(chunks.splice(0)))
   }
-  return size > maxBytes ? null : Buffer.concat([...joined, ...chunks])
+  if (size <= maxBytes) return Buffer.concat([...joined, ...chunks])
+  // Not before the loop has ended: that would pause it again.
+  req.resume()
+  return null
 }
 
 /** A JSON object body, or null (empty, not JSON, not an object). */

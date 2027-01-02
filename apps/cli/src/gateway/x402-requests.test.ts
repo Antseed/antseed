@@ -6,6 +6,7 @@ import type { AddressInfo } from 'node:net'
 import { writeFileSync } from 'node:fs'
 import os, { networkInterfaces } from 'node:os'
 import { join } from 'node:path'
+import { PassThrough, Readable } from 'node:stream'
 import { test, type TestContext } from 'node:test'
 import { sha256Hex } from '@antseed/fingerprints'
 import { x402RequestsConfig } from '../cli/commands/gateway/shared.js'
@@ -142,7 +143,8 @@ async function sell(t: TestContext, { shutdownDrainMs = 50, listenHost = '127.0.
   const open = (payment: string | null, body: object | string | Buffer = {}, headers: http.OutgoingHttpHeaders = {}, path = '/v1/chat/completions?beta=true'): http.ClientRequest => {
     const signature = payment && encodeHeaderJson({ x402Version: 2, payload: payloadOf(payment) })
     const req = http.request({ host, port, path, method: 'POST', headers: { 'content-type': 'application/json', ...(signature ? { 'payment-signature': signature } : {}), ...headers } })
-    req.end(typeof body === 'string' || Buffer.isBuffer(body) ? body : JSON.stringify({ model: 'deepseek-v4-flash', messages: [{ role: 'user', content: 'Hello' }], max_tokens: 500, ...body }))
+    if (body instanceof Readable) body.pipe(req)
+    else req.end(typeof body === 'string' || Buffer.isBuffer(body) ? body : JSON.stringify({ model: 'deepseek-v4-flash', messages: [{ role: 'user', content: 'Hello' }], max_tokens: 500, ...body }))
     return req
   }
   const ask = async (...args: Parameters<typeof open>) => {
@@ -879,7 +881,9 @@ test('requests without an API key take up 64 MiB of memory at most, also while t
   await refused('alice-2')
   answer()
   assert.equal((await asking).status, 200)
-  for (const [body, status] of [['x'.repeat(1_000_000), 413], [{}, 402], [{ n: 3 }, 400], [{}, 402]] as const) assert.equal((await ask(null, body)).status, status)
+  const endless = new PassThrough()
+  endless.write('x'.repeat(FILE.maxInputBytes + 1))
+  for (const [body, status] of [['x'.repeat(1_000_000), 413], [{}, 402], [endless, 413], [{}, 402], [{ n: 3 }, 400], [{}, 402]] as const) assert.equal((await ask(null, body)).status, status)
 })
 
 test('an answer takes up the place and the memory of its request until its client has read it, or for a minute', async (t) => {

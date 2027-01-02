@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
+import { once } from 'node:events'
 import type * as http from 'node:http'
-import { Readable } from 'node:stream'
+import { PassThrough, Readable } from 'node:stream'
 import { test } from 'node:test'
 import { readBody } from './request-http.js'
 
@@ -13,4 +14,13 @@ test('a body is whole again however short its chunks are, which do not pile up',
     assert.equal(await readBody(inChunksOf(length), 2999), null)
   }
   assert.ok(mock.calls.every(({ arguments: [chunks] }) => chunks.length <= 1024))
+})
+
+test('a body that is too long is refused before it ends, and the rest of it is drained', async () => {
+  const req = Object.assign(new PassThrough(), { headers: {} })
+  const reading = readBody(req as unknown as http.IncomingMessage, 3)
+  req.write('1234')
+  assert.equal(await reading, null)
+  req.end('5')
+  await once(req, 'end')
 })
