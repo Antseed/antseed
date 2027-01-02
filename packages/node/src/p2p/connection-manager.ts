@@ -306,6 +306,9 @@ export class PeerConnection extends EventEmitter {
     this._remoteAddress = socket.remoteAddress ?? this._remoteAddress;
     this._crypto = crypto ?? null;
     socket.setKeepAlive(true, TCP_KEEPALIVE_INITIAL_DELAY_MS);
+    // Frames are written whole, so Nagle only holds small ones (a stream's
+    // first chunk) back until the peer's delayed ACK.
+    socket.setNoDelay(true);
 
     const deliver = (chunk: Uint8Array): void => {
       if (!this._crypto) {
@@ -766,9 +769,10 @@ export class ConnectionManager extends EventEmitter {
         return;
       }
       this._ipConnectionCounts.set(ip, current + 1);
-      // Keepalive set here for all inbound sockets (WebRTC signaling + TCP).
-      // TCP ("intro") sockets will have it re-applied in attachRawSocket — harmless.
+      // Keepalive and no-delay set here for all inbound sockets (WebRTC signaling + TCP).
+      // TCP ("intro") sockets will have them re-applied in attachRawSocket — harmless.
       socket.setKeepAlive(true, TCP_KEEPALIVE_INITIAL_DELAY_MS);
+      socket.setNoDelay(true);
       this._pendingInboundSockets.add(socket);
       socket.once('close', () => {
         this._pendingInboundSockets.delete(socket);
@@ -907,6 +911,7 @@ export class ConnectionManager extends EventEmitter {
     return net.connect({
       host,
       port: endpoint.port,
+      noDelay: true,
       ...(this._dialLookup ? { lookup: this._dialLookup } : {}),
     });
   }

@@ -417,6 +417,8 @@ describe('runVerify — attested sellerConfig metadata', () => {
     return res
   }
 
+  const ALLOWED_BODY_INJECT = '{"venice_parameters":{"include_venice_system_prompt":false}}'
+
   async function runDstackWith(configJson: string, bodyInject?: string) {
     const compose = withSellerConfigContent(referenceCompose(), configJson)
     if (bodyInject !== undefined) {
@@ -484,7 +486,7 @@ describe('runVerify — attested sellerConfig metadata', () => {
 
   it.each([
     { label: 'unset', bodyInject: undefined },
-    { label: 'set', bodyInject: '{"custom_flag":true}' },
+    { label: 'set', bodyInject: ALLOWED_BODY_INJECT },
   ])('emits metadata.sellerConfig for passing dstack and Confidential Space nodes (bodyInject $label) and round-trips through parseAttestedSellerConfig', async ({ bodyInject }) => {
     const dstackRes = await runDstackWith(sampleConfig, bodyInject)
     expect(dstackRes.ok).toBe(true)
@@ -585,12 +587,12 @@ describe('runVerify — attested sellerConfig metadata', () => {
     // Also with repeated keys: the last one counts, and the earlier one is not returned either.
     const repeated = `{"seller":${JSON.stringify({ alerts, providers: hidden })},${JSON.stringify(complete).slice(1)}`
     for (const config of [JSON.stringify(complete, null, 2), repeated]) {
-      const res = await run(config, '{"custom_flag":true}')
+      const res = await run(config, ALLOWED_BODY_INJECT)
       expect(findClaim(res, NODE)).toMatchObject({ ok: true })
       expect(res.ok).toBe(true)
       const { configJson, ...others } = res.metadata?.['sellerConfig'] as { configJson: string }
       expect(JSON.parse(configJson)).toStrictEqual(returned)
-      expect(others).toStrictEqual({ platform, bodyInject: '{"custom_flag":true}' })
+      expect(others).toStrictEqual({ platform, bodyInject: ALLOWED_BODY_INJECT })
       expect(JSON.stringify(res)).not.toMatch(/example-secret|OPENAI_API_KEY|ALERTS_TELEGRAM/)
     }
 
@@ -602,11 +604,50 @@ describe('runVerify — attested sellerConfig metadata', () => {
     expect(refused.metadata).toBeUndefined()
   })
 
+  it.each([
+    { platform: 'dstack', run: runDstackWith },
+    { platform: 'confidential-space', run: runConfidentialSpaceWith },
+  ])('fails a $platform seller node that sets OPENAI_BODY_INJECT_JSON to anything but the allowed setting', async ({ run }) => {
+    for (const inject of [
+      '{"model":"example/other"}',
+      '{"models":["example/other"]}',
+      '{"messages":[]}',
+      '{"system":"example"}',
+      '{"input":"example"}',
+      '{"instructions":"example"}',
+      '{"tools":[]}',
+      '{"tool_choice":"none"}',
+      '{"provider":{"only":["example"]}}',
+      '{"temperature":0}',
+      '{"max_tokens":1}',
+      '{"custom_flag":true}',
+      '{"venice_parameters":{"include_venice_system_prompt":false},"model":"example/other"}',
+      '{"venice_parameters":{"include_venice_system_prompt":false,"character_slug":"example"}}',
+      '{"venice_parameters":{"include_venice_system_prompt":true}}',
+      '{"venice_parameters":{"include_venice_system_prompt":"false"}}',
+      '{"venice_parameters":{"include_venice_system_prompt":false},"venice_parameters":{"enable_web_search":"on"}}',
+      '{"venice_parameters":{"include_venice_system_prompt":false},"__proto__":{"model":"example/other"}}',
+      '{"venice_parameters":{}}',
+      '{"venice_parameters":false}',
+      '{}',
+      '[]',
+      '[{"venice_parameters":{"include_venice_system_prompt":false}}]',
+      'null',
+      'false',
+      ' ',
+      'not json',
+    ]) {
+      const res = await run(sampleConfig, inject)
+      expect(res.ok, inject).toBe(false)
+      expect(findClaim(res, NODE), inject).toMatchObject({ ok: false, detail: expect.stringMatching(/environment OPENAI_BODY_INJECT_JSON /) })
+      expect(res.metadata, inject).toBeUndefined()
+    }
+  })
+
   it('enforces exact 8,192 / 8,193 bodyInject boundaries (setting bodyInjectOmitted: true above cap while preserving configJson)', async () => {
     const makeInjectOfLength = (totalLength: number): string => {
-      const prefix = '{"pad":"'
-      const suffix = '"}'
-      const out = `${prefix}${'x'.repeat(totalLength - prefix.length - suffix.length)}${suffix}`
+      // Only the allowed setting passes; spaces after it don't change it.
+      const out = ALLOWED_BODY_INJECT.padEnd(totalLength)
       expect(out.length).toBe(totalLength)
       return out
     }
@@ -663,7 +704,7 @@ describe('runVerify — attested sellerConfig metadata', () => {
   })
 
   it('returns the same for a gzipped Confidential Space config as for the plain one', async () => {
-    const inject = '{"custom_flag":true}'
+    const inject = ALLOWED_BODY_INJECT
     const plain = await runConfidentialSpaceWith(sampleConfig, inject)
     const gzipped = await runConfidentialSpaceWith(sampleConfig, inject, true)
     expect(gzipped.ok).toBe(true)
@@ -677,7 +718,7 @@ describe('runVerify — attested sellerConfig metadata', () => {
       [MAX_ATTESTED_CONFIG_JSON_LENGTH + 1, false],
       [MAX_SELLER_CONFIG_BYTES, false],
     ] as const) {
-      const res = await runConfidentialSpaceWith(sampleConfig.padEnd(length), '{"custom_flag":true}', true)
+      const res = await runConfidentialSpaceWith(sampleConfig.padEnd(length), ALLOWED_BODY_INJECT, true)
       expect(res.ok).toBe(true)
       expect(findClaim(res, NODE)?.ok).toBe(true)
       expect(findClaim(res, claimId('seller-node-upstreams'))?.ok).toBe(true)

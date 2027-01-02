@@ -1,8 +1,9 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import {
   computeCostUsdc,
   estimateCostFromBytes,
   estimateTokensFromBytes,
+  estimateTokensFromBytesFast,
   estimateTokensFromBytesSampled,
   estimateTokensFromText,
   isFreeUnitBillingModel,
@@ -35,6 +36,62 @@ describe('pricing utilities', () => {
     expect(tokens).toBeLessThan(30);
   });
 
+  // ── estimateTokensFromBytesFast ──
+
+  describe('estimateTokensFromBytesFast', () => {
+    const encoder = new TextEncoder();
+    const same = (text: string) => {
+      const bytes = encoder.encode(text);
+      expect(estimateTokensFromBytesFast(bytes), JSON.stringify(text.slice(0, 200))).toBe(estimateTokensFromBytes(bytes));
+    };
+
+    it('counts what tokenx does for a large body of code and prose', () => {
+      const turns = Array.from({ length: 400 }, (_, i) => ({
+        role: i % 2 ? 'assistant' : 'user',
+        content: i % 3
+          ? `function handler${i}(req, res) {\n  const body = JSON.parse(req.body);\n  return res.status(200).json({ ok: true, id: ${i} });\n}\n`.repeat(8)
+          : `Turn ${i}: please review the change and point out anything that could break in production. `.repeat(12),
+      }));
+      const text = JSON.stringify({ model: 'm', input: turns });
+      expect(text.length).toBeGreaterThan(256 * 1024);
+      same(text);
+    });
+
+    it('counts what tokenx does for every character, alone and inside a word', () => {
+      const differs = [];
+      for (let code = 0; code <= 0xffff; code++) {
+        const char = String.fromCharCode(code);
+        const bytes = encoder.encode(`${char} seedling${char}s 2024${char}`);
+        if (estimateTokensFromBytesFast(bytes) !== estimateTokensFromBytes(bytes)) differs.push(code);
+      }
+      expect(differs).toEqual([]);
+    });
+
+    it('counts what tokenx does for mixed scripts, digits, punctuation and emoji', () => {
+      const chars = [...'aZ9 .,"_-\n\t中가éłß😀𠀀'];
+      let seed = 1;
+      for (let i = 0; i < 5_000; i++) {
+        same(Array.from({ length: i % 25 }, () => {
+          seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648;
+          return chars[(seed >> 8) % chars.length]!;
+        }).join(''));
+      }
+    });
+
+    it('counts numbers and white space by their length', () => {
+      const count = (text: string) => estimateTokensFromBytesFast(encoder.encode(text));
+      expect(count('2024 100000')).toBe(2);
+      expect(count('7'.repeat(30_000))).toBe(5_000);
+      expect(count(`{\n${' '.repeat(16)}}`)).toBe(2);
+      expect(count(' '.repeat(32_000))).toBe(1_000);
+      expect(count('Bonjour\u00a0!')).toBe(3);
+      expect(count('\u00a0'.repeat(1_000))).toBe(250);
+      expect(count('Bonjour \u00a0!')).toBe(3);
+      expect(count(' \u00a0'.repeat(16_000))).toBe(4_500);
+      expect(count(`${' '.repeat(31)}\u00a0\u00a0\u00a0`.repeat(3_200))).toBe(5_500);
+    });
+  });
+
   // ── estimateTokensFromBytesSampled ──
 
   it('estimateTokensFromBytesSampled is exact for bodies up to 64 KiB', () => {
@@ -55,6 +112,23 @@ describe('pricing utilities', () => {
     const exact = estimateTokensFromBytes(body);
     const sampled = estimateTokensFromBytesSampled(body);
     expect(Math.abs(sampled - exact) / exact).toBeLessThan(0.1);
+  });
+
+  it('estimateTokensFromBytesSampled reads at most 64 KiB of a multi-MB body, estimateTokensFromBytesFast all of it', () => {
+    const body = new TextEncoder().encode('seed '.repeat(1_000_000));
+    const exact = estimateTokensFromBytes(body);
+    const decode = vi.spyOn(TextDecoder.prototype, 'decode');
+    const bytesRead = (estimate: (bytes: Uint8Array) => number) => {
+      decode.mockClear();
+      const tokens = estimate(body);
+      return { tokens, read: decode.mock.calls.reduce((sum, [input]) => sum + (input?.byteLength ?? 0), 0) };
+    };
+    try {
+      expect(bytesRead(estimateTokensFromBytesFast)).toEqual({ tokens: exact, read: body.length });
+      expect(bytesRead(estimateTokensFromBytesSampled).read).toBeLessThanOrEqual(64 * 1024);
+    } finally {
+      decode.mockRestore();
+    }
   });
 
   // ── estimateTokensFromText ──

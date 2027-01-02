@@ -231,7 +231,9 @@ describe('sealed platform attestation', () => {
 
   it('rejects a PCR 15 that records something else, and a swapped service key', () => {
     const { evidence, options } = session({ pcrs: { 15: 'ab'.repeat(32) } });
-    expect(reason(evidence, options)).toMatch(/PCR 15 does not record exactly this service key/);
-    rejects(/PCR 15 does not record exactly this service key/, () => ({ serviceKey: otherKey() }));
+    expect(reason(evidence, options)).toMatch(/PCR 15 does not record exactly these service and signing keys/);
+    rejects(/PCR 15 does not record exactly these service and signing keys/, () => ({ serviceKey: otherKey() }));
+    // The key receipts are signed with is measured with it: a relay can't put its own beside a genuine quote.
+    rejects(/PCR 15 does not record exactly these service and signing keys/, () => ({ signingKey: otherKey() }));
   });
 });

@@ -197,6 +197,7 @@ export class RequestTrace {
   requestFingerprint: string | null = null
   /** The seller's listed price for the final answer, in millionths of a USD; null when unknown. */
   estimatedCostMicroUsd: number | null = null
+  private chatFailure: 'upstream_error' | 'local_error' | null = null
   private finished = false
 
   /** When the final attempt was sent: the seller's own time to first byte is measured from here. */
@@ -230,6 +231,7 @@ export class RequestTrace {
     // not this answer's first byte, and its usage and finish are not this one's.
     this.failureText = ''
     this.failureKind = 'http_error'
+    this.chatFailure = null
     this.buyerFaultAnswer = false
     this.firstByteAtMs = null
     this.streamed = false
@@ -253,7 +255,7 @@ export class RequestTrace {
     let httpStatus: number | undefined
     // An answer the client got empty is empty, whatever made it so.
     const emptyAnswer = result.done
-      ? result.outcome === 'empty' || (result.outcome === 'incomplete-client-answer' && result.reason === 'empty')
+      ? (this.chatFailure !== null && !hadOutput) || result.outcome === 'empty' || (result.outcome === 'incomplete-client-answer' && result.reason === 'empty')
       : result.emptyAnswer === true
     const unfinished = result.done
       && ((result.outcome === 'incomplete-client-answer' && result.reason === 'unfinished')
@@ -267,6 +269,9 @@ export class RequestTrace {
         failureReason = hadOutput ? 'seller_dropped_mid_answer' : 'seller_dropped_before_output'
       } else if (interrupted === 'buyer') {
         failureReason = 'local_error'
+      } else if (this.chatFailure && statusCode >= 200 && statusCode < 300) {
+        failureReason = this.chatFailure
+        httpStatus = statusCode
       } else if (statusCode >= 400) {
         const signal = { kind: 'http_error', statusCode }
         failureReason = this.buyerFaultAnswer ? 'local_error' : classifyFailureReason(signal, this.failureText, context)
@@ -275,6 +280,9 @@ export class RequestTrace {
         // An empty answer that was sent anyway is still the answer; `empty_answer` marks it.
         outcome = 'success'
       }
+    } else if (this.chatFailure && result.statusCode >= 200 && result.statusCode < 300) {
+      failureReason = this.chatFailure
+      httpStatus = result.statusCode
     } else if (emptyAnswer) {
       failureReason = 'empty_answer'
     } else {
@@ -346,9 +354,21 @@ export class RequestTrace {
    * A whole (non-streamed) reply arrived. Only an answer is a first byte: an
    * error reply is not output, and the request may still fall back.
    */
-  noteAnswered(atMs: number, statusCode: number, freeTierRefusal = false, answer?: { body: Uint8Array; buyerFault: boolean }): void {
+  noteAnswered(atMs: number, statusCode: number, freeTierRefusal = false, answer?: {
+    body: Uint8Array
+    buyerFault: boolean
+    chat?: { chatFailed?: boolean; hasAnswer: boolean }
+  }): void {
     // A used-up free allowance is also a 429, but it is a limit, not a busy seller.
     if (statusCode === 429 && !freeTierRefusal) this.rateLimited = true
+    // A buffered chat error can arrive with HTTP 200 and still include a usable choice.
+    if (answer?.chat?.chatFailed && statusCode >= 200 && statusCode < 300) {
+      this.chatFailure = answer.buyerFault ? 'local_error' : 'upstream_error'
+      if (!answer.chat.hasAnswer) {
+        this.firstByteAtMs = null
+        return
+      }
+    }
     if (statusCode < 400 && this.firstByteAtMs === null) this.firstByteAtMs = atMs
     // An error may go straight to the client, with nothing else reporting why.
     // Its text is only classified here; it never leaves the process.
@@ -378,7 +398,8 @@ export class RequestTrace {
     // choice, not a failure, and counting it as success would understate
     // tokens, speed and cost.
     const cancelled = this.interrupted === 'cancelled' || statusCode === 499 || (clientAborted && this.interrupted === null && statusCode < 400)
-    const failed = !cancelled && (statusCode >= 400 || this.interrupted !== null)
+    const chatFailure = statusCode >= 200 && statusCode < 300 ? this.chatFailure : null
+    const failed = !cancelled && (chatFailure !== null || statusCode >= 400 || this.interrupted !== null)
     const outcome: RequestOutcome = cancelled ? 'cancelled' : failed ? 'failed' : 'success'
     let failureReason: FailureReason = 'none'
     let httpStatus: number | undefined
@@ -387,6 +408,9 @@ export class RequestTrace {
         failureReason = this.interrupted === 'buyer'
           ? 'local_error'
           : (this.firstByteAtMs !== null ? 'seller_dropped_mid_answer' : 'seller_dropped_before_output')
+      } else if (chatFailure) {
+        failureReason = chatFailure
+        httpStatus = statusCode
       } else {
         const signal = { kind: this.failureKind, statusCode }
         failureReason = this.buyerFaultAnswer ? 'local_error' : classifyFailureReason(signal, this.failureText, {
@@ -403,7 +427,7 @@ export class RequestTrace {
       outcome,
       failureReason,
       ...(httpStatus !== undefined ? { httpStatus } : {}),
-      emptyAnswer: false,
+      emptyAnswer: chatFailure !== null && this.firstByteAtMs === null,
     })
     const { choice, reason } = this._sellerChoice(outcome)
     const usage = outcome === 'success' ? this.usage : null

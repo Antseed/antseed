@@ -46,3 +46,40 @@ test('a write that failed is shown as failed, never as a file written', () => {
   const mixed = renderToStaticMarkup(<ChatBubble message={{ role: 'assistant', content: [write('a', 'success'), write('b', 'error')] }} />);
   assert.match(mixed, /Wrote 1 file, 1 tool failed/);
 });
+
+function diffSummary(blocks: ContentBlock[]): string {
+  const html = renderToStaticMarkup(<ChatBubble message={{ role: 'assistant', content: blocks }} />);
+  const summary = html.match(/<button[^>]*class="tool-diff-summary"[^>]*>(.*?)<\/button>/);
+  assert.ok(summary, 'the tool group has a diff summary');
+  return summary[1]!.replace(/<[^>]+>/g, '');
+}
+
+test('a write counts prefix increments and TOML delimiters as added lines', () => {
+  const write = (content: string): ContentBlock => ({
+    type: 'tool_use', id: 'write', name: 'write', status: 'success', input: { path: 'example.txt', content },
+  });
+  assert.equal(diffSummary([write('counter++;')]), '+1');
+  assert.equal(diffSummary([write('++counter;')]), '+1');
+  assert.equal(diffSummary([write('++')]), '+1');
+  assert.equal(diffSummary([write('+++\ntitle = "Example"\n+++\n')]), '+3');
+});
+
+test('a multi-file edit counts header-like changes inside hunks and skips actual file headers', () => {
+  const diff = [
+    '--- a/example.md', '+++ b/example.md', '@@ -1,2 +1 @@', '----', ' Body',
+    '--- a/other.txt', '+++ b/other.txt', '@@ -1 +1 @@', '--- old', '+++ new',
+    '@@ -4,0 +5 @@', '+++counter;',
+  ].join('\n');
+  const edit: ContentBlock = { type: 'tool_use', id: 'edit', name: 'edit', status: 'success', details: { diff } };
+  assert.equal(diffSummary([edit]), '+2/-2');
+});
+
+test('a tool group keeps new-file, unified and numbered edit diffs separate', () => {
+  const write: ContentBlock = { type: 'tool_use', id: 'a', name: 'write', input: { path: 'a', content: '++value;' } };
+  const patch: ContentBlock = {
+    type: 'tool_use', id: 'b', name: 'apply_patch',
+    content: '--- a/b\n+++ b/b\n@@ -1 +0,0 @@\n----\n\\ No newline at end of file',
+  };
+  const numbered: ContentBlock = { type: 'tool_use', id: 'c', name: 'edit', details: { diff: '-1 old\n+1 new' } };
+  assert.equal(diffSummary([write, patch, numbered]), '+2/-2');
+});

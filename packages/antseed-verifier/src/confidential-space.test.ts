@@ -57,7 +57,7 @@ describe('checkConfidentialSpaceClaims', () => {
   })
 
   it('extracts literal OPENAI_BODY_INJECT_JSON when non-empty and omits it when unset or empty', () => {
-    const inject = '{"custom_flag":true}'
+    const inject = '{"venice_parameters":{"include_venice_system_prompt":false}}'
     expect(check(claims({}, { OPENAI_BODY_INJECT_JSON: inject }))).toEqual({
       image: TEST_IMAGE,
       upstreams: [{ provider: 'venice', plugin: 'openai', origin: 'https://api.venice.ai' }],
@@ -68,6 +68,16 @@ describe('checkConfidentialSpaceClaims', () => {
     const withEmpty = check(claims({}, { OPENAI_BODY_INJECT_JSON: '' }))
     expect(withEmpty).not.toHaveProperty('error')
     expect(withEmpty).not.toHaveProperty('bodyInject')
+  })
+
+  it('accepts only the one allowed OPENAI_BODY_INJECT_JSON setting', () => {
+    const withInject = (inject: string) => check(claims({}, { OPENAI_BODY_INJECT_JSON: inject }))
+    const allowed = '{"venice_parameters":{"include_venice_system_prompt":false}}'
+    expect(withInject(allowed)).not.toHaveProperty('error')
+    expect(withInject(JSON.stringify(JSON.parse(allowed), null, 2))).not.toHaveProperty('error')
+    for (const inject of ['{"custom_flag":true}', '{"venice_parameters":{"include_venice_system_prompt":true}}', 'not json']) {
+      expect(withInject(inject), inject).toEqual({ error: expect.stringMatching(/^environment OPENAI_BODY_INJECT_JSON /) })
+    }
   })
 
   it('requires the round and connection nonce', () => {
