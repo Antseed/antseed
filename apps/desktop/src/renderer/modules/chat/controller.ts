@@ -743,9 +743,8 @@ export function initChatModule({
   }
 
   /**
-   * The chat's messages as far as this window knows them. While the chat is
-   * still opening, the screen shows the previous chat's messages, so they
-   * never stand in for its own.
+   * While a chat opens, its displayed messages may still be incomplete.
+   * Prefer its cached history until the transcript loads.
    */
   function messagesForConversation(convId: string): ChatMessage[] {
     return getLocalConversationMessages(convId)
@@ -1012,6 +1011,12 @@ export function initChatModule({
     const openToken = ++conversationOpenToken;
     // A slower answer for a chat the user has since left must not replace the current one.
     const isCurrentOpen = () => openToken === conversationOpenToken && uiState.chatActiveConversation === convId;
+    // Bubbles use the active ID for address reveals. Never show the previous
+    // chat's replies under that ID, even if the new transcript fails to load.
+    if (uiState.chatActiveConversation !== convId) {
+      uiState.chatMessages = [];
+      uiState.chatStreamingMessage = null;
+    }
     uiState.chatActiveConversation = convId;
     uiState.chatOpeningConversationId = convId;
     clearChatNotices();
@@ -1724,9 +1729,7 @@ export function initChatModule({
   }
 
   /**
-   * The chat's own history for a send. While the chat is still opening, the
-   * screen shows the previous chat's messages, so they're never used for it:
-   * the history is read from the chat itself instead.
+   * Read uncached history from the chat itself while its transcript loads.
    */
   async function conversationHistory(convId: string): Promise<ChatMessage[]> {
     const local = getLocalConversationMessages(convId);
