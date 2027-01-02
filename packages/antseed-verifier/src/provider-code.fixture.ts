@@ -8,7 +8,7 @@ const sha256 = (text: string) => createHash('sha256').update(text, 'utf8').diges
 
 /** A made-up deployment file. Only the signed record in the fixture is real. */
 export const PHALA_APP = JSON.stringify({
-  manifest_version: '3', runner: 'docker-compose', docker_compose_file: 'services:\n  gateway:\n    image: ghcr.io/example/launcher\n', allowed_envs: ['TEST_TOKEN'], init_script: ['echo init'],
+  manifest_version: '3', runner: 'docker-compose', docker_compose_file: `services:\n  gateway:\n    image: ghcr.io/example/launcher@sha256:${'ab'.repeat(32)}\n`, allowed_envs: ['TEST_TOKEN'], init_script: ['echo init'],
 })
 /** The same file with its slashes escaped, which is valid JSON that JSON.stringify never writes. */
 export const PHALA_APP_ESCAPED = PHALA_APP.replaceAll('/', '\\/')
@@ -22,6 +22,18 @@ export const PHALA_SIGNED = '9eb88e1681f6e177beb1fb61835f5d1bc4511970f5450798902
 /** The deployment file that the real signed record of Phala's gateway-rapid-2026-12-24 names. */
 export const PHALA_RAPID_SIGNED = 'e9385c9f691aa4150aa8a2fc96ba59d277d4a82f7eaf0cbe519c5555f3d2f8bd'
 
+/** The same app with its image line replaced. */
+export const phalaAppWith = (image: string) => PHALA_APP.replace(/image: [^\\]+/, () => JSON.stringify(image).slice(1, -1))
+/** Deployment files that count as signed although they do not pin every image. */
+export const PHALA_APPS_UNPINNED = [
+  'image: ghcr.io/example/launcher', 'image: ghcr.io/example/launcher:1.2', 'image: ${LAUNCHER}', 'image:\n      ghcr.io/example/launcher', 'build: .', 'restart: always',
+  `image: ghcr.io/example/launcher@sha256:${'ab'.repeat(32)}\n  other:\n    "image": ghcr.io/example/other:2`, `image: ghcr.io/example/launcher@sha256:${'ab'.repeat(32)}\ninclude:\n  - oci://ghcr.io/example/more:latest`, `{image: ghcr.io/example/launcher, other: ghcr.io/example/other@sha256:${'ab'.repeat(32)}}`,
+].map(phalaAppWith)
+/** And ones that do, however they write it. */
+export const PHALA_APPS_PINNED = [
+  `image: 'ghcr.io/example/launcher:1.2@sha256:${'ab'.repeat(32)}'`, `# image: ghcr.io/example/old\n    image: ghcr.io/example/launcher@sha256:${'ab'.repeat(32)} # launcher`,
+].map(phalaAppWith)
+
 /**
  * For `vi.mock('./image-provenance.js')`: the real signature checks, but a verified record that names
  * Phala's real deployment file counts for the made-up ones.
@@ -29,7 +41,7 @@ export const PHALA_RAPID_SIGNED = 'e9385c9f691aa4150aa8a2fc96ba59d277d4a82f7eaf0
 export function forTestDeployments(real: typeof provenance): typeof provenance {
   return {
     ...real,
-    subjectDigests: (statement, name) => real.subjectDigests(statement, name).flatMap((digest) => (digest === PHALA_SIGNED ? [PHALA_APP, PHALA_APP_ESCAPED, PHALA_APP_NO_INIT].map(sha256) : [digest])),
+    subjectDigests: (statement, name) => real.subjectDigests(statement, name).flatMap((digest) => (digest === PHALA_SIGNED ? [PHALA_APP, PHALA_APP_ESCAPED, PHALA_APP_NO_INIT, ...PHALA_APPS_UNPINNED, ...PHALA_APPS_PINNED].map(sha256) : [digest])),
   }
 }
 

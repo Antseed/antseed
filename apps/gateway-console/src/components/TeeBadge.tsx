@@ -3,7 +3,7 @@ import { Icon } from './icons'
 import { Badge } from './ui'
 
 const FULL = 'Full TEE: the seller node and its model provider both run in verified TEEs.'
-const PARTIAL = 'Partial TEE: only the seller node runs in a verified TEE. Its model provider is not proven to run its public code in one and may see requests.'
+const PARTIAL = 'Partial TEE: the seller node runs in a verified TEE. Its model provider is not fully verified and may see requests.'
 const UNVERIFIED = 'Advertises TEE attestation; the buyer has not verified it yet.'
 
 /**

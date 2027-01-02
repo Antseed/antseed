@@ -259,16 +259,18 @@ async function fetchImageBuild(digest: string, fetchImpl: typeof fetch): Promise
 
 /**
  * A cache for lookups, by key. A found result is kept; a failed lookup is remembered for a while, then
- * tried again. It holds `max` keys and drops the least recently used one first.
+ * tried again: after `firstRetryMs`, then twice as long each time, up to RETRY_AFTER_MS. Only a lookup that
+ * no round waits for may be tried again sooner than that. It holds `max` keys and drops the least recently
+ * used one first.
  */
-export function lookupCache<T>(max: number) {
-  const cache = new Map<string, { at: number; value: Promise<T> }>()
+export function lookupCache<T>(max: number, firstRetryMs = RETRY_AFTER_MS) {
+  const cache = new Map<string, { at: number; tries: number; value: Promise<T> }>()
   return async function remember(key: string, lookup: () => Promise<T>, now = Date.now()): Promise<T> {
     const hit = cache.get(key)
     if (hit) {
       cache.delete(key)
       cache.set(key, hit)
-      if (now - hit.at < RETRY_AFTER_MS || (await hit.value.then(() => true, () => false))) return hit.value
+      if (now - hit.at < Math.min(firstRetryMs * 2 ** (hit.tries - 1), RETRY_AFTER_MS) || (await hit.value.then(() => true, () => false))) return hit.value
       // Another caller may have started the retry while this one waited.
       const newer = cache.get(key)
       if (newer && newer !== hit) return newer.value
@@ -276,7 +278,7 @@ export function lookupCache<T>(max: number) {
     const value = lookup()
     value.catch(() => undefined)
     cache.delete(key)
-    cache.set(key, { at: now, value })
+    cache.set(key, { at: now, tries: (hit?.tries ?? 0) + 1, value })
     for (const oldest of cache.keys()) {
       if (cache.size <= max) break
       cache.delete(oldest)

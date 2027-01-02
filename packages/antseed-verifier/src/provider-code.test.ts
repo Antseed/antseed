@@ -4,7 +4,7 @@ import otherRecord from './image-build.fixture.json' with { type: 'json' }
 import { APPROVED_PROVIDERS } from './approved-providers.js'
 import { decodeTeeTdxEvidence, encodeTeeTdxEvidence } from './caps/tee-tdx.js'
 import { checkProviderCode, type ProviderCodeRule } from './provider-code.js'
-import { PHALA_APP_ESCAPED, PHALA_APP_NO_INIT, PHALA_SIGNED, bootOf, publicBoot, type ProviderBoot } from './provider-code.fixture.js'
+import { PHALA_APPS_PINNED, PHALA_APPS_UNPINNED, PHALA_APP_ESCAPED, PHALA_APP_NO_INIT, PHALA_SIGNED, bootOf, publicBoot, type ProviderBoot } from './provider-code.fixture.js'
 
 vi.mock('./image-provenance.js', async (original) => (await import('./provider-code.fixture.js')).forTestDeployments(await original()))
 
@@ -52,6 +52,11 @@ describe('a signed release (Phala)', () => {
     expect(await run(signed, { ...boot, code: { record: otherRecord } })).toHaveProperty('error')
   })
 
+  it('refuses a signed deployment file that does not pin every image by digest', async () => {
+    for (const app of PHALA_APPS_UNPINNED) expect(await run(signed, { ...bootOf(app), code: boot.code }), app).toEqual(fails(/does not pin every image/))
+    for (const app of PHALA_APPS_PINNED) expect(await run(signed, { ...bootOf(app), code: boot.code }), app).toHaveProperty('runs')
+  })
+
   it('accepts an empty init_script when no init script ran, and refuses one that did', async () => {
     expect(JSON.parse(PHALA_APP_NO_INIT)).toHaveProperty('init_script', '')
     expect(await run(signed, { ...bootOf(PHALA_APP_NO_INIT, []), code: boot.code })).toHaveProperty('runs')
@@ -96,11 +101,11 @@ describe('withProviderCode (seller)', () => {
     expect(await withProviderCode(evidenceFor(), reportOf(boot), log, { fetchImpl: github(otherRecord), now: 0 })).toEqual(pending)
     expect(log).toHaveBeenCalledTimes(1)
     const later = github({ not: 'a record' }, otherRecord, boot.code.record)
-    expect(await withProviderCode(evidenceFor(), reportOf(boot), log, { fetchImpl: later, now: 60_000 })).toEqual(pending)
+    expect(await withProviderCode(evidenceFor(), reportOf(boot), log, { fetchImpl: later, now: 9_999 })).toEqual(pending)
     expect(later).not.toHaveBeenCalled()
     // The second one is another replica of the same release.
     for (const next of [boot, publicBoot()]) {
-      const out = decodeTeeTdxEvidence(await withProviderCode(evidenceFor(), reportOf(next), log, { fetchImpl: later, now: 11 * 60_000 }))
+      const out = decodeTeeTdxEvidence(await withProviderCode(evidenceFor(), reportOf(next), log, { fetchImpl: later, now: 10_000 }))
       expect(out).toMatchObject({ code: { record: boot.code.record }, origin, binding: { scheme: 'antseed-rd-v1' } })
       expect(await checkProviderCode(signed, out, next.rtmr3)).toHaveProperty('runs')
     }

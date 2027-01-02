@@ -5,7 +5,7 @@ import { parseVerifierCapabilities } from '@antseed/node/verifier-capabilities'
 import { selectVerifier, verifierSupportFingerprint, type VerifierPolicy, type VerifyOutcome } from '../plugins/verifier.js'
 
 type Peer = { peerId: string; capabilities?: string[] }
-type Entry = { outcome?: Omit<VerifyOutcome, 'ok'>; checkedAt: number; seq: number; failures?: number; expiresAt?: number; rejection?: Entry; rechecked?: boolean; pendings?: number }
+type Entry = { outcome?: Omit<VerifyOutcome, 'ok'>; checkedAt: number; seq: number; failures?: number; expiresAt?: number; standing?: Entry; rechecked?: boolean; pendings?: number }
 
 /**
  * What is known of a seller: its last settled TEE verdict under any buyer identity. Verdicts are
@@ -22,9 +22,9 @@ interface SellerRecord {
   passSeq: number
 }
 
-/** The entry's last definitive verdict: its own, or the rejection a transient result could not replace. */
+/** The entry's last definitive verdict: its own, or the one a transient result could not replace. */
 function settledEntry(entry: Entry | undefined): Entry | undefined {
-  return entry?.outcome?.transient ? entry.rejection : entry
+  return entry?.outcome?.transient ? entry.standing : entry
 }
 
 export interface TeeSnapshotOptions {
@@ -143,9 +143,11 @@ export class TeeVerification {
     const shown = this.records.get(peer.peerId)?.verdict
     const badgeDue = requireSellerNode && !rejection && (!shown || this.recheckAt(shown, maxAgeMs) <= this.now())
     const reusable = (!overtaken || rejection?.rechecked === true) && !badgeDue
-    // A request reuses a pass for its full time: the proof it lacks is not one this buyer requires.
-    const reuseUntil = entry && (rejection ? this.recheckAt(entry, maxAgeMs) : this.cacheExpiry(entry, maxAgeMs))
-    if (!pending && !force && reusable && entry?.outcome && !entry.outcome.transient && reuseUntil! > this.now()) return allow(entry.outcome)
+    // A request reuses a pass for its full time, also while an early badge check runs or after one that could
+    // not finish: the proof that check is for is not one this buyer requires.
+    const joins = pending && (requireSellerNode || previous?.meta?.early !== true)
+    if (!force && !joins && reusable && settled?.outcome && (!rejection || settled === entry)
+      && (rejection ? this.recheckAt(settled, maxAgeMs) : this.cacheExpiry(settled, maxAgeMs)) > this.now()) return allow(settled.outcome)
     if (!pending && this.activeChecks >= 8) {
       return { ok: !policy.require, verified: false, transient: true, code: 'busy', reason: 'Verification busy; retry shortly' }
     }
@@ -156,15 +158,19 @@ export class TeeVerification {
         this.drop(String(oldest.queryKey[0]), settledEntry(oldest.state.data as Entry | undefined))
       }
     }
+    // A badge that is still in date is checked early, only because a proof was pending.
+    const early = requireSellerNode && !rejection && shown?.pendings !== undefined && settled !== undefined && this.cacheExpiry(settled, maxAgeMs) > this.now()
+    // What a check without a verdict leaves in place.
+    const standing = early ? settled : rejection
     const checkedAt = pending ? Number(previous!.meta?.checkedAt) : this.now()
     const seq = ++this.checksStarted
     const options = {
-      queryKey, staleTime: 0, meta: { checkedAt, forced: force },
+      queryKey, staleTime: 0, meta: { checkedAt, forced: force, early },
       queryFn: async (): Promise<Entry> => {
         this.activeChecks += 1
         try {
           const { ok: _allowed, ...outcome } = await Promise.resolve().then(run)
-          if (outcome.transient) return { checkedAt, seq, outcome, failures: entry?.failures, rejection, pendings: entry?.pendings }
+          if (outcome.transient) return { checkedAt, seq, outcome, failures: entry?.failures, standing, pendings: entry?.pendings }
           const rechecked = rejection !== undefined && overtaken
           const pendings = outcome.codeProofPending ? (entry?.pendings ?? 0) + 1 : undefined
           if (chosen !== TEE_VERIFIER_ID || outcome.verified === true) return { checkedAt, seq, outcome, rechecked, pendings }
@@ -174,7 +180,7 @@ export class TeeVerification {
           const delay = Math.round(Math.min(TEE_MAX_AGE_MS * 2 ** (failures - 1) * jitter, TEE_FAILURE_MAX_RETRY_DELAY_MS))
           return { checkedAt, seq, outcome, failures, expiresAt: checkedAt + delay, rechecked }
         } catch (error: unknown) {
-          return { checkedAt, seq, failures: entry?.failures, rejection, pendings: entry?.pendings, outcome: {
+          return { checkedAt, seq, failures: entry?.failures, standing, pendings: entry?.pendings, outcome: {
             verified: false, transient: true, reason: error instanceof Error ? error.message : 'Verification unavailable',
           } }
         } finally {
@@ -188,9 +194,8 @@ export class TeeVerification {
       const result = await resultPromise
       if (!this.closed && cache.find<Entry>({ queryKey, exact: true }) === query && result.outcome) {
         if (chosen === TEE_VERIFIER_ID && !result.outcome.transient) this.settle(peer.peerId, fingerprint, result)
-        // A pass that a check without a verdict replaced; a rejection outlives such a check, and so does
-        // a badge that is still in date and was only checked early.
-        else if (!rejection && !(requireSellerNode && settled && this.cacheExpiry(settled, maxAgeMs) > this.now())) this.drop(peer.peerId, settled)
+        // A pass that a check without a verdict replaced. The check decides, as this caller may only have joined it.
+        else if (!result.standing) this.drop(peer.peerId, settled)
         return allow(result.outcome)
       }
     } catch {

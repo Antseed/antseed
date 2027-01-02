@@ -189,6 +189,58 @@ test('an early badge check that cannot finish leaves the badge, and the next one
   assert.equal(service.teeProvenScope(peer), null);
 });
 
+test('a request uses its pass while an early badge check runs, and after one that could not finish', async () => {
+  let now = 100;
+  const service = new TeeVerification(strict, () => now);
+  await service.verify(peer, strict, proofBuyer(() => false, false));
+  now += 15_000;
+  let finish!: (outcome: VerifyOutcome) => void;
+  const badge = service.verifyForDisplay(peer, () => new Promise<VerifyOutcome>((resolve) => { finish = resolve; }));
+  const request = () => service.verify(peer, strict, async () => assert.fail('the pass is still in date'));
+  assert.equal((await request()).ok, true);
+  finish({ ok: false, verified: false, transient: true });
+  await badge;
+  assert.equal((await request()).ok, true);
+  // Its own five minutes still end, and a request's check that can't finish fails it.
+  now = 100 + TEE_MAX_AGE_MS;
+  const late = await service.verify(peer, strict, async () => ({ ok: false, verified: false, transient: true }));
+  assert.equal(late.ok, false);
+});
+
+test('a badge outlives an early check that could not finish, also when a request joined it', async () => {
+  let now = 100;
+  const service = new TeeVerification(strict, () => now);
+  await service.verify(peer, strict, proofBuyer(() => false, false));
+  now += TEE_MAX_AGE_MS;
+  let finish!: (outcome: VerifyOutcome) => void;
+  const badge = service.verifyForDisplay(peer, () => new Promise<VerifyOutcome>((resolve) => { finish = resolve; }));
+  const request = service.verify(peer, strict, async () => assert.fail('a second check'));
+  await Promise.resolve();
+  finish({ ok: false, verified: false, transient: true });
+  await badge;
+  assert.equal((await request).ok, false, 'its own pass is too old');
+  assert.equal(service.teeProvenScope(peer), 'seller-node');
+});
+
+test('a badge check joins a request\'s check that is already running', async () => {
+  let now = 100;
+  const service = new TeeVerification(strict, () => now);
+  await service.verifyForDisplay(peer, async () => pass);
+  now += TEE_MAX_AGE_MS;
+  const request = service.verify(peer, strict, failAttestation);
+  assert.equal((await service.verifyForDisplay(peer, async () => assert.fail('a second check'))).ok, false);
+  assert.equal((await request).ok, false);
+});
+
+test('an early badge check that fails ends the pass for requests too', async () => {
+  let now = 100;
+  const service = new TeeVerification(strict, () => now);
+  await service.verify(peer, strict, proofBuyer(() => false, false));
+  now += 15_000;
+  await service.verifyForDisplay(peer, failAttestation);
+  assert.equal((await service.verify(peer, strict, async () => assert.fail('the rejection is new'))).ok, false);
+});
+
 test('a seller whose proof never comes is asked less and less often, and at least every hour', async () => {
   let now = 100;
   let runs = 0;

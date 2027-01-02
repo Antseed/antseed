@@ -84,6 +84,22 @@ describe('lookupCache', () => {
     expect(lookups).toBe(2)
   })
 
+  it('waits longer after each failure, up to ten minutes', async () => {
+    const remember = lookupCache<string>(2, 10_000)
+    let lookups = 0
+    const lookup = async () => { lookups++; throw new Error('down') }
+    let now = 0
+    await expect(remember('a', lookup, now)).rejects.toThrow('down')
+    for (const seconds of [10, 20, 40, 80, 160, 320, 600, 600]) {
+      const before = lookups
+      await expect(remember('a', lookup, now + seconds * 1_000 - 1)).rejects.toThrow('down')
+      expect(lookups).toBe(before)
+      now += seconds * 1_000
+      await expect(remember('a', lookup, now)).rejects.toThrow('down')
+      expect(lookups).toBe(before + 1)
+    }
+  })
+
   it('drops the least recently used key, and does not touch the seller image records', async () => {
     const digest = `sha256:${'7'.repeat(64)}`
     let calls = 0

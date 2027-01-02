@@ -70,6 +70,19 @@ function readInitScripts(appCompose: string): string[] {
   return scripts
 }
 
+/**
+ * Whether the deployment file names each image by its digest, and builds none. Under a tag the registry
+ * could serve other code for the same file. The file is YAML, which is only searched here: the provider
+ * signed it, so this is for its mistakes. An `image` that is not plainly pinned, a `build` and an
+ * `include` of another file are refused.
+ */
+function pinsImages(appCompose: string): boolean {
+  const app: unknown = JSON.parse(appCompose)
+  const compose = isObj(app) && typeof app['docker_compose_file'] === 'string' ? app['docker_compose_file'].replace(/^\s*#.*$/gm, '') : ''
+  const images = [...compose.matchAll(/(?<![\w-])["']?(?:image|build|include)["']?\s*:(.*)/g)].map((match) => match[1]!.trim())
+  return images.length > 0 && images.every((image) => /^(["']?)[^\s"'$]+@sha256:[0-9a-f]{64}\1(?:\s+#.*)?$/.test(image))
+}
+
 /** Check that a GitHub record is signed as the rule says and names `digest`. Returns what was signed. Throws otherwise. */
 export async function verifyRecord(rule: ProviderCodeRule, record: unknown, digest: string): Promise<{ runs: string }> {
   const { statement, signer, signedAt } = await verifySignedRecord(record, { signer: rule.signer, issuer: GITHUB_ACTIONS_ISSUER, predicateType: rule.predicateType })
@@ -90,6 +103,7 @@ export async function checkProviderCode(rule: ProviderCodeRule, evidence: Provid
     if ('error' in app) return app
     if (sha256(appCompose) !== app.composeHash) return { error: 'the deployment file is not the one the provider booted' }
     if (readInitScripts(appCompose).map(sha256).join() !== app.initScriptHashes.join()) return { error: 'the provider ran init scripts that are not in its deployment file' }
+    if (!pinsImages(appCompose)) return { error: 'its deployment file does not pin every image by digest' }
     if (rule.kind !== 'signed-release') return { error: 'unknown code rule' }
     return await verifyRecord(rule, code['record'], app.composeHash)
   } catch (err) {
@@ -100,8 +114,11 @@ export async function checkProviderCode(rule: ProviderCodeRule, evidence: Provid
 /** What the seller knows about the provider's boot besides the quote. */
 export type ProviderReport = Pick<ProviderEvidence, 'eventLog' | 'appCompose'>
 
-/** Apart from the seller's own image record, so that a provider's releases can't push that one out. */
-const rememberRecord = lookupCache<unknown>(64)
+/**
+ * Apart from the seller's own image record, so that a provider's releases can't push that one out. A failed
+ * lookup is tried again after 10 seconds at first: no round waits for it.
+ */
+const rememberRecord = lookupCache<unknown>(64, 10_000)
 
 /** The record GitHub holds for a deployment file that passes the rule. It can hold others too, for example from another workflow. */
 async function signedRecord(rule: ProviderCodeRule, digest: string, fetchImpl: typeof fetch): Promise<unknown> {
