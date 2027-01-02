@@ -228,8 +228,8 @@ export type PerRequestResponseStats = {
 
 /**
  * `claim` for an answer with refused images, without them: the accepted images at their exact price, and the tokens the
- * claim reports, each kind up to what the buyer counted. An older seller's fresh input is what the buyer counts as all
- * of it (`olderSellerCostUsdc`).
+ * claim reports, each kind up to what the buyer counted. An older seller counts more input than the buyer, which knows
+ * only what that costs: its tokens count up to that cost (`olderSellerCostUsdc`).
  */
 function withoutRefusedImages(claim: NeedAuthPayload, record: DeliveredResponse, pricing: ServicePricing | null): { claim: NeedAuthPayload; cost: bigint } {
   const least = (a: bigint, b: bigint): bigint => (a < b ? a : b);
@@ -240,11 +240,13 @@ function withoutRefusedImages(claim: NeedAuthPayload, record: DeliveredResponse,
     outputTokens: BigInt(claim.outputTokens ?? '0'),
     ...(claim.freshInputTokens != null ? { freshInputTokens: BigInt(claim.freshInputTokens) } : {}),
   };
-  const fresh = least(freshInputTokensOf(claimed), record.olderSellerCostUsdc !== undefined ? seen.inputTokens : freshInputTokensOf(seen));
-  const cached = least(claimed.cachedInputTokens, seen.cachedInputTokens);
+  const older = record.olderSellerCostUsdc;
+  const fresh = older === undefined ? least(freshInputTokensOf(claimed), freshInputTokensOf(seen)) : freshInputTokensOf(claimed);
+  const cached = older === undefined ? least(claimed.cachedInputTokens, seen.cachedInputTokens) : claimed.cachedInputTokens;
   const output = least(claimed.outputTokens, seen.outputTokens);
   const tokens = { inputTokens: fresh + cached, freshInputTokens: fresh, cachedInputTokens: cached, outputTokens: output };
-  const tokenCost = pricing ? computeUsageCostUsdc(tokens, pricing) : 0n;
+  const priced = pricing ? computeUsageCostUsdc(tokens, pricing) : 0n;
+  const tokenCost = older === undefined ? priced : least(priced, older);
   const cost = least(BigInt(claim.lastRequestCost ?? '0'), (record.imageCostUsdc ?? 0n) + tokenCost);
   return { cost, claim: {
     ...claim,
@@ -1747,10 +1749,11 @@ export class BuyerPaymentManager {
     });
 
     const paysMore = !onlyCarriesCredit && cumulativeAmount > this.getHighestSignedAmount(channel);
-    if (paysMore && !channel.refusedImages && this._channelStore.getChannel(channel.sessionId)?.refusedImages) return 'disputed';
+    if (paysMore && !channel.refusedImages && this._channelStore.getChannel(channel.sessionId)?.refusedImages) return this._isLive(channel) ? 'disputed' : 'retired';
     // After refused images only what is owed is signed, answers not counted yet included. A restart forgets those, so
-    // the amount that pays them is stored as verified.
-    const verifiedCost = paysMore && channel.refusedImages ? cumulativeAmount : workerCredit?.verifiedCost;
+    // the amount that pays them is stored as verified, or what is counted when the reserve is too low to sign all of it.
+    const counted = workerCredit?.verifiedCost ?? this._verifiedCost.get(channel.peerId) ?? 0n;
+    const verifiedCost = paysMore && channel.refusedImages && cumulativeAmount > counted ? cumulativeAmount : counted;
     const outcome = await this._commitLive({
       ...channel,
       authMax: cumulativeAmount.toString(),

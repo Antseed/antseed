@@ -2864,10 +2864,10 @@ describe('BuyerPaymentManager', () => {
         expect(signed()).toBe(IMAGE + CHAT);
       });
 
-      const restart = (): void => {
+      const restart = (overrides: Partial<BuyerPaymentConfig> = {}): void => {
         store.close();
         store = new ChannelStore(tempDir);
-        manager = new BuyerPaymentManager(identity, makeConfig(tempDir), store);
+        manager = new BuyerPaymentManager(identity, makeConfig(tempDir, overrides), store);
       };
 
       it.each([['all', 0n], ['some', 1n]])('signs only what it owes after a restart when %s were refused', async (_name, right) => {
@@ -3002,13 +3002,35 @@ describe('BuyerPaymentManager', () => {
         expect([signed(), manager.getVerifiedCost(sellerPeerId)]).toEqual([0n, 0n]);
       });
 
-      it.each<[string, () => unknown]>([
-        ['a restart', () => restart()],
+      const interruptions: Array<[string, (overrides?: Partial<BuyerPaymentConfig>) => unknown]> = [
+        ['a restart', restart],
         ['the channel that was to replace it is dropped', async () => {
           await manager.authorizeSpending(sellerPeerId, mux, 10_000n, pricing);
           manager.retireSession(sellerPeerId, 'ghost');
         }],
-      ])('still pays the next answer after %s, when it signed for the one before without its claim', async (_name, interrupt) => {
+      ];
+
+      it.each(interruptions)('still pays all it counted after %s, when it had no deposit left to sign it', async (_name, interrupt) => {
+        const limits = { maxPerRequestUsdc: 1_000_000n, maxReserveAmountUsdc: 100_000n };
+        manager = new BuyerPaymentManager(identity, makeConfig(tempDir, limits), store);
+        const channelId = await receive(0n, [0, 0, 0]);
+        const balance = vi.spyOn(BuyerPaymentManager.prototype, 'getBalance').mockResolvedValue({ available: 0n, reserved: 100_000n });
+        for (const [requestId, total] of [['chat-1', 60_000n], ['chat-2', 120_000n]] as const) {
+          manager.recordDeliveredResponse(sellerPeerId, requestId, { costUsdc: 60_000n, usage: { inputTokens: 0n, cachedInputTokens: 0n, outputTokens: 4_000n } });
+          await ask(channelId, total, { requestId, lastRequestCost: '60000', inputTokens: '0', outputTokens: '4000' });
+        }
+        expect([signed(), manager.getVerifiedCost(sellerPeerId)]).toEqual([100_000n, 120_000n]);
+        await interrupt(limits);
+        // The buyer deposits, and its top-up lands.
+        balance.mockResolvedValue({ available: 1_000_000n, reserved: 100_000n });
+        await manager.topUpReserve(sellerPeerId, mux);
+        await manager.reconcileReserveAmount(sellerPeerId, 200_000n);
+        await ask(channelId, 120_000n + IMAGE, { requestId: undefined });
+        balance.mockRestore();
+        expect([signed(), manager.getVerifiedCost(sellerPeerId)]).toEqual([120_000n, 120_000n]);
+      });
+
+      it.each(interruptions)('still pays the next answer after %s, when it signed for the one before without its claim', async (_name, interrupt) => {
         // Also when that one costs a single base unit.
         for (const before of [CHAT, 1n]) {
           const channelId = await receive(0n, [0, 0, 0]);
@@ -3075,21 +3097,36 @@ describe('BuyerPaymentManager', () => {
           await prompt;
           expect([signed(), store.getChannel(channelId)!.authMax, mux.sentSpendingAuths]).toEqual([70_000n, '70000', []]);
         });
+
+        it('signs nothing on a channel that replaced it meanwhile', async () => {
+          await manager.authorizeSpending(sellerPeerId, mux, 10_000n, pricing);
+          const sign = manager.signer.signTypedData.bind(manager.signer);
+          let replacement = '';
+          vi.spyOn(manager.signer, 'signTypedData').mockImplementationOnce(async (...args) => {
+            refuse();
+            manager.retireSession(sellerPeerId, CHANNEL_STATUS.GHOST);
+            replacement = await manager.authorizeSpending(sellerPeerId, mux, 10_000n, pricing);
+            mux.sentSpendingAuths.length = 0;
+            return sign(...args);
+          });
+          const catchUp = await manager.extendCurrentSpendingAuth(sellerPeerId, 10_000n, mux, IMAGE, 'next').catch((err: unknown) => err);
+          expect([signed(), store.getChannel(replacement)!.authMax, mux.sentSpendingAuths]).toEqual([0n, '0', []]);
+          expect(catchUp).toBeInstanceOf(Error);
+        });
       });
 
-      it('pays the tokens as an older seller reads them when some were refused and only tokens have a price, and the next answer', async () => {
+      it.each([[50, 3_315n], [5_000, 4_800n]])('pays the tokens as an older seller reads them, with %d cached, when some were refused and only tokens have a price, and the next answer', async (cached, billed) => {
         const channelId = await manager.authorizeSpending(sellerPeerId, mux, 10_000n, pricing);
         await manager.handleAuthAck(sellerPeerId, { channelId });
         const size = '1536x1024';
-        // That seller adds the cached tokens to the input; the buyer reads them as part of it.
-        const usage = { input_tokens: 100, output_tokens: 200, prompt_tokens_details: { cached_tokens: 50 } };
+        // That seller adds the cached tokens to the 100 of the input; the buyer reads them as part of it.
+        const usage = { input_tokens: 100, output_tokens: 200, prompt_tokens_details: { cached_tokens: cached } };
         const images = [pngOfSize(1536, 1024), pngOfSize(1280, 720)];
         const answer = { requestId: 'sized', statusCode: 200, headers: {}, body: new TextEncoder().encode(JSON.stringify({ data: images.map((b64_json) => ({ b64_json })), usage })) };
         new BuyerPaymentNegotiator({} as never, manager, null, null, null, {} as never, { emit: () => true })
           .estimateCostFromResponse({ peerId: sellerPeerId } as never, answer, 'image', 'sized', new TextEncoder().encode('{}'), 60_000, pricing, checkSizedImageAnswer(size, answer));
-        // 100 fresh, 50 cached and 200 output tokens.
-        const billed = 3_315n;
-        await ask(channelId, billed, { lastRequestCost: billed.toString(), inputTokens: '150', cachedInputTokens: '50', outputTokens: '200' });
+        // More than that seller's reading costs is not paid.
+        await ask(channelId, billed + 1_500n, { lastRequestCost: (billed + 1_500n).toString(), inputTokens: String(600 + cached), cachedInputTokens: String(cached), outputTokens: '200' });
         expect([signed(), manager.getVerifiedCost(sellerPeerId)]).toEqual([billed, billed]);
         manager.recordDeliveredResponse(sellerPeerId, 'chat', { costUsdc: CHAT, usage: { inputTokens: 0n, cachedInputTokens: 0n, outputTokens: 1_000n } });
         await ask(channelId, billed + CHAT, chat);
