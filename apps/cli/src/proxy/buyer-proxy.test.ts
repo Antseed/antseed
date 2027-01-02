@@ -43,6 +43,7 @@ import { parseRetailPrices } from '@antseed/node/retail-prices'
 import { WorkerStreamEndHold } from '@antseed/node/worker-e2e/testing'
 
 import { BuyerTelemetry } from '../telemetry/buyer.js'
+import { encodeFreeTierCapabilities } from '@antseed/node/free-tier-program'
 import type { PostHogEvent } from '@antseed/telemetry'
 import { DEFAULT_BUYER_PEER_REFRESH_INTERVAL_MS } from '../config/defaults.js'
 import { TeeVerification } from './tee-verification.js'
@@ -11327,6 +11328,9 @@ test('a stream stays with its seller once anything but a known opening frame cam
       [`an Anthropic opening with ${name}`, [messageStart(message), OVERLOADED], { path: '/v1/messages', protocol: 'anthropic-messages' }]),
     ['a clean end', [OPENING_FRAME]],
     ['a pinned seller', [OPENING_FRAME, RELAY_ERROR], { headers: { 'x-antseed-pin-peer': 'a'.repeat(40) } }],
+    // It is for one seller's channel: another seller must never get it.
+    ['a payment the client signed itself', [OPENING_FRAME, RELAY_ERROR], { headers: { 'x-antseed-spending-auth': 'c2lnbmVk' } }],
+    ['a payment the client signed itself, its header in capitals', [OPENING_FRAME, RELAY_ERROR], { headers: { 'X-Antseed-Spending-Auth': 'c2lnbmVk' } }],
   ]
   for (const [name, chunks, options] of cases) await t.test(name, async () => {
     const { res, sent, cheap } = await askTwoSellers(chunks, options)
@@ -11335,6 +11339,159 @@ test('a stream stays with its seller once anything but a known opening frame cam
     assert.equal(res.body, (options?.startBody ?? '') + chunks.join(''))
   })
 })
+
+const NO_PRICE = { inputUsdPerMillion: 0, outputUsdPerMillion: 0 }
+
+test('after a recommended seller refuses for lack of deposits, only free recommendations are asked', async (t) => {
+  const [a, b, c] = ['a', 'b', 'c'].map((seed) => seed.repeat(40)) as [string, string, string]
+  const paid = { serviceId: 'model-a', peerId: a }
+  const otherPaid = { serviceId: 'model-b', peerId: b }
+  const free = { serviceId: 'model-b', peerId: c }
+  const unavailable = jsonResponse('r', 503, { error: { message: 'upstream unavailable' } })
+  const raw402 = jsonResponse('r', 402, { error: 'payment_required' })
+  for (const [name, later, asked, expected, options] of [
+    ['a free seller', [free], [a, c], { status: 200, rank: '2' }, {}],
+    ['a free allowance', [free], [a, c], { status: 200, rank: '2' }, { allowance: true }],
+    ['a paid one before the free one is skipped', [otherPaid, free], [a, c], { status: 200, rank: '3' }, {}],
+    ['a model-only one with a free seller', [{ serviceId: 'model-b' }], [a, c], { status: 200, rank: '2' }, {}],
+    ['no free one is left', [otherPaid], [a], { status: 402, rank: '1' }, {}],
+    ['the free one fails too', [free], [a, c], { status: 402, rank: '1' }, { freeAnswer: unavailable }],
+    ['a model-only free one fails too', [{ serviceId: 'model-b' }], [a, c], { status: 402, rank: '1' }, { freeAnswer: unavailable }],
+    // A client that pays for itself gets the seller's own 402.
+    ['the seller itself asked for payment', [free], [a], { status: 402, rank: '1' }, { refusal: raw402 }],
+  ] as Array<[string, RouteRecommendation[], string[], { status: number; rank: string }, { allowance?: boolean; freeAnswer?: SerializedHttpResponse; refusal?: SerializedHttpResponse }]>) await t.test(name, async () => {
+    const { proxy, peers, calls } = makeRankedRoutingFixture([], [paid, ...later])
+    if (options.allowance) peers[2]!.capabilities = encodeFreeTierCapabilities({ base: { maxRequestsPerAddress: 10, maxRequestsPerIp: null, windowMs: 86_400_000 }, stakeTiers: [] }, 'model-b')
+    else peers[2]!.providerPricing!['openai']!.services!['model-b'] = NO_PRICE
+    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+      calls.requests.push({ peer, request })
+      const reply = peer.peerId === c ? options.freeAnswer ?? jsonResponse('r', 200, answer()) : options.refusal ?? NO_DEPOSITS
+      return { ...reply, headers: { ...reply.headers }, requestId: request.requestId }
+    }
+    const res = await invokeProxy(proxy, makeProxyRequest({ body: { model: 'antseed', messages: [{ role: 'user', content: 'Hello' }] } }))
+    assert.deepEqual(calls.requests.map(({ peer }) => peer.peerId), asked)
+    assert.deepEqual({ status: res.statusCode, rank: res.headers['x-antseed-router-rank'] }, expected)
+    if (expected.status === 402) {
+      assert.match(res.body, /payment_required/)
+      assert.equal(res.headers['x-antseed-route-selection'], undefined)
+    }
+  })
+})
+
+test('without deposits, a recommended seller that stopped being free is not asked, and the next free one is', async (t) => {
+  const [a, b, c] = ['a', 'b', 'c'].map((seed) => seed.repeat(40)) as [string, string, string]
+  for (const [name, second, last] of [
+    ['a model-only recommendation', { serviceId: 'model-b' }, { serviceId: 'gpt-4o', peerId: c }],
+    ['an exact recommendation', { serviceId: 'model-b', peerId: a }, { serviceId: 'gpt-4o', peerId: c }],
+    ['no free one is left', { serviceId: 'model-b' }, null],
+  ] as Array<[string, RouteRecommendation, RouteRecommendation | null]>) await t.test(name, async () => {
+    const { proxy, peers, calls } = makeRankedRoutingFixture([], [{ serviceId: 'model-a' }, second, ...(last ? [last] : [])])
+    const pricesOf = (peer: PeerInfo) => peer.providerPricing!['openai']!.services!
+    pricesOf(peers[1]!)['model-a'] = NO_PRICE
+    pricesOf(peers[0]!)['model-b'] = NO_PRICE
+    pricesOf(peers[2]!)['gpt-4o'] = NO_PRICE
+    ;(peers[2]!.providerServiceApiProtocols as any).openai.services['gpt-4o'] = ['openai-chat-completions']
+    const plan = (proxy as any)._planModelRoutes.bind(proxy)
+    ;(proxy as any)._planModelRoutes = (input: unknown) => {
+      const planned = plan(input)
+      planned.candidates.sort((x: { peerId: string }, y: { peerId: string }) => x.peerId.localeCompare(y.peerId))
+      return planned
+    }
+    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+      calls.requests.push({ peer, request })
+      if (peer.peerId === a) return { ...NO_DEPOSITS, requestId: request.requestId }
+      if (peer.peerId === c) return jsonResponse(request.requestId, 200, answer())
+      // The free seller of the first model fails; by then the free seller of the second one has a price.
+      pricesOf(peers[0]!)['model-b'] = { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }
+      return jsonResponse(request.requestId, 503, { error: { message: 'upstream unavailable' } })
+    }
+    const res = await invokeProxy(proxy, makeProxyRequest({ body: { model: 'antseed', messages: [{ role: 'user', content: 'Hello' }] } }))
+    assert.deepEqual(routedAttempts(calls.requests), [[a, 'model-a'], [b, 'model-a'], ...(last ? [[c, 'gpt-4o']] : [])])
+    // With none left, the client gets what the last seller asked said.
+    assert.deepEqual([res.statusCode, res.headers['x-antseed-router-rank']], last ? [200, '3'] : [503, '1'])
+  })
+})
+
+test('a stream that failed before any content reaches the client when no other seller can be asked', async (t) => {
+  const [a, b] = ['a', 'b'].map((seed) => seed.repeat(40)) as [string, string]
+  for (const [name, recommendations, path] of [
+    ['the other seller of the model', null, undefined],
+    ['the same, translated', null, '/v1/responses'],
+    ['a recommended seller', [{ serviceId: 'model-a', peerId: a }, { serviceId: 'model-b', peerId: b }], undefined],
+    ['the sellers of a recommended model', [{ serviceId: 'model-a', peerId: a }, { serviceId: 'model-b' }], undefined],
+  ] as Array<[string, RouteRecommendation[] | null, string | undefined]>) await t.test(name, async () => {
+    const { cheap, pricier } = makeModelSellers()
+    const proxy = recommendations
+      ? makeRankedRoutingFixture([], recommendations).proxy
+      : makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), undefined, priceAndTrustPreferences)
+    ;(proxy as any)._verifier = { require: true, prefer: ['antseed-verifier'] }
+    const checked: string[] = []
+    ;(proxy as any)._verifyPeer = async (peer: PeerInfo) => {
+      checked.push(peer.peerId)
+      return { ok: checked.length === 1, verified: checked.length === 1 }
+    }
+    const asked: string[] = []
+    ;(proxy as any)._node.sendRequestStream = async (peer: PeerInfo, request: SerializedHttpRequest, callbacks: RequestStreamCallbacks) => {
+      asked.push(peer.peerId)
+      return streamingSellerStub([OPENING_FRAME, RELAY_ERROR])(peer, request, callbacks)
+    }
+    const failures: string[] = []
+    const record = (proxy as any)._recordSellerFailure.bind(proxy)
+    ;(proxy as any)._recordSellerFailure = (peerId: string, ...rest: unknown[]) => { failures.push(peerId); record(peerId, ...rest) }
+    const body = { model: recommendations ? 'antseed' : 'gpt-5', messages: [{ role: 'user', content: 'Hello' }], input: 'hi', stream: true }
+    const res = await invokeProxy(proxy, makeProxyRequest({ path, body }))
+    assert.ok(checked.length > 1, 'another seller was looked at')
+    assert.equal(asked.length, 1)
+    assert.deepEqual([res.statusCode, res.writableEnded, res.headers['x-antseed-router-rank']], [200, true, recommendations ? '1' : undefined])
+    if (path) assert.match(res.body, /response\.failed|"type":"error"/)
+    else assert.equal(res.body, OPENING_FRAME + RELAY_ERROR)
+    assert.deepEqual(failures, [asked[0]])
+    if (!recommendations) assert.match(String(res.headers['x-antseed-route-selection']), /./)
+  })
+})
+
+for (const replayed of [false, true]) {
+  test(`a held stream's time to first token ${replayed ? 'is a failed answer\'s when it is sent after all' : 'includes the hold for the client, and not for the seller'}`, async () => {
+    const { events, telemetry } = makeTelemetry()
+    const { cheap, pricier } = makeModelSellers()
+    const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), undefined, priceAndTrustPreferences, undefined, { telemetry })
+    const holdMs = 200
+    let checks = 0
+    if (replayed) {
+      ;(proxy as any)._verifier = { require: true, prefer: ['antseed-verifier'] }
+      ;(proxy as any)._verifyPeer = async () => { checks += 1; return { ok: checks === 1, verified: checks === 1 } }
+    }
+    ;(proxy as any)._node.sendRequestStream = async (_peer: PeerInfo, { requestId }: SerializedHttpRequest, callbacks: RequestStreamCallbacks) => {
+      const start = { requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: Buffer.from(OPENING_FRAME) }
+      callbacks.onResponseStart?.(start, { streaming: true })
+      await new Promise((resolve) => setTimeout(resolve, holdMs))
+      const data = Buffer.from(replayed ? RELAY_ERROR : textChatStream('late'))
+      callbacks.onResponseChunk?.({ requestId, data, done: true })
+      return { ...start, body: data }
+    }
+    const server = createServer((req, res) => { void (proxy as any)._handleRequest(req, res) })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    try {
+      const res = await fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}/v1/chat/completions`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ model: 'gpt-5', stream: true, messages: [{ role: 'user', content: 'hi' }] }),
+      })
+      assert.equal(res.status, 200)
+      assert.match(await res.text(), replayed ? /upstream failed/ : /late/)
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()))
+      await telemetry.close()
+    }
+    const finished = events.find((event) => event.event === 'buyer_request_finished')!.properties!
+    const attempt = events.find((event) => event.event === 'buyer_seller_attempt')!.properties!
+    assert.deepEqual([finished['outcome'], finished['failure_reason']], replayed ? ['failed', 'seller_dropped_mid_answer'] : ['success', 'none'])
+    // Timers may fire a little early.
+    const held = (finished['ttft_ms'] as number) - (finished['seller_ttft_ms'] as number)
+    assert.ok(held >= holdMs - 20, `the client waited ${held}ms longer than the seller took`)
+    if (!replayed) assert.equal(attempt['seller_ttft_ms'], finished['seller_ttft_ms'])
+  })
+}
 
 test('a held stream whose head cannot be written fails as its seller\'s', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] })

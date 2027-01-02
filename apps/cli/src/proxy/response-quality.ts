@@ -75,10 +75,25 @@ const SELLER_ERROR_IDS = new Set<unknown>([
 
 const isBlank = (value: unknown): boolean => value === undefined || value === null || value === ''
 
-/** Whether a usage object holds any count above zero, also one billing no longer reads: a seller on an older release may charge for it. */
-const hasCount = (value: unknown): boolean => typeof value === 'object' && value !== null
-  ? Object.values(value).some(hasCount)
-  : Number(value) > 0 // Billing reads a count sent as a string too.
+const MAX_USAGE_DEPTH = 32
+const MAX_USAGE_VALUES = 1_024
+
+/**
+ * Whether a usage object holds any count above zero, also one billing no longer reads: a seller on an older
+ * release may charge for it. One nested too deep or too large to read counts as holding one.
+ */
+function hasCount(usage: unknown): boolean {
+  let level = [usage]
+  for (let depth = 0, seen = 0; level.length > 0; depth += 1) {
+    seen += level.length
+    if (depth > MAX_USAGE_DEPTH || seen > MAX_USAGE_VALUES) return true
+    const nested = level.filter((value) => typeof value === 'object' && value !== null)
+    // Billing reads a count sent as a string too.
+    if (level.some((value) => (typeof value !== 'object' || value === null) && Number(value) > 0)) return true
+    level = nested.flatMap((value) => Object.values(value as object))
+  }
+  return false
+}
 
 /** An Anthropic `message_start` that only names the message: no content, no stop reason, and no usage. */
 function isBareMessageStart(event: Json): boolean {

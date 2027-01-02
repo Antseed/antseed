@@ -168,6 +168,8 @@ export class RequestTrace {
   private readonly attemptLog: AttemptRecord[] = []
   sellerTier: SellerTier = 'unknown'
   firstByteAtMs: number | null = null
+  /** When the seller sent it: earlier than `firstByteAtMs` when the buyer held the stream back first. */
+  private sellerFirstByteAtMs: number | null = null
   streamed = false
   interrupted: 'seller' | 'buyer' | 'cancelled' | null = null
   failureText = ''
@@ -299,7 +301,7 @@ export class RequestTrace {
     const current = this.attemptLog.at(-1)
     if (!current || current.result) return
     current.endedAtMs = atMs
-    current.firstByteAtMs = this.firstByteAtMs
+    current.firstByteAtMs = this.firstByteAtMs === null ? null : this.sellerFirstByteAtMs
     current.streamed = this.streamed
     current.result = result ?? { outcome: 'failed', failureReason: 'unknown', emptyAnswer: false }
   }
@@ -345,8 +347,11 @@ export class RequestTrace {
     return this.attemptLog.map((attempt) => ({ ...attempt }))
   }
 
-  noteFirstByte(atMs: number): void {
-    if (this.firstByteAtMs === null) this.firstByteAtMs = atMs
+  noteFirstByte(atMs: number, sellerAtMs = atMs): void {
+    if (this.firstByteAtMs === null) {
+      this.firstByteAtMs = atMs
+      this.sellerFirstByteAtMs = sellerAtMs
+    }
     this.streamed = true
   }
 
@@ -369,7 +374,7 @@ export class RequestTrace {
         return
       }
     }
-    if (statusCode < 400 && this.firstByteAtMs === null) this.firstByteAtMs = atMs
+    if (statusCode < 400 && this.firstByteAtMs === null) this.firstByteAtMs = this.sellerFirstByteAtMs = atMs
     // An error may go straight to the client, with nothing else reporting why.
     // Its text is only classified here; it never leaves the process.
     if (statusCode >= 400 && answer) {
@@ -432,7 +437,7 @@ export class RequestTrace {
     const { choice, reason } = this._sellerChoice(outcome)
     const usage = outcome === 'success' ? this.usage : null
     const ttftMs = this.firstByteAtMs === null ? null : Math.max(0, this.firstByteAtMs - this.startedAtMs)
-    const sellerTtftMs = this.firstByteAtMs === null ? null : Math.max(0, this.firstByteAtMs - this.attemptStartedAtMs)
+    const sellerTtftMs = this.firstByteAtMs === null || this.sellerFirstByteAtMs === null ? null : Math.max(0, this.sellerFirstByteAtMs - this.attemptStartedAtMs)
     const durationMs = Math.max(0, nowMs - this.startedAtMs)
     return {
       request_id: this.requestId,

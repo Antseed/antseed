@@ -502,6 +502,18 @@ test('what comes before the content is read only when asked for, and an Anthropi
   assert.deepEqual(states([start, overloaded]), ['content', 'content'])
 })
 
+test('opening usage nested too deep or too large to read counts as usage, and never throws', () => {
+  const stateOf = (usage: string) => {
+    const tracker = new SseStreamTracker(SSE_TYPE, { watchPreContent: true })
+    tracker.feed(Buffer.from(`event: message_start\ndata: {"type":"message_start","message":{"id":"m","type":"message","role":"assistant","content":[],"usage":${usage}}}\n\n`))
+    return tracker.preContent
+  }
+  const nested = (depth: number, count = 0) => `${'{"a":'.repeat(depth)}${count}${'}'.repeat(depth)}`
+  const wide = (fields: number) => JSON.stringify(Object.fromEntries(Array.from({ length: fields }, (_, index) => [`f${index}`, 0])))
+  assert.deepEqual([nested(3), wide(100)].map(stateOf), ['opening', 'opening'])
+  assert.deepEqual([nested(3, 1), nested(50), nested(10_000), wide(5_000)].map(stateOf), ['content', 'content', 'content', 'content'])
+})
+
 const chatLine = (delta: object, finish: string | null = null) => `data: ${JSON.stringify({ choices: [{ index: 0, delta, finish_reason: finish }] })}\n`
 
 test('a line-delimited stream, with no blank line between its JSON objects, is still judged on its text and finish reason', () => {
