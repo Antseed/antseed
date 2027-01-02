@@ -41,6 +41,9 @@ function main() {
     process.exit(0);
   }
 
+  // Electron downloads its app the first time it is asked for, not when it is installed.
+  require(path.dirname(electronPackageJson));
+
   const electronPackageDir = path.dirname(electronPackageJson);
   const distDir = path.join(electronPackageDir, 'dist');
   const brandedApp = path.join(distDir, `${APP_NAME}.app`);

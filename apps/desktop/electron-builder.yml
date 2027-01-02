@@ -7,7 +7,7 @@ productName: Antseed Desktop
 # kickstarting ShipIt only if Squirrel's state file is still there.
 executableName: Antseed Desktop
 copyright: Copyright © 2025-2026 Antseed
-electronVersion: 31.7.7
+electronVersion: 45.8.3
 npmRebuild: false
 
 directories:
@@ -53,6 +53,9 @@ files:
   # Vite/rollup native binaries leak into the packed tree via pnpm; nothing
   # bundles at runtime.
   - "!node_modules/@rollup/rollup-*/**"
+
+  # better-sqlite3 brings a build for every platform; pack the one this app runs.
+  - "!node_modules/better-sqlite3/prebuilds/!(${platform}-${arch}).node"
 
 extraMetadata:
   main: dist/main/main.js
@@ -131,6 +134,7 @@ extraResources:
     to: bundled-plugins/
     filter:
       - "**/*"
+      - "!better-sqlite3/prebuilds/!(${platform}-${arch}).node"
       # Sourcemaps/type declarations are never read by installed plugins.
       - "!**/*.map"
       - "!**/*.d.ts"

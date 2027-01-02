@@ -228,7 +228,7 @@ export function registerGatewayIpc(deps: GatewayIpcDeps): void {
   // The prompt holds the key, so it goes straight to the clipboard.
   ipcMain.handle('agent-skills:copy-prompt', async () => {
     try {
-      clipboard.writeText(agentSetupPrompt(await getGatewayEndpoint(AGENT_SKILLS_APP)));
+      await clipboard.writeText(agentSetupPrompt(await getGatewayEndpoint(AGENT_SKILLS_APP)));
       return { ok: true };
     } catch (err) {
       return errorResult(err);

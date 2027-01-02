@@ -139,48 +139,20 @@ if (!existsSync(path.join(consoleSourceDir, 'index.html'))) {
 cpSync(consoleSourceDir, consoleDestDir, { recursive: true });
 console.log(`[prepare-dist] Copied gateway console -> ${consoleDestDir}`);
 
-// --- 3. Install Electron-compatible native module prebuilds ---
-// The native modules (better-sqlite3, etc.) may have been compiled for the
-// system node version, which differs from Electron's bundled node.
-// prebuild-install fetches the correct prebuilt binary for Electron's ABI.
+// --- 3. Check the better-sqlite3 build the app ships ---
+// The app has its own better-sqlite3 (13), in apps/desktop/node_modules: its Node-API builds come
+// inside the npm package and load in any Electron. The CLI and @antseed/node, which also run on
+// Node 20, stay on 12 in the root node_modules. electron-builder.yml packs only the build below.
 
-const electronPkg = JSON.parse(
-  readFileSync(path.resolve(appDir, '..', '..', 'node_modules', 'electron', 'package.json'), 'utf8'),
-);
-const electronVersion = electronPkg.version;
-const betterSqlite3Dir = path.resolve(appDir, '..', '..', 'node_modules', 'better-sqlite3');
-
-// Honors ANTSEED_PACK_ARCH so release scripts can pack arm64 + x64 separately
-// without each DMG inheriting the build host's native binary.
+// Honors ANTSEED_PACK_ARCH, so scripts/before-pack.js can pack arm64 + x64 from one host.
 const targetArch = process.env.ANTSEED_PACK_ARCH || process.arch;
 if (!['x64', 'arm64'].includes(targetArch)) {
   throw new Error(`[prepare-dist] Unsupported ANTSEED_PACK_ARCH=${targetArch}`);
 }
-
-const prebuildInstallEntry = createRequire(
-  path.join(betterSqlite3Dir, 'package.json'),
-).resolve('prebuild-install/bin.js');
-console.log(`[prepare-dist] Installing better-sqlite3 prebuild for Electron ${electronVersion} (${targetArch})...`);
-execFileSync(process.execPath, [
-  prebuildInstallEntry,
-  '--runtime', 'electron',
-  '--target', electronVersion,
-  '--arch', targetArch,
-  '--verbose',
-], { cwd: betterSqlite3Dir, stdio: 'inherit' });
-
-if (process.platform === 'darwin') {
-  const nodeFile = path.join(betterSqlite3Dir, 'build', 'Release', 'better_sqlite3.node');
-  if (existsSync(nodeFile)) {
-    const desc = execFileSync('file', [nodeFile], { encoding: 'utf8' });
-    const expected = targetArch === 'arm64' ? 'arm64' : 'x86_64';
-    if (!desc.includes(expected)) {
-      throw new Error(
-        `[prepare-dist] better_sqlite3.node arch mismatch — expected ${expected}, got: ${desc.trim()}`,
-      );
-    }
-    console.log(`[prepare-dist] Verified better_sqlite3.node is ${expected}`);
-  }
+const betterSqlite3Dir = path.join(nmDir, 'better-sqlite3');
+const betterSqlite3Build = path.join(betterSqlite3Dir, 'prebuilds', `${process.platform}-${targetArch}.node`);
+if (!existsSync(betterSqlite3Build)) {
+  throw new Error(`[prepare-dist] better-sqlite3 has no build for ${process.platform}-${targetArch} (${betterSqlite3Build})`);
 }
 
 // --- 4. Bundle full transitive runtime deps of @antseed/node ---
@@ -269,7 +241,8 @@ function copyDepTree(name, parentSourceDir, parentDestDir, topDestRoot, visited)
   if (NODE_BUILTINS.has(name)) return;
 
   const parentRequire = createRequire(path.join(parentSourceDir, 'package.json'));
-  const sourceDir = findPackageDirFromRequire(parentRequire, name);
+  // @antseed/node finds the CLI's better-sqlite3 from its own folder; the app ships its own.
+  const sourceDir = name === 'better-sqlite3' ? betterSqlite3Dir : findPackageDirFromRequire(parentRequire, name);
   if (!sourceDir) {
     console.warn(`[prepare-dist] WARNING: could not resolve "${name}" from ${parentSourceDir}`);
     return;

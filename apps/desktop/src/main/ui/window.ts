@@ -51,7 +51,8 @@ export function createWindow(config: WindowConfig): void {
       preload: PRELOAD_PATH,
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false,
+      // A popup shares this window's process, and so keeps window.opener, only with the same sandbox.
+      sandbox: true,
       webviewTag: true,
     },
     ...macosWindowChrome,
