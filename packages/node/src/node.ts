@@ -2490,19 +2490,16 @@ export class AntseedNode extends EventEmitter {
     debugLog(`[Node] Starting seller — DHT port=${dhtPort}, signaling port=${signalingPort}`);
     assertSingleRoutingService(this._providers);
     assertSameNameUpstreamsAgree(this._providers);
-    // The announcer only logs a listing it cannot sign, so a name buyers would reject fails the start instead.
-    const nameErrors = announcedNameErrors(this._providers.map((p) => ({
+    // The announcer only logs a listing it cannot sign, so a name buyers would leave out fails the start instead.
+    const nameErrors = announcedNameErrors(this._providers.map((p) => PeerAnnouncer.describeProvider({
       provider: p.name,
       services: p.services,
-      servicePricing: p.pricing.services,
-      // For a provider with a service list, the announcer leaves every other service out of these.
-      ...(p.services.length === 0 ? {
-        serviceCategories: p.serviceCategories,
-        serviceApiProtocols: p.serviceApiProtocols,
-        serviceUnitBillingModels: p.serviceUnitBillingModels,
-        serviceCapabilities: p.serviceCapabilities,
-      } : {}),
-    })), this._config.announceProviderIds === true);
+      serviceCategories: p.serviceCategories,
+      serviceApiProtocols: p.serviceApiProtocols,
+      serviceUnitBillingModels: p.serviceUnitBillingModels,
+      serviceCapabilities: p.serviceCapabilities,
+      maxConcurrency: p.maxConcurrency,
+    }, p.pricing)), this._config.announceProviderIds === true);
     if (nameErrors.length > 0) {
       throw new Error(`The seller cannot start, because buyers could not match its names. ${nameErrors.map((error) => `${error.field}: ${error.message}`).join("; ")}`);
     }

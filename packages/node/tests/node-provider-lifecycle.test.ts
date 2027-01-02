@@ -151,6 +151,19 @@ describe('seller providers', () => {
       expect(await published(named('open,ai'), true)).toHaveLength(1);
       const unlisted = { services: ['model-a'], serviceApiProtocols: { 'model-b ': ['openai-chat-completions' as const] } };
       expect(await published([provider('openai', unlisted)])).toEqual(['openai']);
+      // Any-service providers: the announcer leaves out an entry that describes nothing.
+      for (const empty of [{ serviceApiProtocols: { 'model-b ': [] } }, { serviceCategories: { 'model-b ': [' '] } }, { serviceCapabilities: { 'model-b ': {} } }, { serviceUnitBillingModels: { 'model-b ': {} } }]) {
+        expect(await published([provider('openai', { services: [], ...empty }), provider('anthropic')])).toEqual(['openai', 'anthropic']);
+      }
+    });
+
+    it('does not announce a name buyers cannot match that a provider adds while it runs', async () => {
+      const services = ['model-a'];
+      const node = await startSeller([provider('openai', { services })]);
+      const announcer = (node as unknown as { _announcer: PeerAnnouncer })._announcer;
+      await announcer.refreshMetadata();
+      services.push('model-b ');
+      await expect(announcer.refreshMetadata()).rejects.toThrow('Service name "model-b "');
     });
   });
 });

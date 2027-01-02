@@ -6,7 +6,7 @@ import type { PeerOffering } from "../types/capability.js";
 import type { DomainVerificationClaim, DomainVerificationMethod, GithubVerificationClaim, PeerMetadata, PeerVerifications, ProviderAnnouncement, ServiceCapabilities, ServiceHealth, ServicePerformance } from "./peer-metadata.js";
 import type { ProviderPricingMatrixEntry } from "@antseed/protocol/peer-pricing";
 import { METADATA_VERSION } from "./peer-metadata.js";
-import { MAX_PEER_CAPABILITIES } from "./metadata-validator.js";
+import { announcedNameErrors, MAX_PEER_CAPABILITIES } from "./metadata-validator.js";
 import {
   MAX_DOMAIN_LENGTH,
   MAX_DOMAIN_VERIFICATION_CLAIMS,
@@ -326,6 +326,49 @@ export class PeerAnnouncer {
     }
   }
 
+  /** A provider as the listing describes it: without the entries that say nothing or are for a service it does not list. */
+  static describeProvider(
+    p: AnnouncerConfig["providers"][number],
+    pricing: ProviderPricingMatrixEntry = { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } },
+    currentLoad = 0,
+  ): ProviderAnnouncement {
+    const providerAnnouncement: ProviderAnnouncement = {
+      provider: p.provider,
+      services: p.services,
+      defaultPricing: pricing.defaults,
+      maxConcurrency: p.maxConcurrency,
+      currentLoad,
+    };
+    if (pricing.services) {
+      providerAnnouncement.servicePricing = pricing.services;
+    }
+    const normalizedServiceCategories = this._normalizeServiceCategories(p.serviceCategories, p.services);
+    if (normalizedServiceCategories) {
+      providerAnnouncement.serviceCategories = normalizedServiceCategories;
+    }
+    const normalizedServiceApiProtocols = this._normalizeServiceApiProtocols(p.serviceApiProtocols, p.services);
+    if (normalizedServiceApiProtocols) {
+      providerAnnouncement.serviceApiProtocols = normalizedServiceApiProtocols;
+    }
+    const normalizedServiceUnitBillingModels = this._normalizeServiceUnitBillingModels(p.serviceUnitBillingModels, p.services);
+    if (normalizedServiceUnitBillingModels) {
+      providerAnnouncement.serviceUnitBillingModels = normalizedServiceUnitBillingModels;
+    }
+    const normalizedServiceCapabilities = this._normalizeServiceCapabilities(p.serviceCapabilities, p.services);
+    if (normalizedServiceCapabilities) {
+      providerAnnouncement.serviceCapabilities = normalizedServiceCapabilities;
+    }
+    const normalizedServiceHealth = this._normalizeServiceMeasurements(p.serviceHealth?.(), p.services);
+    if (normalizedServiceHealth) {
+      providerAnnouncement.serviceHealth = normalizedServiceHealth;
+    }
+    const normalizedServicePerformance = this._normalizeServiceMeasurements(p.servicePerformance?.(), p.services);
+    if (normalizedServicePerformance) {
+      providerAnnouncement.servicePerformance = normalizedServicePerformance;
+    }
+    return providerAnnouncement;
+  }
+
   /**
    * Sign a snapshot of the current metadata. The on-chain reads come first and
    * the snapshot after them, with nothing awaited in between: providers that
@@ -336,49 +379,7 @@ export class PeerAnnouncer {
     const seq = ++this._snapshotSeq;
     const providers: ProviderAnnouncement[] = this.config.providers
       .filter((provider) => provider.isAvailable?.() !== false)
-      .map((p) => {
-        const pricing = p.pricing ?? this.config.pricing.get(p.provider) ?? {
-          defaults: {
-            inputUsdPerMillion: 0,
-            outputUsdPerMillion: 0,
-          },
-        };
-        const providerAnnouncement: ProviderAnnouncement = {
-          provider: p.provider,
-          services: p.services,
-          defaultPricing: pricing.defaults,
-          maxConcurrency: p.maxConcurrency,
-          currentLoad: this.loadMap.get(p.provider) ?? 0,
-        };
-        if (pricing.services) {
-          providerAnnouncement.servicePricing = pricing.services;
-        }
-        const normalizedServiceCategories = this._normalizeServiceCategories(p.serviceCategories, p.services);
-        if (normalizedServiceCategories) {
-          providerAnnouncement.serviceCategories = normalizedServiceCategories;
-        }
-        const normalizedServiceApiProtocols = this._normalizeServiceApiProtocols(p.serviceApiProtocols, p.services);
-        if (normalizedServiceApiProtocols) {
-          providerAnnouncement.serviceApiProtocols = normalizedServiceApiProtocols;
-        }
-        const normalizedServiceUnitBillingModels = this._normalizeServiceUnitBillingModels(p.serviceUnitBillingModels, p.services);
-        if (normalizedServiceUnitBillingModels) {
-          providerAnnouncement.serviceUnitBillingModels = normalizedServiceUnitBillingModels;
-        }
-        const normalizedServiceCapabilities = this._normalizeServiceCapabilities(p.serviceCapabilities, p.services);
-        if (normalizedServiceCapabilities) {
-          providerAnnouncement.serviceCapabilities = normalizedServiceCapabilities;
-        }
-        const normalizedServiceHealth = this._normalizeServiceMeasurements(p.serviceHealth?.(), p.services);
-        if (normalizedServiceHealth) {
-          providerAnnouncement.serviceHealth = normalizedServiceHealth;
-        }
-        const normalizedServicePerformance = this._normalizeServiceMeasurements(p.servicePerformance?.(), p.services);
-        if (normalizedServicePerformance) {
-          providerAnnouncement.servicePerformance = normalizedServicePerformance;
-        }
-        return providerAnnouncement;
-      });
+      .map((p) => PeerAnnouncer.describeProvider(p, p.pricing ?? this.config.pricing.get(p.provider), this.loadMap.get(p.provider) ?? 0));
 
     const capabilities = builtinPeerCapabilities(this.config.relaysSweeps === true);
     if (this.config.capabilities && this.config.capabilities.length > 0) {
@@ -439,7 +440,7 @@ export class PeerAnnouncer {
       ...metadata,
       signature: bytesToHex(signature),
     };
-    const errors = validateMetadata(signedMetadata);
+    const errors = [...validateMetadata(signedMetadata), ...announcedNameErrors(signedMetadata.providers)];
     if (errors.length > 0) {
       throw new Error(`Invalid metadata snapshot: ${errors.map((error) => `${error.field}: ${error.message}`).join("; ")}`);
     }
@@ -504,7 +505,7 @@ export class PeerAnnouncer {
   }
 
   /** Copies of the live per-service measurements (health, performance) for services the provider lists. */
-  private _normalizeServiceMeasurements<T extends object>(
+  private static _normalizeServiceMeasurements<T extends object>(
     measurements: Record<string, T> | undefined,
     supportedServices: string[],
   ): Record<string, T> | undefined {
@@ -519,7 +520,7 @@ export class PeerAnnouncer {
     return Object.keys(normalized).length > 0 ? normalized : undefined;
   }
 
-  private _normalizeServiceCategories(
+  private static _normalizeServiceCategories(
     serviceCategories: Record<string, string[]> | undefined,
     supportedServices: string[],
   ): Record<string, string[]> | undefined {
@@ -550,7 +551,7 @@ export class PeerAnnouncer {
     return Object.keys(normalized).length > 0 ? normalized : undefined;
   }
 
-  private _normalizeServiceApiProtocols(
+  private static _normalizeServiceApiProtocols(
     serviceApiProtocols: Record<string, ServiceApiProtocol[]> | undefined,
     supportedServices: string[],
   ): Record<string, ServiceApiProtocol[]> | undefined {
@@ -581,7 +582,7 @@ export class PeerAnnouncer {
     return Object.keys(normalized).length > 0 ? normalized : undefined;
   }
 
-  private _normalizeServiceUnitBillingModels(
+  private static _normalizeServiceUnitBillingModels(
     serviceUnitBillingModels: ServiceUnitBillingModelsV1 | undefined,
     supportedServices: string[],
   ): ServiceUnitBillingModelsV1 | undefined {
@@ -607,7 +608,7 @@ export class PeerAnnouncer {
     return Object.keys(normalized).length > 0 ? normalized : undefined;
   }
 
-  private _normalizeServiceCapabilities(
+  private static _normalizeServiceCapabilities(
     serviceCapabilities: Record<string, ServiceCapabilities> | undefined,
     supportedServices: string[],
   ): Record<string, ServiceCapabilities> | undefined {

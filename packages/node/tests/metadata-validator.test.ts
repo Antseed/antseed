@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import {
+  announcedNameErrors,
   validateMetadata,
   MAX_METADATA_SIZE,
   MAX_PROVIDERS,
@@ -222,12 +223,12 @@ describe('validateMetadata', () => {
     expect(errors.some((e) => e.field.includes('servicePricing'))).toBe(true);
   });
 
-  describe.each([MIN_SUPPORTED_METADATA_VERSION, METADATA_VERSION])('provider and service names in a v%i listing', (version) => {
+  describe('provider and service names', () => {
     const price = { inputUsdPerMillion: 1, outputUsdPerMillion: 2 };
-    const errorsFor = (...listed: Partial<ProviderAnnouncement>[]) => validateMetadata(validMetadata({
-      version,
-      providers: listed.map((entry) => ({ provider: 'openai', services: ['model-a'], defaultPricing: price, maxConcurrency: 10, currentLoad: 0, ...entry })),
-    })).map((error) => `${error.field}: ${error.message}`);
+    const listing = (...listed: Partial<ProviderAnnouncement>[]) =>
+      listed.map((entry) => ({ provider: 'openai', services: ['model-a'], defaultPricing: price, maxConcurrency: 10, currentLoad: 0, ...entry }));
+    const errorsFor = (...listed: Partial<ProviderAnnouncement>[]) =>
+      announcedNameErrors(listing(...listed)).map((error) => `${error.field}: ${error.message}`);
     const badNames = [' name', 'name ', '\tname', 'name\u00a0', 'na\nme', 'na\u0000me', 'na\u007fme', 'na\u200bme', 'n\u0430me', ' ', ''];
 
     it('rejects a provider name buyers cannot match', () => {
@@ -256,6 +257,11 @@ describe('validateMetadata', () => {
       expect(errorsFor({ provider: 'OpenAI' }, { provider: 'OpenAI' }, { provider: 'anthropic' })).toEqual([]);
       // Service names keep their letter case: these are two services.
       expect(errorsFor({ services: ['model-a', 'Model-A'] })).toEqual([]);
+    });
+
+    it.each([MIN_SUPPORTED_METADATA_VERSION, METADATA_VERSION])('do not make a v%i listing from an older seller invalid', (version) => {
+      const providers = listing({ provider: 'one,two' }, { provider: 'openai' }, { provider: 'OpenAI', services: ['model-b '] });
+      expect(validateMetadata(validMetadata({ version, providers }))).toEqual([]);
     });
   });
 
