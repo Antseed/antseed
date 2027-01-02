@@ -1,6 +1,7 @@
 // ── Buyer-side cost estimation using tokenx ──────────────────────────
 
 import { estimateTokenCount } from 'tokenx';
+import { countTokensFast } from './token-count.js';
 import {
   isFreeUnitBillingModel,
   validateUnitBillingModelV1,
@@ -54,6 +55,15 @@ export function estimateTokensFromBytes(bytes: Uint8Array): number {
   return estimateTokenCount(text);
 }
 
+/**
+ * `estimateTokensFromBytes` for checks on every request: several times faster, because tokenx on
+ * multi-MB bodies took about half a seller's CPU, and numbers and white space count by their length
+ * too (`countTokensFast`). It reads the whole body, because a sample can miss most of an uneven one.
+ */
+export function estimateTokensFromBytesFast(bytes: Uint8Array): number {
+  return countTokensFast(textDecoder.decode(bytes));
+}
+
 /** Bodies up to this size are estimated in full; larger ones from evenly spaced samples. */
 const FULL_ESTIMATE_MAX_BYTES = 64 * 1024;
 const SAMPLE_COUNT = 8;
@@ -63,7 +73,8 @@ const SAMPLE_BYTES = 8 * 1024;
  * Estimate token count of a possibly large body with bounded CPU. Bodies over 64 KiB are estimated
  * from evenly spaced 8 KiB samples scaled to the full size: tokenx walks every character, and a seller
  * running it over multi-MB request bodies on the event loop spent about half its CPU there and stopped
- * accepting connections. Used for pre-request checks; a chat answer billed by estimate is counted in full.
+ * accepting connections. The samples can miss most of an uneven body, so a check on a request uses
+ * `estimateTokensFromBytesFast`.
  */
 export function estimateTokensFromBytesSampled(bytes: Uint8Array): number {
   if (bytes.length <= FULL_ESTIMATE_MAX_BYTES) return estimateTokensFromBytes(bytes);

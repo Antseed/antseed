@@ -45,7 +45,7 @@ import type {
 import {
   computeCostUsdc,
   computeUsageCostUsdc,
-  estimateTokensFromBytesSampled,
+  estimateTokensFromBytesFast,
 } from './payments/pricing.js';
 import { debugLog, debugWarn, isContentFreeLogging } from './utils/debug.js';
 import { formatRpcErrorForLog } from './payments/rpc-error-log.js';
@@ -2030,7 +2030,7 @@ export class SellerRequestHandler {
       service,
       standing,
       paid: input.paid,
-      inputTokens: () => estimateTokensFromBytesSampled(input.body),
+      inputTokens: () => estimateTokensFromBytesFast(input.body),
       body: () => tryParseJsonObject(input.body),
     });
     const ip = input.remoteAddress ?? 'unknown';
@@ -2480,7 +2480,7 @@ export class SellerRequestHandler {
   private _estimatedPromptTokens(request: SerializedHttpRequest): number {
     const billed = this._requestedServices.get(request);
     if (billed && billed.service !== null && billed.body === request.body && billed.promptTokens !== undefined) return billed.promptTokens;
-    return estimateTokensFromBytesSampled(request.body);
+    return estimateTokensFromBytesFast(request.body);
   }
 
   /**

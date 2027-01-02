@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { boundedUsage, estimatePromptTokensForChecks, usageForBilling } from './estimated-usage.js';
-import { computeUsageCostUsdc, estimateTokensFromBytes, estimateTokensFromBytesSampled } from './pricing.js';
+import { computeUsageCostUsdc, estimateTokensFromBytes, estimateTokensFromBytesFast } from './pricing.js';
 
 const encoder = new TextEncoder();
 const IMAGE_DATA = 'A'.repeat(500_000);
@@ -15,7 +15,7 @@ const estimate = ({ value, body }: { value: Record<string, unknown>; body: Uint8
 describe('estimatePromptTokensForChecks', () => {
   it('estimates a request without images from its bytes, as before', () => {
     const plain = request({ model: 'm', messages: [{ role: 'user', content: 'seed '.repeat(50_000) }] });
-    expect(estimate(plain)).toBe(estimateTokensFromBytesSampled(plain.body));
+    expect(estimate(plain)).toBe(estimateTokensFromBytesFast(plain.body));
   });
 
   it('counts each image as the flat allowance in place of its data, wherever it sits', () => {
@@ -28,31 +28,31 @@ describe('estimatePromptTokensForChecks', () => {
       { role: 'user', content: [{ type: 'text', text: 'Compare these.' }, { type: 'image_url' }] },
       { role: 'tool', tool_call_id: 't', content: [{ type: 'text', text: 'Screenshot:' }, { type: 'image_url' }] },
     ] });
-    expect(estimate(withImages)).toBe(estimateTokensFromBytesSampled(withoutData.body) + 2 * 1_290);
+    expect(estimate(withImages)).toBe(estimateTokensFromBytesFast(withoutData.body) + 2 * 1_290);
   });
 
   it('counts an image-shaped object outside a content part as text', () => {
     const toolInput = request({ model: 'm', messages: [
       { role: 'assistant', content: [{ type: 'tool_use', id: 't', name: 'f', input: { type: 'image', source: { type: 'base64', data: IMAGE_DATA } } }] },
     ] });
-    expect(estimate(toolInput)).toBe(estimateTokensFromBytesSampled(toolInput.body));
+    expect(estimate(toolInput)).toBe(estimateTokensFromBytesFast(toolInput.body));
   });
 
   it('counts a part typed as an image without image fields as text', () => {
     const malformed = request({ model: 'm', messages: [{ role: 'user', content: [{ type: 'image_url', text: IMAGE_DATA }] }] });
-    expect(estimate(malformed)).toBe(estimateTokensFromBytesSampled(malformed.body));
+    expect(estimate(malformed)).toBe(estimateTokensFromBytesFast(malformed.body));
   });
 
   it('counts a document by its bytes', () => {
     const document = request({ model: 'm', messages: [{ role: 'user', content: [
       { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: IMAGE_DATA } },
     ] }] });
-    expect(estimate(document)).toBe(estimateTokensFromBytesSampled(document.body));
+    expect(estimate(document)).toBe(estimateTokensFromBytesFast(document.body));
   });
 
   it('reads a request too wide to spread into one call', () => {
     const wide = request({ model: 'm', input: Array.from({ length: 200_000 }, () => 1) });
-    expect(estimate(wide)).toBe(estimateTokensFromBytesSampled(wide.body));
+    expect(estimate(wide)).toBe(estimateTokensFromBytesFast(wide.body));
   });
 });
 
