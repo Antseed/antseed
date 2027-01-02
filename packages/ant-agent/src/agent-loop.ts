@@ -7,7 +7,7 @@ import type {
   ProviderStreamCallbacks,
 } from '@antseed/node';
 import type { AntAgentDefinition } from './loader.js';
-import type { AntAgentTool, InternalToolCall, RequestFormat } from './tools.js';
+import type { AntAgentTool, ChatOutputLimitField, InternalToolCall, RequestFormat } from './tools.js';
 import {
   detectRequestFormat,
   isToolChoiceForced,
@@ -32,6 +32,8 @@ export interface AgentLoopOptions {
   maxIterations?: number;
   /** Additional tools available to the agent loop. Auto-prefixed with `antseed_`. */
   tools?: AntAgentTool[];
+  /** Where a chat request without an output limit gets the one that the buyer's reserve pays for. Default: `max_completion_tokens`. Set `max_tokens` for an upstream that only knows that. */
+  chatOutputLimitField?: ChatOutputLimitField;
 }
 
 /** Agent definition paired with its pre-built tool list. Created once at construction. */
@@ -218,7 +220,7 @@ function prepare(
   debugLog(`${reqTag}: resolved agent "${definition.name}" with ${tools.length} tool(s): ${tools.map(t => t.name).join(', ') || 'none'}${hasTools ? '' : ' (tools skipped)'}`);
 
   const format = detectRequestFormat(req.path);
-  const usage = new LoopUsage(format, req.body, sent, hasTools ? reserve : undefined, signal);
+  const usage = new LoopUsage(format, req.body, sent, hasTools ? reserve : undefined, signal, options?.chatOutputLimitField);
   const body = addAgent(sent, agent, format, hasTools);
   // No tool round if the buyer has not locked enough for one and an answer.
   const maxIterations = hasTools && !usage.hasRoomForRound(body) ? 0 : options?.maxIterations ?? DEFAULT_MAX_ITERATIONS;

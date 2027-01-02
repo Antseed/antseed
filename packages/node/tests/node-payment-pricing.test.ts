@@ -3299,11 +3299,11 @@ describe('unpaid requests in flight on a session channel', () => {
     requestId, statusCode, headers: { 'content-type': 'application/json' },
     body: new TextEncoder().encode(JSON.stringify({ choices: [{ message: { content: 'ok' } }], usage })),
   });
-  function setup(options: { maxTokens?: number; buyerSigns?: boolean; usesReserveBudget?: boolean } = {}) {
+  function setup(options: { maxTokens?: number; buyerSigns?: boolean; usesReserveBudget?: boolean | 'agent-model' } = {}) {
     let spent = 0n;
     let accepted = 0n;
     const paymentWaiters: Array<{ target: bigint; resolve: (reached: boolean) => void }> = [];
-    const provider = Object.assign(makeProvider(10, 10, { name: 'openai', services: ['test-model'] }), { usesReserveBudget: () => options.usesReserveBudget === true });
+    const provider = Object.assign(makeProvider(10, 10, { name: 'openai', services: ['test-model', 'agent-model'] }), { usesReserveBudget: (service: string) => options.usesReserveBudget === true || options.usesReserveBudget === service });
     let release!: () => void;
     let gate = new Promise<void>(resolve => { release = resolve; });
     let respond = async (request: SerializedHttpRequest) => answer(request.requestId, 200, { prompt_tokens: 10, completion_tokens: 10 });
@@ -3378,16 +3378,16 @@ describe('unpaid requests in flight on a session channel', () => {
       });
     };
     let messageId = 0;
-    const jsonBody = () => new TextEncoder().encode(JSON.stringify({ model: 'test-model', messages: [{ role: 'user', content: 'hi' }], ...(options.maxTokens !== undefined ? { max_tokens: options.maxTokens } : {}) }));
+    const jsonBody = (model: string) => new TextEncoder().encode(JSON.stringify({ model, messages: [{ role: 'user', content: 'hi' }], ...(options.maxTokens !== undefined ? { max_tokens: options.maxTokens } : {}) }));
     /** Hands the seller `request` and resolves with its response. */
     const deliver = async (request: SerializedHttpRequest) => {
       messageId += 1;
       await mux.handleFrame({ type: MessageType.HttpRequest, messageId, payload: encodeHttpRequest(request) });
       return responseFor(frames, request.requestId);
     };
-    const chatRequest = (requestId: string, multipart = false): SerializedHttpRequest => ({
+    const chatRequest = (requestId: string, multipart = false, model = 'test-model'): SerializedHttpRequest => ({
       requestId, method: 'POST', path: '/v1/chat/completions',
-      ...(multipart ? form([text('model', 'test-model')]) : { headers: { 'content-type': 'application/json' }, body: jsonBody() }),
+      ...(multipart ? form([text('model', 'test-model')]) : { headers: { 'content-type': 'application/json' }, body: jsonBody(model) }),
     });
     const send = (requestId: string, multipart = false) => deliver(chatRequest(requestId, multipart));
     const internals = handler as unknown as { _inFlightRequestBytes: { usedBytes: number }; _inFlightReleaseWaiters: Map<string, Set<unknown>> };
@@ -3536,6 +3536,125 @@ describe('unpaid requests in flight on a session channel', () => {
       expect((await pending[0]!).statusCode).toBe(200);
       expect(harness.spm.settleSession).not.toHaveBeenCalled();
     }));
+
+    describe('beside requests to the seller\'s other services on the same channel', () => {
+      /** A request that asks for at most 40,000 tokens: the prompt is estimated at a few tokens. */
+      const isHeld = (amount: bigint): boolean => amount > 400_000n && amount < 401_000n;
+      /** Every answer costs what `costs` says for its request, by default $0.0002. */
+      async function mixedSeller({ isPaid = true, costs = {} }: { isPaid?: boolean; costs?: Record<string, () => number> } = {}) {
+        const harness = setup({ maxTokens: 40_000, buyerSigns: true, usesReserveBudget: 'agent-model' });
+        harness.respondWith(async ({ requestId }) => answer(requestId, 200, { prompt_tokens: 0, completion_tokens: (costs[requestId]?.() ?? 200) / 10 }));
+        const send = (id: string, model: 'agent-model' | 'test-model') => harness.deliver(harness.chatRequest(id, false, model));
+        if (isPaid) {
+          harness.openGate();
+          expect((await send('first', 'test-model')).statusCode).toBe(200);
+          harness.sign();
+          harness.closeGate();
+        }
+        /** Lets the requests that run now end, not those that start after them. */
+        const endRunning = async () => {
+          harness.openGate();
+          harness.closeGate();
+          await vi.advanceTimersByTimeAsync(100);
+          harness.sign();
+          await vi.advanceTimersByTimeAsync(100);
+        };
+        const started = () => harness.handleRequest.mock.calls.map(([{ requestId }]) => requestId).filter((id) => id !== 'first');
+        const budget = (id: string) => BigInt(new Map(told(harness)).get(id) ?? -1);
+        return { harness, send, endRunning, started, budget };
+      }
+
+      it('make one that comes later wait until they end', () => onFakeClock(async () => {
+        const { harness, send, endRunning, started, budget } = await mixedSeller({ costs: { agent: () => 600_000, other: () => 399_000 } });
+        const pending = [send('agent', 'agent-model')];
+        await vi.advanceTimersByTimeAsync(100);
+        pending.push(send('other', 'test-model'));
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(started()).toEqual(['agent']);
+        expect(budget('agent')).toBe(999_800n);
+        await endRunning();
+        expect(started()).toEqual(['agent', 'other']);
+        await endRunning();
+        expect((await Promise.all(pending)).map(({ statusCode }) => statusCode)).toEqual([200, 200]);
+        expect(harness.spent()).toBe(999_200n);
+        expect(harness.releaseWaiters()).toBe(0);
+      }));
+
+      it('turn one that comes later away with a retryable 429 if they take long', () => onFakeClock(async () => {
+        const { harness, send, endRunning, started } = await mixedSeller();
+        const agent = send('agent', 'agent-model');
+        await vi.advanceTimersByTimeAsync(100);
+        const other = send('other', 'test-model');
+        await vi.advanceTimersByTimeAsync(5_000);
+        const refused = await other;
+        expect({ statusCode: refused.statusCode, retryAfter: refused.headers['retry-after'] }).toEqual({ statusCode: 429, retryAfter: '1' });
+        expect(JSON.parse(new TextDecoder().decode(refused.body))).toMatchObject({ error: { code: 'channel_reserve_in_flight', message: 'Requests in flight already use this payment channel\'s reserve; retry shortly' } });
+        await endRunning();
+        expect((await agent).statusCode).toBe(200);
+        expect(started()).toEqual(['agent']);
+        expect(harness.spm.settleSession).not.toHaveBeenCalled();
+      }));
+
+      it('are told only what one that runs already leaves', () => onFakeClock(async () => {
+        let left = 0n;
+        const { harness, send, endRunning, started, budget } = await mixedSeller({ costs: { other: () => 400_000, agent: () => Number(left) } });
+        const pending = [send('other', 'test-model')];
+        await vi.advanceTimersByTimeAsync(100);
+        pending.push(send('agent', 'agent-model'));
+        await vi.advanceTimersByTimeAsync(100);
+        expect(started()).toEqual(['other', 'agent']);
+        left = budget('agent');
+        expect(isHeld(999_800n - left)).toBe(true);
+        // Both cost all they may.
+        await endRunning();
+        expect((await Promise.all(pending)).map(({ statusCode }) => statusCode)).toEqual([200, 200]);
+        expect(harness.spent()).toBeGreaterThan(999_000n);
+        expect(harness.spent()).toBeLessThanOrEqual(reserve);
+      }));
+
+      it('wait until enough of the others have ended if these leave too little', () => onFakeClock(async () => {
+        const { harness, send, endRunning, started, budget } = await mixedSeller();
+        const pending = [send('one', 'test-model'), send('two', 'test-model')];
+        await vi.advanceTimersByTimeAsync(100);
+        pending.push(send('agent', 'agent-model'));
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(started()).toEqual(['one', 'two']);
+        harness.fail('one');
+        await vi.advanceTimersByTimeAsync(100);
+        expect(started()).toEqual(['one', 'two', 'agent']);
+        expect(isHeld(999_800n - budget('agent'))).toBe(true);
+        await endRunning();
+        expect((await Promise.all(pending)).map(({ statusCode }) => statusCode)).toEqual([500, 200, 200]);
+      }));
+
+      it('are told less too if the other one waited for the first payment', () => onFakeClock(async () => {
+        const { harness, send, endRunning, started, budget } = await mixedSeller({ isPaid: false });
+        const pending = [send('agent', 'agent-model')];
+        await vi.advanceTimersByTimeAsync(100);
+        pending.push(send('other', 'test-model'));
+        await vi.advanceTimersByTimeAsync(100);
+        expect(started()).toEqual(['agent']);
+        await endRunning();
+        expect(started()).toEqual(['agent', 'other']);
+        pending.push(send('next', 'agent-model'));
+        await vi.advanceTimersByTimeAsync(100);
+        expect(isHeld(999_800n - budget('next'))).toBe(true);
+        await endRunning();
+        expect((await Promise.all(pending)).map(({ statusCode }) => statusCode)).toEqual([200, 200, 200]);
+        expect(harness.releaseWaiters()).toBe(0);
+      }));
+
+      it('leave the end of a spent channel as it is: the buyer is asked for a new one', () => onFakeClock(async () => {
+        const { send, endRunning } = await mixedSeller({ costs: { agent: () => 999_800 } });
+        const agent = send('agent', 'agent-model');
+        await vi.advanceTimersByTimeAsync(100);
+        await endRunning();
+        expect((await agent).statusCode).toBe(200);
+        const refused = await send('other', 'test-model');
+        expect(refused.statusCode).toBe(402);
+        expect(JSON.parse(new TextDecoder().decode(refused.body))).toMatchObject({ code: PAYMENT_CODE_CHANNEL_EXHAUSTED });
+      }));
+    });
   });
 
   describe('a buyer whose request the seller turns away until the first answer is paid', () => {

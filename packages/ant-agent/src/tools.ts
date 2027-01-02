@@ -83,6 +83,7 @@ export function isToolChoiceForced(body: Record<string, unknown>): boolean {
   if (tc === 'none') return true;
   if (typeof tc === 'string') return false;
   const obj = tc as Record<string, unknown>;
+  if (obj.type === 'none') return true;
   if (obj.type === 'tool' && typeof obj.name === 'string') return true;
   if (obj.type === 'function') {
     const fn = obj.function as Record<string, unknown> | undefined;
@@ -141,11 +142,14 @@ export function disableAgentTools(body: Record<string, unknown>, format: Request
   };
 }
 
-/** `body` with room for no more than `tokens` of output in an answer. A limit it has stays if it is lower. */
-export function withOutputLimit(body: Record<string, unknown>, format: RequestFormat, tokens: number): Record<string, unknown> {
-  const fields = format === 'openai-responses' ? ['max_output_tokens'] : format === 'anthropic' ? ['max_tokens'] : ['max_tokens', 'max_completion_tokens'];
-  const given = fields.filter((field) => typeof body[field] === 'number');
-  const limits = (given.length > 0 ? given : fields.slice(0, 1)).map((field) => [field, Math.min(tokens, (body[field] as number | undefined) ?? tokens)]);
+/** The fields a chat request can have its output limit in. Reasoning models of OpenAI refuse `max_tokens`, and some other upstreams know nothing else. */
+export type ChatOutputLimitField = 'max_completion_tokens' | 'max_tokens';
+
+/** `body` with room for no more than `tokens` of output in an answer. A limit it has stays if it is lower. A chat without one gets it in `chatField`. */
+export function withOutputLimit(body: Record<string, unknown>, format: RequestFormat, tokens: number, chatField: ChatOutputLimitField = 'max_completion_tokens'): Record<string, unknown> {
+  const added = format === 'openai-responses' ? 'max_output_tokens' : format === 'anthropic' ? 'max_tokens' : chatField;
+  const given = (format === 'openai' ? ['max_tokens', 'max_completion_tokens'] : [added]).filter((field) => typeof body[field] === 'number');
+  const limits = (given.length > 0 ? given : [added]).map((field) => [field, Math.min(tokens, (body[field] as number | undefined) ?? tokens)]);
   const limited = { ...body, ...Object.fromEntries(limits) as Record<string, number> };
   const thinking = body.thinking as { budget_tokens?: unknown } | null | undefined;
   if (format !== 'anthropic' || typeof thinking?.budget_tokens !== 'number' || thinking.budget_tokens < tokens) return limited;

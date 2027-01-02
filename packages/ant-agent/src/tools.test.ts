@@ -93,6 +93,7 @@ describe('injectTools', () => {
   });
 
   it('skips injection when tool_choice is none', () => {
+    expect(injectTools({ tool_choice: { type: 'none' }, messages: [] }, testTools, 'anthropic')).not.toHaveProperty('tools');
     const body = { tool_choice: 'none', messages: [] };
     const result = injectTools(body, testTools, 'anthropic');
     expect(result).toBe(body);

@@ -1,18 +1,36 @@
 import { boundedUsage, computeCostUsdc, estimatePromptTokensForChecks, estimateTokensFromBytesSampled, outputBudget, requestedMaxOutputTokens, tryParseJsonObject, usageForBilling, type Provider, type SerializedHttpResponse, type SerializedHttpResponseChunk } from '@antseed/node';
 import { EVENT_END, isObject, read, rewrite, withoutBareCr, type Json, type Part, type ReadText } from './sse.js';
-import { isAgentTool, stripInternalToolCalls, withOutputLimit, type RequestFormat } from './tools.js';
+import { isAgentTool, stripInternalToolCalls, withOutputLimit, type ChatOutputLimitField, type RequestFormat } from './tools.js';
 
-/** Tokens of one or more model calls. `written` (cache writes) is a part of `fresh`, `reasoning` a part of `output`. `writtenFor` splits `written` by how long the cache keeps it, in the fields of a Messages answer. */
-interface Tokens { fresh: number; written: number; writtenFor: Record<string, number>; cached: number; output: number; reasoning: number }
+type Counts = Record<string, number>;
 
-const plus = (a: Tokens, b: Tokens): Tokens => {
-  const writtenFor = { ...a.writtenFor };
-  for (const [field, tokens] of Object.entries(b.writtenFor)) writtenFor[field] = (writtenFor[field] ?? 0) + tokens;
-  return { fresh: a.fresh + b.fresh, written: a.written + b.written, writtenFor, cached: a.cached + b.cached, output: a.output + b.output, reasoning: a.reasoning + b.reasoning };
+/**
+ * Tokens of one or more model calls. `written` (cache writes) is a part of `fresh`, `reasoning` a part of `output`.
+ * `writtenFor` splits `written` by how long the cache keeps it, in the fields of a Messages answer. `others` are the
+ * counts nobody bills by, such as `prompt_tokens_details.audio_tokens`.
+ */
+interface Tokens { fresh: number; written: number; writtenFor: Counts; cached: number; output: number; reasoning: number; others: Counts }
+
+const merge = (a: Counts, b: Counts, how: (one: number, other: number) => number): Counts => {
+  const merged = { ...a };
+  for (const [field, tokens] of Object.entries(b)) merged[field] = how(merged[field] ?? 0, tokens);
+  return merged;
 };
+const sum = (a: number, b: number): number => a + b;
 
-/** `tokens` with no more cache writes than fresh input, and no more reasoning than output. */
-const withinWholes = (tokens: Tokens): Tokens => ({ ...tokens, written: Math.min(tokens.written, tokens.fresh), reasoning: Math.min(tokens.reasoning, tokens.output) });
+const plus = (a: Tokens, b: Tokens): Tokens => ({
+  fresh: a.fresh + b.fresh, written: a.written + b.written, writtenFor: merge(a.writtenFor, b.writtenFor, sum), cached: a.cached + b.cached,
+  output: a.output + b.output, reasoning: a.reasoning + b.reasoning, others: merge(a.others, b.others, sum),
+});
+
+/** `tokens` with no more cache writes than fresh input, no more reasoning than output, and no other detail above its whole. */
+const withinWholes = (tokens: Tokens): Tokens => ({
+  ...tokens,
+  written: Math.min(tokens.written, tokens.fresh),
+  reasoning: Math.min(tokens.reasoning, tokens.output),
+  others: Object.fromEntries(Object.entries(tokens.others).map(([path, count]) => [path,
+    /^(input|prompt)_tokens_details\./.test(path) ? Math.min(count, tokens.fresh + tokens.cached) : /^(output|completion)_tokens_details\./.test(path) ? Math.min(count, tokens.output) : count])),
+});
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -90,9 +108,35 @@ function callsIn({ content_block, item, content, output, response, choices }: Js
 
 // ─── Writing usage ──────────────────────────────────────────────
 
+/** The fields of a usage object that `usageOf` writes itself, those of its details after a dot. */
+const WRITTEN = /^((input|output|prompt|completion|total|cache_creation_input|cache_read_input|prompt_cache_hit|prompt_cache_miss)_tokens|cache_creation|estimated|(input|prompt)_tokens_details\.cached_tokens|(output|completion)_tokens_details\.(reasoning|thinking)_tokens)$/;
+
+/** What `report` says besides the fields that `usageOf` writes, with the details that have anything left. */
+function otherFields(report: Json): Json {
+  const others: Json = {};
+  for (const [field, value] of Object.entries(report)) {
+    if (WRITTEN.test(field)) continue;
+    const isDetails = field.endsWith('_details') && isObject(value);
+    const kept = isDetails ? Object.fromEntries(Object.entries(value).filter(([name]) => !WRITTEN.test(`${field}.${name}`))) : value;
+    if (!isDetails || Object.keys(kept as Json).length > 0) others[field] = kept;
+  }
+  return others;
+}
+
+/** The token counts in `otherFields`, those of the details under their name after a dot. */
+function otherCounts(report: Json): Counts {
+  const fields = Object.entries(otherFields(report)).flatMap(([field, value]) =>
+    (field.endsWith('_details') && isObject(value) ? Object.entries(value).map(([name, tokens]) => [`${field}.${name}`, tokens] as const) : [[field, value] as const]));
+  return Object.fromEntries(fields.filter((entry): entry is readonly [string, number] => entry[0].endsWith('_tokens') && typeof entry[1] === 'number').map(([path, tokens]) => [path, count(tokens)]));
+}
+
 /** `tokens` as the usage object of `format`. What else `reported` says stays. */
-function usageOf({ fresh, written, writtenFor, cached, output, reasoning }: Tokens, format: RequestFormat, reported: Json = {}): Json {
-  const kept = JSON.parse(JSON.stringify({ ...reported, estimated: undefined }, (key, value: unknown) => (/_tokens$|^cache_creation$/.test(key) ? undefined : value))) as Record<string, Json | undefined>;
+function usageOf({ fresh, written, writtenFor, cached, output, reasoning, others }: Tokens, format: RequestFormat, reported: Json = {}): Json {
+  const kept = otherFields(reported) as Record<string, Json | undefined>;
+  for (const [path, tokens] of Object.entries(others)) {
+    const [field = '', name] = path.split('.');
+    Object.assign(kept, { [field]: name === undefined ? tokens : { ...kept[field], [name]: tokens } });
+  }
   if (format === 'anthropic') {
     const split = Object.values(writtenFor);
     return {
@@ -105,6 +149,8 @@ function usageOf({ fresh, written, writtenFor, cached, output, reasoning }: Toke
   const [input, out] = format === 'openai' ? ['prompt_tokens', 'completion_tokens'] as const : ['input_tokens', 'output_tokens'] as const;
   return {
     ...kept, [input]: fresh + cached, [out]: output, total_tokens: fresh + cached + output,
+    // The billing reader takes cache hits from here too.
+    ...('prompt_cache_hit_tokens' in reported ? { prompt_cache_hit_tokens: cached, prompt_cache_miss_tokens: fresh } : {}),
     [`${input}_details`]: { ...kept[`${input}_details`], cached_tokens: cached },
     ...(reasoning > 0 ? { [`${out}_details`]: { ...kept[`${out}_details`], reasoning_tokens: reasoning } } : {}),
   };
@@ -132,7 +178,7 @@ export function failureEvent(format: RequestFormat, statusCode = 502): string {
   return `\n\nevent: error\ndata: ${JSON.stringify({ type: 'error', ...(format === 'anthropic' ? { error } : { code: error.type, message: error.message, param: null }) })}\n\n`;
 }
 
-const NONE: Tokens = { fresh: 0, written: 0, writtenFor: {}, cached: 0, output: 0, reasoning: 0 };
+const NONE: Tokens = { fresh: 0, written: 0, writtenFor: {}, cached: 0, output: 0, reasoning: 0, others: {} };
 const isNone = ({ fresh, cached, output }: Tokens): boolean => fresh + cached + output === 0;
 
 /** What the seller can still collect for a request from what the buyer locked, in USDC base units, and the price it bills by. */
@@ -164,8 +210,8 @@ export class LoopUsage {
   /** The answers a chat request asks for. */
   readonly choiceCount: number;
 
-  /** `request` is `_requestBody` parsed, as the buyer sent it. `_reserve` is undefined if nothing limits the cost, or if the agent adds no tools and so no model calls, `_signal` aborts when the buyer cancels the request. */
-  constructor(readonly format: RequestFormat, private readonly _requestBody: Uint8Array, request: Json, private readonly _reserve?: Reserve, private readonly _signal?: AbortSignal) {
+  /** `request` is `_requestBody` parsed, as the buyer sent it. `_reserve` is undefined if nothing limits the cost, or if the agent adds no tools and so no model calls, `_signal` aborts when the buyer cancels the request, `_chatLimitField` takes the output limit of a chat that has none. */
+  constructor(readonly format: RequestFormat, private readonly _requestBody: Uint8Array, request: Json, private readonly _reserve?: Reserve, private readonly _signal?: AbortSignal, private readonly _chatLimitField?: ChatOutputLimitField) {
     this.choiceCount = Math.max(1, count(request.n));
     this._outputLimit = requestedMaxOutputTokens(_requestBody);
   }
@@ -181,7 +227,8 @@ export class LoopUsage {
     // The largest count that any report of the call has.
     let written = 0;
     let reasoning = 0;
-    const writtenFor: Record<string, number> = {};
+    let writtenFor: Counts = {};
+    let others: Counts = {};
     for (const { payload } of answer.parts) {
       const report = usageIn(payload);
       if (!report) continue;
@@ -189,11 +236,12 @@ export class LoopUsage {
       const details = isObject(chat) ? chat : isObject(other) ? other : {};
       written = Math.max(written, count(report.cache_creation_input_tokens));
       reasoning = Math.max(reasoning, count(details.reasoning_tokens ?? details.thinking_tokens));
+      others = merge(others, otherCounts(report), Math.max);
       if (!isObject(split)) continue;
-      for (const [field, tokens] of Object.entries(split)) if (field.endsWith('_tokens')) writtenFor[field] = Math.max(writtenFor[field] ?? 0, count(tokens));
+      writtenFor = merge(writtenFor, Object.fromEntries(Object.entries(split).filter(([field]) => field.endsWith('_tokens')).map(([field, tokens]) => [field, count(tokens)])), Math.max);
     }
     return {
-      tokens: withinWholes({ fresh: usage.freshInputTokens, written, writtenFor, cached: usage.cachedInputTokens, output: usage.outputTokens, reasoning }),
+      tokens: withinWholes({ fresh: usage.freshInputTokens, written, writtenFor, cached: usage.cachedInputTokens, output: usage.outputTokens, reasoning, others }),
       estimated,
       isComplete: statusCode < 400 && isComplete(answer, this.format, this.choiceCount),
       isFailed: answer.isError || answer.parts.some(saysFailure),
@@ -269,7 +317,7 @@ export class LoopUsage {
     const affordable = left < answer ? 0 : price > 0 ? (left - answer) / price : Infinity;
     if (affordable >= outputBudget(this._outputLimit).perCall) return body;
     const perAnswer = Math.floor(affordable / this.choiceCount);
-    return perAnswer < LOWEST_OUTPUT_LIMIT ? undefined : withOutputLimit(body, this.format, perAnswer);
+    return perAnswer < LOWEST_OUTPUT_LIMIT ? undefined : withOutputLimit(body, this.format, perAnswer, this._chatLimitField);
   }
 
   /** The answer to a request that gets none. */

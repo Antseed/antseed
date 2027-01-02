@@ -483,6 +483,49 @@ describe('usage of a tool loop', () => {
     expect(reportsIn(text)).toEqual([{ service_tier: 'default', prompt_tokens: 2_000, completion_tokens: 40, total_tokens: 2_040, prompt_tokens_details: { cached_tokens: 0 }, completion_tokens_details: { reasoning_tokens: 20 } }]);
   });
 
+  const reporting = (body: string, usage: Json): string => body.replace(/"usage":\{("prompt_tokens"|"input_tokens":\d+,"output_tokens"|"output_tokens")/g, `"usage":{${JSON.stringify(usage).slice(1, -1)},$1`);
+
+  it.each([
+    ['openai', 'prompt_tokens_details', 'completion_tokens_details', 'prompt_tokens', 'completion_tokens'],
+    ['openai-responses', 'input_tokens_details', 'output_tokens_details', 'input_tokens', 'output_tokens'],
+  ] as const)('adds up the details that nobody bills by (%s)', async (format, input, output, inputTokens, outputTokens) => {
+    const details = (audio: number, accepted: number, rejected: number): Json => ({ [output]: { reasoning_tokens: 1, audio_tokens: audio, accepted_prediction_tokens: accepted, rejected_prediction_tokens: rejected, note: 'kept' } });
+    const withInput = (body: string, audio: number): string => body.replaceAll(`"${input}":{`, `"${input}":{"audio_tokens":${audio},`);
+    for (const write of [json, sse]) {
+      const calls = [withInput(reporting(write(format, SMALL, false), details(5, 3, 0)), 400), withInput(reporting(write(format, SMALL, true), details(2, 4, 6)), 300)];
+      const { text, cost } = write === json ? await buffered(format, calls) : await streamed(format, calls);
+      expect(reportsIn(text).at(-1)).toEqual({
+        [inputTokens]: 2_000, [outputTokens]: 40, total_tokens: 2_040,
+        [input]: { cached_tokens: 0, audio_tokens: 700 },
+        [output]: { reasoning_tokens: 2, audio_tokens: 7, accepted_prediction_tokens: 7, rejected_prediction_tokens: 6, note: 'kept' },
+      });
+      expect(cost).toBe(price(SMALL, SMALL));
+    }
+  });
+
+  it('keeps those details when it writes the usage of a single call, and no empty ones', async () => {
+    const answer = sse('anthropic', SMALL, true);
+    const kept = await streamed('anthropic', [reporting(answer, { output_tokens_details: { thinking_tokens: 5, audio_tokens: 3 } })]);
+    expect(reportsIn(kept.text).at(-1)).toMatchObject({ output_tokens: 20, output_tokens_details: { thinking_tokens: 5, audio_tokens: 3 } });
+    const empty = await streamed('anthropic', [reporting(answer, { output_tokens_details: { thinking_tokens: 0 } })]);
+    expect(reportsIn(empty.text).at(-1)).not.toHaveProperty('output_tokens_details');
+  });
+
+  it('keeps them if only an earlier call reports them, and never above what the buyer counts', async () => {
+    const first = reporting(json('openai', { fresh: 1_000, output: 300 }, false), { completion_tokens_details: { audio_tokens: 300 } });
+    const { text } = await buffered('openai', [first, json('openai', { fresh: 1_000, output: 300 }, true)], { max_tokens: 50 });
+    const [usage] = reportsIn(text);
+    expect(usage!.completion_tokens).toBe(200);
+    expect(usage!.completion_tokens_details).toEqual({ audio_tokens: 200 });
+  });
+
+  it('adds up cache hits that a chat reports outside its details, where the billing reader sees them too', async () => {
+    const hits = (isAnswer: boolean, hit: number): string => reporting(json('openai', { fresh: 1_000 - hit, cached: hit, output: 20 }, isAnswer), { prompt_cache_hit_tokens: hit, prompt_cache_miss_tokens: 1_000 - hit });
+    const { text, cost } = await buffered('openai', [hits(false, 100), hits(true, 900)]);
+    expect(reportsIn(text)).toMatchObject([{ prompt_tokens: 2_000, prompt_tokens_details: { cached_tokens: 1_000 }, prompt_cache_hit_tokens: 1_000, prompt_cache_miss_tokens: 1_000 }]);
+    expect(cost).toBe(price({ fresh: 1_000, cached: 1_000, output: 40 }));
+  });
+
   it('counts a report that is spread over several data lines', async () => {
     const split = (body: string): string => body.replace('"usage":{', '"usage":\ndata: {');
     const { cost } = await streamed('openai', [split(sse('openai', SMALL, false)), split(sse('openai', SMALL, true))]);
@@ -1169,7 +1212,7 @@ describe.each(FORMATS)('what the buyer has locked for a request (%s)', (format) 
       requests.push(body);
       const mayCall = body.tools !== undefined && (body.tool_choice as Json | undefined)?.type !== 'none';
       // The limit and how the answer is sent are no part of the prompt.
-      const { [limit]: _limit, stream: _stream, ...prompt } = body;
+      const { [limit]: _limit, max_completion_tokens: _chatLimit, stream: _stream, ...prompt } = body;
       return upstream([write(format, { fresh: estimateTokensFromBytesSampled(encoder.encode(JSON.stringify(prompt))), output: Math.min(most, limitOf(body) || most) }, !mayCall)]);
     };
     return { ...inner, requests, handleRequest: async (req: SerializedHttpRequest) => next(req).handleRequest(req), handleRequestStream: (async (req, callbacks) => next(req).handleRequestStream!(req, callbacks)) as NonNullable<Provider['handleRequestStream']> };
@@ -1232,9 +1275,53 @@ describe('an output limit that what the buyer has locked pays for', () => {
   it('goes into the field the chat request uses, and is shared by its choices', () => {
     expect(withOutputLimit({ max_completion_tokens: 9_000 }, 'openai', 500)).toEqual({ max_completion_tokens: 500 });
     expect(withOutputLimit({ max_tokens: 100, max_completion_tokens: 9_000 }, 'openai', 500)).toEqual({ max_tokens: 100, max_completion_tokens: 500 });
-    expect(withOutputLimit({}, 'openai', 500)).toEqual({ max_tokens: 500 });
+    expect(withOutputLimit({}, 'openai', 500)).toEqual({ max_completion_tokens: 500 });
+    expect(withOutputLimit({}, 'openai', 500, 'max_tokens')).toEqual({ max_tokens: 500 });
+    expect(withOutputLimit({ max_completion_tokens: 9_000 }, 'openai', 500, 'max_tokens')).toEqual({ max_completion_tokens: 500 });
+    for (const [format, field] of [['anthropic', 'max_tokens'], ['openai-responses', 'max_output_tokens']] as const) expect(withOutputLimit({}, format, 500)).toEqual({ [field]: 500 });
     const usage = new LoopUsage('openai', encoder.encode('{"n":4}'), { n: 4 }, { usdc: 200_000n, pricing: { inputUsdPerMillion: 0, outputUsdPerMillion: 15 } });
-    expect(usage.limited({ n: 4 }, true)).toEqual({ n: 4, max_tokens: Math.floor((200_000 / 15 - 1_024) / 4) });
+    expect(usage.limited({ n: 4 }, true)).toEqual({ n: 4, max_completion_tokens: Math.floor((200_000 / 15 - 1_024) / 4) });
+  });
+
+  it.each([
+    ['max_completion_tokens', 'max_tokens', undefined],
+    ['max_tokens', 'max_completion_tokens', { chatOutputLimitField: 'max_tokens' as const }],
+  ])('goes into %s for a chat without one, whose upstream refuses %s', async (field, refused, options) => {
+    for (const write of [json, sse]) {
+      const answers = upstream([write('openai', SMALL, false), write('openai', SMALL, true)]);
+      const refusal = (req: SerializedHttpRequest): SerializedHttpResponse | undefined => (refused in (JSON.parse(decoder.decode(req.body)) as Json)
+        ? { requestId: req.requestId, statusCode: 400, headers: { 'content-type': 'application/json' }, body: encoder.encode('{"error":{"message":"Unsupported parameter"}}') }
+        : undefined);
+      const inner: Provider = {
+        ...answers,
+        handleRequest: async (req) => refusal(req) ?? answers.handleRequest(req),
+        handleRequestStream: async (req, callbacks) => refusal(req) ?? answers.handleRequestStream!(req, callbacks),
+      };
+      const req = { ...request('openai'), headers: { 'x-antseed-reserve-budget-usdc': '200000' } };
+      const response = write === json
+        ? await runAgentLoop(inner, req, () => AGENT, options)
+        : await runAgentLoopStream(inner, req, () => AGENT, { onResponseStart: () => {}, onResponseChunk: () => {} }, options);
+      expect(response.statusCode).toBe(200);
+      expect(decoder.decode(response.body)).toContain(ANSWER);
+      expect(answers.requests).toHaveLength(2);
+      for (const body of answers.requests) expect(body[field]).toBeGreaterThan(1_000);
+      expect(costOf(req, response)).toBe(price(SMALL, SMALL));
+    }
+  });
+
+  it('is not set for a Messages request that forbids to call tools: no second model call can follow', async () => {
+    for (const write of [json, sse]) {
+      // One answer of 8,000 tokens is $0.12, which leaves too little for the least of another.
+      const inner = upstream([write('anthropic', { fresh: 100, output: 8_000 }, true)]);
+      const req = { ...request('anthropic', { max_tokens: 8_000, tool_choice: { type: 'none' } }), headers: { 'x-antseed-reserve-budget-usdc': '125000' } };
+      const response = await (write === json
+        ? runAgentLoop(inner, req, () => AGENT)
+        : runAgentLoopStream(inner, req, () => AGENT, { onResponseStart: () => {}, onResponseChunk: () => {} }));
+      expect(inner.requests).toMatchObject([{ max_tokens: 8_000, tool_choice: { type: 'none' } }]);
+      expect(inner.requests[0]).not.toHaveProperty('tools');
+      expect(JSON.stringify(inner.requests[0])).not.toContain('You have internal tools');
+      expect(costOf(req, response)).toBeLessThanOrEqual(125_000);
+    }
   });
 
   it('keeps the thinking of a Messages request below it', () => {
