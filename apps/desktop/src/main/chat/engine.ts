@@ -104,6 +104,8 @@ export function registerPiChatHandlers({
   const gitBranches = new GitBranchCache();
   const activeRunsByConversation = new Map<string, ActiveRun>();
   const pendingRuns = new PendingRuns();
+  /** Ends every summary once the app begins to quit, also of a run that is still being set up. */
+  let quitting = new AbortController();
   const activeImageRunsByConversation = new Map<string, AbortController>();
   const pendingToolApprovals = new Map<string, { conversationId: string; resolve: (decision: ToolApprovalDecision) => void }>();
   /** Entries from the last successful `/v1/models` read, for telemetry context. */
@@ -338,6 +340,7 @@ export function registerPiChatHandlers({
     store,
     activeRunsByConversation,
     pendingRuns,
+    quitSignal: () => quitting.signal,
     configPath,
     sendToRenderer,
     appendSystemLog,
@@ -589,6 +592,8 @@ export function registerPiChatHandlers({
     getConversationModel: async (conversationId) => (await store.get(conversationId))?.service || null,
     sendMessageStream: async (conversationId, userMessage) => runStreamingPrompt(conversationId, userMessage),
     abort: abortConversations,
+    stopSummaries: () => quitting.abort(),
+    resumeSummaries: () => { quitting = new AbortController(); },
     resolveToolApproval,
     listModels: async () => {
       // Not the minute-long cache: the list narrows the moment Private turns on.

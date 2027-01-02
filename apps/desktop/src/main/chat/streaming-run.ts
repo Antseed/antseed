@@ -21,7 +21,7 @@ import {
   ModelRegistry,
   SettingsManager,
 } from '@mariozechner/pi-coding-agent';
-import type { AssistantMessage, AssistantMessageEvent, Message } from '@mariozechner/pi-ai';
+import type { AssistantMessage, AssistantMessageEvent, Message, UserMessage } from '@mariozechner/pi-ai';
 import { createBrowserPreviewTool, createStartDevServerTool } from './dev-tools.js';
 import { webFetchTool } from './web-fetch.js';
 import {
@@ -73,6 +73,7 @@ import {
   type ChatModel,
 } from './gateway-model.js';
 import { modelAcceptsImages, modelReasons, routeModeOf, splitPinnedModel } from '../../shared/pinned-model.js';
+import { compactionExtension, needsSummary, summarizeBeforeSend } from './chat-compaction.js';
 import { cutReplyGuard } from './cut-reply-guard.js';
 import { registerGatewayProvider } from './gateway-provider.js';
 import { createGatewayBashTool } from './gateway-bash-tool.js';
@@ -147,6 +148,8 @@ export type StreamingRunContext = {
    * preflight keeps the prompt from going out.
    */
   pendingRuns?: PendingRuns;
+  /** Aborted once the app begins to quit: no summary starts or goes on, a reply does. */
+  quitSignal: () => AbortSignal;
   configPath: string;
   sendToRenderer: (channel: string, payload: unknown) => void;
   appendSystemLog: (line: string) => void;
@@ -349,6 +352,7 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
     }
     const settingsManager = SettingsManager.create(chatWorkspaceDir, CHAT_AGENT_DIR);
     const cutReplies = cutReplyGuard(gatewayModel.maxTokens);
+    const summarySignal = () => AbortSignal.any([signal, ctx.quitSignal()]);
     const toolApprovalExtension = (pi: ExtensionAPI) => {
       pi.on('message_end', (event) => {
         if (event.message.role === 'assistant') cutReplies.replyEnded(event.message.stopReason);
@@ -403,7 +407,7 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
       agentDir: CHAT_AGENT_DIR,
       settingsManager,
       additionalSkillPaths: resolveBundledChatSkillPaths(),
-      extensionFactories: [toolApprovalExtension],
+      extensionFactories: [compactionExtension(summarySignal), toolApprovalExtension],
       systemPrompt: buildVprSystemPrompt(userSystemPrompt, chatWorkspaceDir, permissionMode),
     });
     await resourceLoader.reload();
@@ -444,6 +448,10 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
     ]);
 
     await setChatModel(session, gatewayModel);
+    // pi also summarizes a long chat after a reply, when this run has let go of it: Stop can't reach that summary, and
+    // written late it hides newer messages. So it is done before a message is sent instead.
+    const compaction = settingsManager.getCompactionSettings();
+    settingsManager.applyOverrides({ compaction: { enabled: false } });
     session.agent.sessionId = conversationId;
 
     const firstUserMessageText = getMessageText(session.messages.find((message) => message.role === 'user')) || trimmedMessage;
@@ -843,12 +851,16 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
       // during session setup lands here.
       if (signal.aborted) throw Object.assign(new Error('Request aborted'), { name: 'AbortError' });
       const promptText = [trimmedMessage, attachmentPromptText].filter((part) => part.length > 0).join('\n\n');
+      const images = effectiveAttachmentImages.length > 0 ? effectiveAttachmentImages : undefined;
+      // Saved only if the summary is stopped, with the privacy mode that a stopped reply would name.
+      const question: UserMessage & { meta: AiMessageMeta } = { role: 'user', content: [{ type: 'text', text: promptText || ' ' }, ...(images ?? [])], timestamp: Date.now(), meta: routeMeta() };
+      if (needsSummary(session, compaction, question)) await summarizeBeforeSend(session, question, summarySignal(), appendSystemLog);
       const chatRun = trackChatRun((peerId, servedModel) => {
         const peerName = sellerName(peerId);
         servedPeer = { peerId, ...(peerName ? { peerName } : {}), ...(servedModel ? { servedModel } : {}) };
         answeringPeerId = peerId;
         emitRunEvent('chat:ai-reply-meta', { conversationId, meta: { service: replyModel, ...routeMeta() } });
-      }, () => session.prompt(promptText || ' ', { images: effectiveAttachmentImages.length > 0 ? effectiveAttachmentImages : undefined }));
+      }, () => session.prompt(promptText || ' ', { images }));
       await chatRun.result;
       // No tokens counted is the sign, but some sellers never report them, so the stream decides.
       const candidate = replyEnd.candidate;

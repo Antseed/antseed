@@ -235,6 +235,7 @@ if (!IS_SAFE_STORAGE_EXPORT) {
 }
 
 async function stopDesktopServices(): Promise<void> {
+  piChatEngine.stopSummaries();
   await Promise.all([
     telegramBridge.stop(),
     // The gateway stops even if restoring the apps' configs failed.
@@ -251,6 +252,7 @@ async function stopDesktopServices(): Promise<void> {
  * it and the Telegram bridge resumes.
  */
 async function resumeDesktopServices(): Promise<void> {
+  piChatEngine.resumeSummaries();
   resumeConnectedAppsAfterAbortedQuit();
   try {
     await reopenLocalGateway();
