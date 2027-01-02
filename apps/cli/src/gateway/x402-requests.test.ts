@@ -874,6 +874,14 @@ test('requests without an API key take up 64 MiB of memory at most, also while t
   assert.equal((await ask(null, {}, { authorization: `Bearer ${secret}` })).status, 200)
   sending.destroy()
   await waitFor(() => logged.at(-1) === 'gateway did not answer a sold request: aborted')
+  // Nor is a client waited for that takes longer than half a minute.
+  const { setTimeout } = globalThis
+  const { mock: shorter } = t.mock.method(globalThis, 'setTimeout', (end: () => void, ms: number) => setTimeout(end, ms === 30_000 ? 50 : ms))
+  const stalled = await upload(null)
+  await waitFor(() => stalled.destroyed && logged.at(-1) === 'gateway did not answer a sold request: the client took too long to send it')
+  shorter.restore()
+  const timers = () => process.getActiveResourcesInfo().filter((kind) => kind === 'Timeout').length
+  const waiting = timers()
   // One that is answered takes up room until then, and none later, whatever its answer is.
   const answering = holdBack('buyer')
   const asking = ask('alice-1')
@@ -884,6 +892,8 @@ test('requests without an API key take up 64 MiB of memory at most, also while t
   const endless = new PassThrough()
   endless.write('x'.repeat(FILE.maxInputBytes + 1))
   for (const [body, status] of [['x'.repeat(1_000_000), 413], [{}, 402], [endless, 413], [{}, 402], [{ n: 3 }, 400], [{}, 402]] as const) assert.equal((await ask(null, body)).status, status)
+  // Nor does that time limit keep them in memory.
+  assert.equal(timers(), waiting)
 })
 
 test('an answer takes up the place and the memory of its request until its client has read it, or for a minute', async (t) => {

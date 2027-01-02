@@ -40,6 +40,8 @@ const MAX_UNPAID_ANSWERS = 4
 const MAX_ANSWER_BYTES = 4 * 1024 * 1024
 /** What the stored answers can take up: they must not fill the disk, which the gateway needs for its other data. */
 const MAX_STORED_BYTES = 1024 ** 3
+/** How long a client can take to send its request, which takes up memory until then. */
+const UPLOAD_TIMEOUT_MS = 30_000
 /** How long a client can take to read its answer, which takes up memory until then. */
 const SEND_TIMEOUT_MS = 60_000
 /** How long a stopping gateway waits for payments that still settle: less than the 30 seconds of slack in `SERVICE_STOP_TIMEOUT_S`. */
@@ -204,7 +206,8 @@ export class X402Requests {
     this._reservedBytes += reserved
     try {
       if (this._reservedBytes > MAX_BODY_BYTES) throw new Error(`there is no room for another request in ${MAX_BODY_BYTES} bytes`)
-      const body = await readBody(req, maxBytes)
+      const late = setTimeout(() => req.destroy(new Error('the client took too long to send it')), UPLOAD_TIMEOUT_MS)
+      const body = await readBody(req, maxBytes).finally(() => clearTimeout(late))
       if (!body) return sendError(res, 413, 'invalid_request_error', 'request_too_large', `Requests without an API key are limited to ${maxBytes} bytes`)
       const request = parseJsonBody(body, req.headers['content-type'])
       const quote = this._quote(req.headers, request)
