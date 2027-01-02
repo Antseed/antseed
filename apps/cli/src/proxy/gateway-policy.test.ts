@@ -1761,6 +1761,72 @@ for (const { title, buyerInputCap, caps, low, high, status } of [
   })
 }
 
+// An automatic edit needs a seller that takes an image, so its refusal is the 422 of a missing capability.
+for (const { named, path, type, refused, body } of [
+  { named: 'as `service`', path: 'generations', type: 'application/json', refused: 502, body: (model: string) => JSON.stringify({ service: model, prompt: 'An ant' }) },
+  { named: 'as `model`', path: 'generations', type: 'application/json', refused: 502, body: (model: string) => JSON.stringify({ model, prompt: 'An ant' }) },
+  {
+    named: 'in a form', path: 'edits', type: 'multipart/form-data; boundary=edit', refused: 422,
+    body: (model: string) => [
+      '--edit', 'Content-Disposition: form-data; name="model"', '', model,
+      '--edit', 'Content-Disposition: form-data; name="image"; filename="ant.png"', 'Content-Type: image/png', '', 'PNG', '--edit--', '',
+    ].join('\r\n'),
+  },
+]) {
+  for (const { price, defaultInput, serviceInput, served } of [
+    { price: 'over it is refused', defaultInput: 1, serviceInput: 101, served: false },
+    { price: 'within it is served', defaultInput: 110, serviceInput: 0.5, served: true },
+  ]) {
+    test(`the buyer's own max price judges the model a request names ${named}: one ${price}, whatever its provider's default price`, async (t) => {
+      const low = { inputUsdPerMillion: 0.5, outputUsdPerMillion: 10 }
+      const high = { inputUsdPerMillion: defaultInput, outputUsdPerMillion: 1 }
+      const services = { 'img-model': { supportedParameters: ['image'] } }
+      const seller: PeerInfo = {
+        ...makeTwoProviderImagePeer(low, high),
+        providerPricing: { low: { defaults: low }, high: { defaults: high, services: { 'img-model': { inputUsdPerMillion: serviceInput, outputUsdPerMillion: 1 } } } },
+        providerServiceCapabilities: { low: { services }, high: { services } },
+      }
+      const h = await startHarness(t, [seller])
+      ;(h.proxy as any)._node.router = await localPlugin.createRouter({
+        ANTSEED_MAX_PRICING_JSON: JSON.stringify({ defaults: { inputUsdPerMillion: 100, outputUsdPerMillion: 100 } }),
+      })
+      const send = async (model: string, headers: Record<string, string> = {}) => (await fetch(`${h.url}/v1/images/${path}`, {
+        method: 'POST', body: body(model),
+        headers: { 'content-type': type, ...withPolicy({ maxOutputUsdPerMillion: 2, maxImageUsdPerImage: 0.05 }), ...headers },
+      })).status
+      assert.deepEqual({
+        automatic: await send('img-model'),
+        pinned: await send('img-model', { 'x-antseed-pin-peer': seller.peerId }),
+        pinnedByModel: await send(`${seller.peerId}@img-model`),
+      }, served ? { automatic: 200, pinned: 200, pinnedByModel: 200 } : { automatic: refused, pinned: 502, pinnedByModel: 502 })
+      assert.deepEqual(h.dispatched.map((entry) => [entry.headers['x-antseed-provider'], entry.headers['content-type']]), served ? Array(3).fill(['high', type]) : [])
+      // The seller gets the body as it was sent, not the copy the price was checked on. (Reading a `<peerId>@<model>` name rewrites it.)
+      assert.deepEqual(h.dispatched.slice(0, 2).map((entry) => Buffer.from(entry.body!).toString()), served ? Array(2).fill(body('img-model')) : [])
+    })
+  }
+}
+
+test('a policy without price caps adds no offer preference to route planning', async (t) => {
+  const { proxy } = await startHarness(t, [])
+  assert.equal(proxy['_withinPriceCaps']({ requireTee: true }), undefined)
+  for (const caps of [{ maxInputUsdPerMillion: 0 }, { maxOutputUsdPerMillion: 1 }, { maxCachedInputUsdPerMillion: 1 }, { maxImageUsdPerImage: 1 }]) {
+    assert.equal(typeof proxy['_withinPriceCaps'](caps), 'function')
+  }
+})
+
+test('a free route stays the fallback, with or without a protocol, when no offer is preferred', () => {
+  const service = { services: { 'gpt-5': ['openai-chat-completions' as const] } }
+  const seller: PeerInfo = {
+    ...makePeer('a', { input: 0, output: 0, trust: 80 }),
+    providers: ['paid', 'free'],
+    providerPricing: { paid: { defaults: { inputUsdPerMillion: 5, outputUsdPerMillion: 5 } }, free: { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } } },
+    providerServiceApiProtocols: { paid: service, free: service },
+  }
+  for (const protocol of ['openai-chat-completions', null] as const) {
+    assert.equal(resolvePeerRoutePlan(seller, protocol, 'gpt-5', null, { preferFreeRoutes: true, preferOffer: () => false })?.provider, 'free', String(protocol))
+  }
+})
+
 test('a text seller\'s offer within the price caps is used and listed when its cheaper one is over them', async (t) => {
   const seller: PeerInfo = {
     ...makePeer('a', { input: 0, output: 0, trust: 80 }),

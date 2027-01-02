@@ -111,6 +111,7 @@ import {
   substituteRoutedModelAlias,
   overrideRoutedModelInBody,
   rewriteRoutedServiceInBody,
+  withPolicyModel,
   withProviderHeader,
   ROUTED_MODEL_ALIAS,
   SYSTEM_PROXY_SOURCE_HEADER,
@@ -2114,7 +2115,10 @@ export class BuyerProxy {
 
   /** Lets route planning pick, among one seller's offers, one within the policy's price caps when it has one. */
   private _withinPriceCaps(requestPolicy: RoutingPolicy | null): RoutePlanOptions['preferOffer'] {
-    if (!requestPolicy) return undefined
+    if (!requestPolicy || [
+      requestPolicy.maxInputUsdPerMillion, requestPolicy.maxOutputUsdPerMillion,
+      requestPolicy.maxCachedInputUsdPerMillion, requestPolicy.maxImageUsdPerImage,
+    ].every((cap) => cap === undefined)) return undefined
     const includeFreeOnlyPricing = isFreeOnlyPolicy(requestPolicy)
     return (peer, offer, targetProtocol) =>
       pricingExclusionReasons(requestPolicy, this._policyFacts(peer, offer, { includeFreeOnlyPricing, targetProtocol })).length === 0
@@ -2253,11 +2257,12 @@ export class BuyerProxy {
     const speechCharacters = typeof speechBody?.['input'] === 'string' ? [...speechBody['input']].length : null
     const freeOnlyPlan = isFreeOnlyPolicy(effectivePolicy)
     // Reuse one body rewrite per distinct alias spelling so multipart uploads are not copied per seller.
-    const rewrittenByService = new Map<string, SerializedHttpRequest>()
-    const routedRequestFor = (serviceId: string): SerializedHttpRequest => {
+    const rewrittenByService = new Map<string, { routed: SerializedHttpRequest; judged: SerializedHttpRequest }>()
+    const routedRequestFor = (serviceId: string): { routed: SerializedHttpRequest; judged: SerializedHttpRequest } => {
       let cached = rewrittenByService.get(serviceId)
       if (!cached) {
-        cached = withRoutedModel(request, serviceId)
+        const routed = withRoutedModel(request, serviceId)
+        cached = { routed, judged: withPolicyModel(routed, serviceId) }
         rewrittenByService.set(serviceId, cached)
       }
       return cached
@@ -2291,15 +2296,15 @@ export class BuyerProxy {
         verdict.reasons.push('flagged: reported usage it could not have served')
         continue
       }
-      const requestForPolicy = routedRequestFor(plan.serviceId)
+      const { routed, judged } = routedRequestFor(plan.serviceId)
       // Price policy against the provider this route sends through, not the router's own pick.
-      const policyRequest = withProviderHeader(requestForPolicy, plan.provider)
+      const policyRequest = withProviderHeader(judged, plan.provider)
       if (!peerAllowedByPolicy(policyRouter, policyRequest, peer)) {
         verdict.reasons.push(buyerConfigReason(policyRouter?.explainPolicyRejection?.(policyRequest, peer) ?? 'outside buyer pricing/reputation limits'))
         continue
       }
       const nativeBillingReason = freeOnlyPlan
-        ? this._nativeBillingExclusion(peer, policyRequest, plan.selection?.requiresTransform === true)
+        ? this._nativeBillingExclusion(peer, withProviderHeader(routed, plan.provider), plan.selection?.requiresTransform === true)
         : null
       routeCandidates.push({
         offer,
@@ -6174,8 +6179,9 @@ export class BuyerProxy {
         }))
       }
     }
-    // As in automatic routing, price the provider this request is sent through, not the router's own pick.
-    if (!peerAllowedByPolicy(policyRouter, selectedPlan ? withProviderHeader(pinnedRequest, selectedPlan.provider) : pinnedRequest, selectedPeer)) {
+    // As in automatic routing, price the provider and service this request is sent as, not the router's own pick.
+    const judgedRequest = pinnedServiceId ? withPolicyModel(pinnedRequest, pinnedServiceId) : pinnedRequest
+    if (!peerAllowedByPolicy(policyRouter, selectedPlan ? withProviderHeader(judgedRequest, selectedPlan.provider) : judgedRequest, selectedPeer)) {
       log(`Pinned peer ${selectedPeer.peerId.slice(0, 12)}... filtered out by buyer routing policy`)
       return dispatchFailure(502, { 'content-type': 'text/plain' },
         `Pinned peer ${selectedPeer.peerId.slice(0, 12)}... is outside your buyer routing policy. `

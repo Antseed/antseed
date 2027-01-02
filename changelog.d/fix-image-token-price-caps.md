@@ -5,3 +5,4 @@
 - Node: a service of a provider that sets no cached-input price is no longer shown, or refused by a price limit, at the cached-input price of another provider of the same seller.
 - CLI: when a seller offers a model through more than one provider or under more than one name, a request under a routing policy's price limits now uses an offer within them, where it used to be refused if the seller's cheapest offer was over one.
 - CLI: a pinned request is now held to the buyer's own max price at the provider it is sent through. When a seller had more than one, another provider's price could be checked instead.
+- CLI: the buyer's own max price now judges a request by the price of the model it asks for when the request names it as `service` or in a form, such as an image edit. The provider's default price was checked before.

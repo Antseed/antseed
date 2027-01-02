@@ -537,6 +537,7 @@ export function resolvePeerRoutePlan(
       for (const includeFailing of healthPasses) {
         let fallback: PeerProtocolRoutePlan | null = null
         let capableFallback: PeerProtocolRoutePlan | null = null
+        let freeFallback: PeerProtocolRoutePlan | null = null
         for (const provider of candidates) {
           const offers = findAdvertisedServiceOffers(peer, provider, requestedService, includeFailing)
           if (offers.length === 0) continue
@@ -552,9 +553,11 @@ export function resolvePeerRoutePlan(
           if (!chosen) continue
           const plan: PeerProtocolRoutePlan = { provider, selection: null, serviceId: chosen.serviceId }
           if (isCapable && (!preferFreeRoutes || freeOffers.length > 0) && preferred.length > 0) return plan
+          if (freeOffers.length > 0 && isCapable && !freeFallback) freeFallback = plan
           if (isCapable && !capableFallback) capableFallback = plan
           if (!fallback) fallback = plan
         }
+        if (freeFallback) return freeFallback
         if (capableFallback) return capableFallback
         if (fallback) return fallback
       }

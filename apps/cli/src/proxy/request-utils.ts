@@ -340,6 +340,23 @@ export function withProviderHeader(request: SerializedHttpRequest, provider: str
   return { ...request, headers }
 }
 
+/**
+ * A copy for the buyer router's policy check, never sent: a router reads the service only from a JSON `model`,
+ * while billing also reads it from `service` and from a multipart form. A native video create always has `model`.
+ */
+export function withPolicyModel(request: SerializedHttpRequest, serviceId: string): SerializedHttpRequest {
+  const fields = nativeVideoRoute(request) ? null : extractRequestBodyFields(request.headers, request.body)
+  if (!fields || (fields['model'] === serviceId && getHeader(request.headers, 'content-type').toLowerCase().includes('application/json'))) {
+    return request
+  }
+  const headers = Object.fromEntries(Object.entries(request.headers).filter(([name]) => !/^content-(type|length)$/i.test(name)))
+  return {
+    ...request,
+    headers: { ...headers, 'content-type': 'application/json' },
+    body: new TextEncoder().encode(JSON.stringify({ ...fields, model: serviceId })),
+  }
+}
+
 function rewriteMultipartServiceField(
   body: Uint8Array,
   contentType: string,
