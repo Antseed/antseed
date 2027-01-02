@@ -9,7 +9,8 @@ import {
   parseServiceCapabilitiesJson,
   parseServicePricingJson,
 } from '@antseed/provider-core';
-import { APPROVED_SPARK_BOOTS, isChargeablePrice, parseSealedSparkReferences, type SealedSparkReference } from '@antseed/node/worker-e2e';
+import { SEALED_SPARK_BOOTS } from '@antseed/sealed-boots';
+import { isChargeablePrice, parseSealedSparkReferences, type SealedSparkReference } from '@antseed/node/worker-e2e';
 import { WorkerLedger } from './ledger.js';
 import { NanoMdmAttestor, parseDeviceBindings } from './mdm.js';
 import { parseModelPins } from './model-pins.js';
@@ -66,6 +67,11 @@ export function readSealedSparks(path: string | undefined): SealedSparkReference
   return path ? parseSealedSparkReferences(readFileSync(path, 'utf-8'), 'COLONY_POOL_SEALED_SPARKS') : [];
 }
 
+/** Every sealed Spark reference the pool trusts: the published boot records, then the operator's. */
+export function trustedSealedSparks(path: string | undefined): SealedSparkReference[] {
+  return [...SEALED_SPARK_BOOTS, ...readSealedSparks(path)];
+}
+
 /** Parse COLONY_POOL_MODELS: `service=repo@revision[#sha256],…`, each for a service the pool sells. */
 export function parseModels(raw: string | undefined, catalog: readonly string[]): Map<string, string> {
   return parseModelPins(raw, catalog, 'COLONY_POOL_MODELS', 'ANTSEED_ALLOWED_SERVICES', true);
@@ -89,7 +95,7 @@ const plugin: AntseedProviderPlugin = {
     { key: 'COLONY_POOL_PROTOCOL_FEE_BPS', label: 'Protocol Fee', type: 'number', required: false, default: DEFAULT_PROTOCOL_FEE_BPS, description: 'Only without COLONY_POOL_RPC_URL: the AntseedChannels protocol fee in basis points, for the local earnings estimate workers see (400 = 4%, Base mainnet\'s). With COLONY_POOL_RPC_URL it is read from the Channels contract (PLATFORM_FEE_BPS) instead' },
     { key: 'COLONY_POOL_ALLOWED_WORKERS', label: 'Allowed Workers', type: 'string[]', required: false, description: 'Worker addresses allowed to join (empty = anyone)' },
     { key: 'COLONY_POOL_WORKER_PRIORITY', label: 'Worker Priority', type: 'string[]', required: false, description: 'Weights for ranking workers, as address=weight (default 1; 2 doubles its score; 0 never routes to it)' },
-    { key: 'COLONY_POOL_SEALED_SPARKS', label: 'Sealed Spark References', type: 'string', required: false, description: 'Path to a JSON file listing references of sealed DGX Sparks ({chips, bootPcrs, files, dataPaths}). Only a worker that proves it is one of them joins; this package ships none, so without the file no worker joins' },
+    { key: 'COLONY_POOL_SEALED_SPARKS', label: 'Sealed Spark References', type: 'string', required: false, description: 'Path to a JSON file listing your own references of sealed DGX Sparks ({chips, bootPcrs, files, dataPaths}), beside the published ones (@antseed/sealed-boots). A Spark joins only if it proves it is one of them' },
     { key: 'COLONY_POOL_MDM_URL', label: 'MDM URL', type: 'string', required: false, description: 'Your NanoMDM server (you run it, Macs enroll in it). Without it no Mac can join: a Mac proves itself with Apple\'s device attestation beside its app\'s report' },
     { key: 'COLONY_POOL_MDM_API_KEY', label: 'MDM API Key', type: 'secret', required: false, description: 'NanoMDM API key' },
     { key: 'COLONY_POOL_MDM_WEBHOOK_PORT', label: 'MDM Webhook Port', type: 'number', required: false, default: DEFAULT_MDM_WEBHOOK_PORT, description: 'Port NanoMDM posts command results to, behind an HTTPS proxy or private tunnel' },
@@ -168,8 +174,8 @@ const plugin: AntseedProviderPlugin = {
         log: (line) => console.log(line),
       })
       : null;
-    const sealedSparks = readSealedSparks(config['COLONY_POOL_SEALED_SPARKS'] || undefined);
-    if (!deviceAttestor && sealedSparks.length === 0 && APPROVED_SPARK_BOOTS.length === 0) {
+    const sealedSparks = trustedSealedSparks(config['COLONY_POOL_SEALED_SPARKS'] || undefined);
+    if (!deviceAttestor && sealedSparks.length === 0) {
       throw new Error('[colony-pool] no worker could join: Macs need COLONY_POOL_MDM_URL, and no boot record of a sealed DGX Spark is shipped or named in COLONY_POOL_SEALED_SPARKS');
     }
     const verifyOnJoin = parseBooleanSetting(config['COLONY_POOL_VERIFY_ON_JOIN'], 'COLONY_POOL_VERIFY_ON_JOIN', true);

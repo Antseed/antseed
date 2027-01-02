@@ -121,6 +121,7 @@ An area's **Ask first** line lists changes to raise before you write them: with 
 | `packages/provider-core` (guide) | Building blocks for provider plugins (`BaseProvider`, `HttpRelay`) |
 | `packages/router-core` (guide) | Peer scoring and the routing-service client |
 | `packages/web-sdk` (guide) | Browser buyer |
+| `packages/sealed-boots` | Published boot records of sealed machines, each marked with its kind, loaded by the CLI buyer and the colony pool plugin |
 | `packages/telemetry` (guide) | The privacy boundary for product telemetry |
 | `packages/contracts` (guide) | Solidity contracts (Foundry): who holds funds, policy slots, deployments |
 | `packages/fingerprints` (guide), `model-verifier` (guide) | Model verification math; standalone KBF model verifier |
