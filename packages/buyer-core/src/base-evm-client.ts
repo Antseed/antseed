@@ -209,17 +209,26 @@ export class StaggeredFallbackProvider extends FallbackProvider {
 
   override async _perform<T = unknown>(req: PerformActionRequest): Promise<T> {
     if (req.method === 'broadcastTransaction') return super._perform(req);
+    return this._readInTurn((provider) => this._translatePerform(provider, req) as Promise<T>, req.method !== 'chainId');
+  }
+
+  /** One JSON-RPC read that ethers has no call for, from the backends in turn like any other read. */
+  send<T = unknown>(method: string, params: unknown[]): Promise<T> {
+    return this._readInTurn((provider) => (provider as JsonRpcProvider).send(method, params) as Promise<T>);
+  }
+
+  private async _readInTurn<T>(read: (provider: AbstractProvider) => Promise<T>, checkChain = true): Promise<T> {
     const configs = [...this.providerConfigs].sort((a, b) => a.priority - b.priority);
     const stallMs = Math.min(...configs.map((config) => config.stallTimeout));
     // ethers checks that every backend is on one chain before it reads. Here each backend is
     // checked on its own, so a stalled one doesn't hold the others up: a backend on another
     // chain (a misconfigured fallback) fails like one that is down.
-    const chainId = req.method === 'chainId' ? null : await this._expectedChainId();
+    const chainId = checkChain ? await this._expectedChainId() : null;
     return firstAnswer(configs.map((config) => async () => {
       if (chainId !== null && await this._backendChainId(config.provider) !== chainId) {
         throw makeError('RPC backend is on another chain', 'NETWORK_ERROR', { event: 'changed' });
       }
-      return this._translatePerform(config.provider, req) as Promise<T>;
+      return read(config.provider);
     }), stallMs);
   }
 

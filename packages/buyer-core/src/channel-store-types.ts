@@ -84,6 +84,12 @@ export interface StoredChannel {
   replacedReserve?: Pick<StoredChannel,
     | 'deadline' | 'latestBuyerSig' | 'reserveSalt' | 'initialReserveAmount' | 'reserveMaxAmount' | 'latestReserveAuthSig'
     | 'latestReserveDeadline' | 'reserveAuthPending' | 'confirmedReserveAmount' | 'highestReserveAmount'> | null;
+  /**
+   * Buyer side, with a total budget: what the closed channel cost, as of a
+   * finalized block, so that a restart need not read it again. Holds only for
+   * the chain and Channels contract it was read from.
+   */
+  finalCost?: { deployment: string; settledAmount: string } | null;
   /** One-off channels only: requestId of the single request this channel pays for. */
   oneOffRequestId?: string | null;
   /**

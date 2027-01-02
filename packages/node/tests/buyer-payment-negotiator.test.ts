@@ -76,6 +76,11 @@ function createMockBpm(): BuyerPaymentManager & Record<string, unknown> {
     const committed = BigInt(bpm.getActiveSession(channel.peerId)?.authMax ?? '0');
     return committed > inMemory ? committed : inMemory;
   });
+  // Like the manager: the highest deposit it was told of, or the stored one.
+  bpm.getChannelDeposit = vi.fn((channel: StoredChannel) => {
+    const told = vi.mocked(bpm.reconcileReserveAmount).mock.calls.map(([, deposit]) => deposit);
+    return [...told, BigInt(channel.confirmedReserveAmount ?? '0')].reduce((most, deposit) => (deposit > most ? deposit : most));
+  });
   return bpm;
 }
 

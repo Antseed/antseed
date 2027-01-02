@@ -1,4 +1,4 @@
-import { type AbstractSigner, Contract, ethers, isHexString } from 'ethers';
+import { type AbstractProvider, type AbstractSigner, Contract, ethers, isHexString, type JsonRpcProvider } from 'ethers';
 import { BaseEvmClient, isContractRevert } from './base-evm-client.js';
 
 export interface ChannelsClientConfig {
@@ -54,6 +54,13 @@ const SELLER_FACADE_PROBE_ABI = [
 export interface CloseRequestedEvent {
   channelId: string;
   buyer: string;
+}
+
+/** A block to read a channel as of (see `ChannelsClient.getSession`). */
+export interface BlockRead {
+  number: number;
+  hash: string;
+  timeSec: number;
 }
 
 /** The channels contract reads go to, and whether the facade probe answered. */
@@ -208,8 +215,9 @@ export class ChannelsClient extends BaseEvmClient {
 
   /** The channel as of the latest block, or as of the block with this hash: an RPC that does not have that one fails the read. */
   async getSession(channelId: string, blockHash?: string): Promise<ChannelInfo> {
-    const contract = new Contract(await this.readAddress, CHANNELS_ABI, this._provider);
-    const result = await contract.getFunction('channels')(channelId, ...(blockHash === undefined ? [] : [{ blockTag: blockHash }]));
+    const result = blockHash === undefined
+      ? await new Contract(await this.readAddress, CHANNELS_ABI, this._provider).getFunction('channels')(channelId)
+      : await this._channelAt(channelId, blockHash);
     return {
       buyer: result[0],
       seller: result[1],
@@ -223,10 +231,29 @@ export class ChannelsClient extends BaseEvmClient {
     };
   }
 
+  /** Names the block as EIP-1898 says. ethers would send the bare hash, which an RPC that follows the standard refuses. */
+  private async _channelAt(channelId: string, blockHash: string): Promise<ethers.Result> {
+    const iface = new ethers.Interface(CHANNELS_ABI);
+    const raw = await (this._provider as AbstractProvider & Pick<JsonRpcProvider, 'send'>).send('eth_call', [
+      { to: await this.readAddress, data: iface.encodeFunctionData('channels', [channelId]) },
+      { blockHash, requireCanonical: true },
+    ]) as string;
+    return iface.decodeFunctionResult('channels', raw);
+  }
+
   /** The newest block that cannot be reorganized away, with its own time: the clock the contract checks deadlines against. */
-  async getFinalizedBlock(): Promise<{ number: number; hash: string; timeSec: number }> {
-    const block = await this._provider.getBlock('finalized');
-    if (!block || !isHexString(block.hash, 32)) throw new Error('The finalized block could not be read');
+  getFinalizedBlock(): Promise<BlockRead> {
+    return this._readBlock('finalized');
+  }
+
+  /** The newest block an RPC has, which can still be reorganized away. */
+  getLatestBlock(): Promise<BlockRead> {
+    return this._readBlock('latest');
+  }
+
+  private async _readBlock(tag: 'finalized' | 'latest'): Promise<BlockRead> {
+    const block = await this._provider.getBlock(tag);
+    if (!block || !isHexString(block.hash, 32)) throw new Error(`The ${tag} block could not be read`);
     return { number: block.number, hash: block.hash, timeSec: block.timestamp };
   }
 

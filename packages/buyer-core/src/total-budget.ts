@@ -1,11 +1,14 @@
-import { closureFromChain, type ChainReading } from './channel-reconcile.js';
+import { closedOnChain, closureFromChain, type ChainReading } from './channel-reconcile.js';
 import { classifyOnChainChannel } from './channel-session-state.js';
 import { CHANNEL_STATUS, type StoredChannel } from './channel-store-types.js';
-import type { ChannelsClient } from './channels-client.js';
+import type { BlockRead, ChannelsClient } from './channels-client.js';
 import { debugWarn } from './debug.js';
 import { buyerFault, faultCodeOf } from './errors.js';
 
 type Limit = 'reserve' | 'spend';
+
+/** How many channels are read from the chain at once. */
+const READS_AT_ONCE = 4;
 
 /** The chain reads a total budget needs to see how a channel ended. */
 export type BudgetChannelReader = Pick<ChannelsClient, 'getSession' | 'getFinalizedBlock'>;
@@ -43,17 +46,17 @@ export function seeDeposit(seen: Map<string, bigint>, channelId: string, deposit
  * channels, so it holds across sellers, replaced channels and restarts.
  *
  * A channel counts with its whole signed reserve until the chain shows it
- * closed in a finalized block, and with what it settled from then on. A newer
- * block can still be reorganized away. The stored status alone frees nothing: a
- * channel is also retired locally while still open on-chain, or on the seller's
- * word that it closed it.
+ * closed in a finalized block, and with what it settled from then on, which is
+ * stored for the next start. A newer block can still be reorganized away. The
+ * stored status alone frees nothing: a channel is also retired locally while
+ * still open on-chain, or on the seller's word that it closed it.
  *
  * A channel of uncertain reserve (see `hasUncertainReserve`) allows no reserve
  * at all, not even its own, until it is closed for good: a top-up signed for it
  * can still land, or has and the RPC is behind, so no read bounds its cost.
  */
 export class TotalBudget {
-  /** channelId -> the last finalized reading of a retired channel. */
+  /** channelId -> the last finalized reading. */
   private readonly _readings = new Map<string, ChainReading>();
   /** What is being signed and not stored yet. */
   private readonly _claims = new Set<{ readonly limit: Limit; readonly channelId: string; readonly amount: bigint }>();
@@ -62,10 +65,13 @@ export class TotalBudget {
   constructor(
     private readonly _cap: bigint,
     private readonly _channels: () => StoredChannel[],
-    /** Keep a deposit seen on-chain as the channel's highest reserve. */
-    private readonly _storeDeposit: (row: StoredChannel, deposit: bigint) => Promise<unknown>,
+    /** Store what the chain showed of a channel. */
+    private readonly _store: (row: StoredChannel, fields: Pick<StoredChannel, 'highestReserveAmount' | 'finalCost'>) => Promise<unknown>,
     /** channelId -> the highest deposit the chain showed (see `seeDeposit`). Counted from the moment it is read, whether or not it could be stored. */
-    private readonly _seen: Map<string, bigint>,
+    private readonly _seen: ReadonlyMap<string, bigint>,
+    private readonly _see: (channelId: string, deposit: bigint) => unknown,
+    /** The chain and Channels contract that are read. */
+    private readonly _deployment: string,
   ) {}
 
   setChannelReader(reader: BudgetChannelReader): void {
@@ -73,13 +79,18 @@ export class TotalBudget {
   }
 
   /**
-   * Read how retired channels ended, all as of the finalized block and by its
-   * own time. One that cannot be read keeps counting with its whole reserve.
+   * Read how channels ended, all as of the finalized block and by its own time.
+   * One that cannot be read keeps counting with its whole reserve. Of the active
+   * ones only those a seller has several of: a closed one stays active as long
+   * as an older one is open (see `reconcileStoredChannels`).
    */
   async refresh(): Promise<void> {
     await this.storeSeen();
     if (!this._reader) return;
-    await this._readEndings(this._reader, this._channels().filter((row) => row.status !== CHANNEL_STATUS.ACTIVE && this._finalCost(row) === undefined));
+    const rows = this._channels();
+    const active = rows.filter((row) => row.status === CHANNEL_STATUS.ACTIVE);
+    await this._readEndings(this._reader, rows.filter((row) => this._finalCost(row) === undefined
+      && (row.status !== CHANNEL_STATUS.ACTIVE || active.some((other) => other !== row && other.peerId === row.peerId))));
     // Again what could not be stored just now: the next step may need the chain.
     await this.storeSeen();
   }
@@ -87,38 +98,55 @@ export class TotalBudget {
   /** Store the deposits an earlier write failed to, or a restart forgets them. Needs no chain, so it goes before any check that does. */
   async storeSeen(): Promise<void> {
     for (const row of this._channels()) {
-      await this._keepDeposit(row, 0n).catch((err: unknown) => {
+      if (!this._holdsMoreThanStored(row)) continue;
+      await this._storeDeposit(row).catch((err: unknown) => {
         debugWarn(`[TotalBudget] Could not store what channel ${row.sessionId.slice(0, 18)}... holds: ${err instanceof Error ? err.message : err}`);
       });
     }
   }
 
-  /** Count a deposit and store the highest one seen, also one that an earlier write failed to. */
-  private async _keepDeposit(row: StoredChannel, deposit: bigint): Promise<void> {
-    const highest = seeDeposit(this._seen, row.sessionId, deposit);
-    if (highest > maxOf(reservesOf(row))) await this._storeDeposit(row, highest);
+  private _holdsMoreThanStored(row: StoredChannel): boolean {
+    return (this._seen.get(row.sessionId) ?? 0n) > maxOf(reservesOf(row));
+  }
+
+  private async _storeDeposit(row: StoredChannel): Promise<void> {
+    await this._store(row, { highestReserveAmount: this._seen.get(row.sessionId)!.toString() });
   }
 
   private async _readEndings(reader: BudgetChannelReader, unread: StoredChannel[]): Promise<void> {
     if (unread.length === 0) return;
-    let block: Awaited<ReturnType<BudgetChannelReader['getFinalizedBlock']>>;
+    let block: BlockRead;
     try {
       block = await reader.getFinalizedBlock();
     } catch (err) {
       debugWarn(`[TotalBudget] Could not read how channels ended: ${err instanceof Error ? err.message : err}`);
       return;
     }
-    for (const row of unread) {
-      // Each on its own: one that cannot be read or stored must not hide what the next ones hold.
-      try {
-        // By its hash: another RPC can have a different block of that number.
-        const state = classifyOnChainChannel(await reader.getSession(row.sessionId, block.hash));
-        this._readings.set(row.sessionId, { state, readAtSec: block.timeSec });
-        // At once: the latest block may not be readable, or come from an RPC behind this one.
-        if (state.exists && this._finalCost(row) === undefined) await this._keepDeposit(row, state.channel.deposit);
-      } catch (err) {
-        debugWarn(`[TotalBudget] Could not read and store how channel ${row.sessionId.slice(0, 18)}... ended: ${err instanceof Error ? err.message : err}`);
+    const waiting = [...unread];
+    const readNext = async (): Promise<void> => {
+      for (let row = waiting.shift(); row; row = waiting.shift()) {
+        // Each on its own: one that cannot be read or stored must not hide what the next ones hold.
+        try {
+          await this._readEnding(reader, row, block);
+        } catch (err) {
+          debugWarn(`[TotalBudget] Could not read and store how channel ${row.sessionId.slice(0, 18)}... ended: ${err instanceof Error ? err.message : err}`);
+        }
       }
+    };
+    await Promise.all(Array.from({ length: READS_AT_ONCE }, readNext));
+  }
+
+  private async _readEnding(reader: BudgetChannelReader, row: StoredChannel, block: BlockRead): Promise<void> {
+    // By its hash: another RPC can have a different block of that number.
+    const state = classifyOnChainChannel(await reader.getSession(row.sessionId, block.hash));
+    this._readings.set(row.sessionId, { state, readAtSec: block.timeSec });
+    const closed = closedOnChain(state);
+    if (closed) {
+      await this._store(row, { finalCost: { deployment: this._deployment, settledAmount: closed.settledAmount.toString() } });
+    } else if (state.exists) {
+      // At once: the latest block may not be readable, or come from an RPC behind this one.
+      this._see(row.sessionId, state.channel.deposit);
+      if (this._holdsMoreThanStored(row)) await this._storeDeposit(row);
     }
   }
 
@@ -139,6 +167,13 @@ export class TotalBudget {
     return left > 0n ? left : 0n;
   }
 
+  /** The most `channelId`, or a new channel, may reserve. Throws while a channel of uncertain reserve is not closed for good. */
+  reserveRoom(channelId?: string): bigint {
+    const rows = this._channels();
+    this.requireKnownReserves(rows);
+    return this.room('reserve', channelId, rows);
+  }
+
   /** Throws while a channel of uncertain reserve is not closed for good. */
   requireKnownReserves(rows = this._channels()): void {
     const uncertain = this._uncertainChannel(rows);
@@ -147,7 +182,8 @@ export class TotalBudget {
       `Channel ${uncertain.sessionId.slice(0, 18)}... was opened by an older version or paid from elsewhere, so what it can still cost is unknown. `
       + 'The total budget allows no new reserve until that channel is closed and the close is final on the chain. '
       + 'Close it with "antseed buyer channels close", or, when it is not active here or the seller does not answer, '
-      + 'with "antseed buyer channels request-close" and then "withdraw" from the authorized wallet',
+      + 'with "antseed buyer channels request-close" and then "withdraw". Those two sign with the buyer wallet: '
+      + 'if another wallet is the authorized one, call requestClose and then withdraw on the Channels contract from that wallet',
       'buyer-budget-too-low',
     );
   }
@@ -190,12 +226,18 @@ export class TotalBudget {
     return rows.find((row) => hasUncertainReserve(row) && this._finalCost(row) === undefined);
   }
 
-  /** What a retired channel that can never move money again cost. One the chain never had is judged by the deadline its row has now. */
+  /**
+   * What a channel that can never move money again cost. One the chain never
+   * had is judged by the deadline its row has now, and only once retired: that
+   * is not stored, because a wrong chain or contract would show the same.
+   */
   private _finalCost(row: StoredChannel): bigint | undefined {
-    const reading = row.status === CHANNEL_STATUS.ACTIVE ? undefined : this._readings.get(row.sessionId);
+    if (row.finalCost?.deployment === this._deployment) return BigInt(row.finalCost.settledAmount);
+    const reading = this._readings.get(row.sessionId);
     const closure = reading && closureFromChain(row, reading);
     if (!closure) return undefined;
-    return closure.status === CHANNEL_STATUS.GHOST ? 0n : closure.settledAmount;
+    if (closure.status === CHANNEL_STATUS.GHOST) return row.status === CHANNEL_STATUS.ACTIVE ? undefined : 0n;
+    return closure.settledAmount;
   }
 }
 

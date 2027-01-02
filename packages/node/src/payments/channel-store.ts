@@ -397,6 +397,7 @@ export class ChannelStore {
         highestReserveAmount: channel.highestReserveAmount,
         reserveUncertain: channel.reserveUncertain,
         replacedReserve: channel.replacedReserve ?? undefined,
+        finalCost: channel.finalCost ?? undefined,
         oneOffVideoJob: channel.oneOffVideoJob,
         workerCreditDue: channel.workerCreditDue,
         channelsAddress: channel.channelsAddress,
@@ -934,11 +935,16 @@ export class ChannelStore {
       if (held) db.exec('ROLLBACK');
       db.exec(capped ? 'BEGIN EXCLUSIVE' : share);
     } catch (err) {
-      try {
-        // A refused upgrade shares again, unless another buyer took the directory alone meanwhile.
-        if (!held) throw err;
-        db.exec(share);
-      } catch {
+      let shared = false;
+      if (held) {
+        try {
+          db.exec(share);
+          shared = true;
+        } catch {
+          // Another buyer took the directory alone meanwhile.
+        }
+      }
+      if (!shared) {
         db.close();
         this._buyerLock = null;
       }

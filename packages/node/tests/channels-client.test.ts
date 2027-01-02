@@ -42,6 +42,7 @@ describe('ChannelsClient getFinalizedBlock', () => {
     rpcUrl: first.url, fallbackRpcUrls: fallbacks.map((rpc) => rpc.url), contractAddress: CONFIGURED_ADDRESS, evmChainId: 31337,
   });
   const channelId = '0x' + 'ab'.repeat(32);
+  const canonical = (blockHash: string): object => ({ blockHash, requireCanonical: true });
 
   it('names the finalized block by its hash, and a channel is read as of exactly that block', async () => {
     const rpc = await backend('aa', 300_000n);
@@ -49,7 +50,7 @@ describe('ChannelsClient getFinalizedBlock', () => {
     const block = await client.getFinalizedBlock();
     expect(block).toEqual({ number: 1234, hash: rpc.block.hash, timeSec: 1_700_000_000 });
     await expect(client.getSession(channelId, block.hash)).resolves.toMatchObject({ deposit: 300_000n, status: 1 });
-    expect(rpc.asked).toEqual([['eth_getBlockByNumber', 'finalized'], ['eth_call', rpc.block.hash]]);
+    expect(rpc.asked).toEqual([['eth_getBlockByNumber', 'finalized'], ['eth_call', canonical(rpc.block.hash)]]);
   });
 
   it('takes no answer of a fallback that has another block at that height', async () => {
@@ -59,9 +60,15 @@ describe('ChannelsClient getFinalizedBlock', () => {
     expect(hash).toBe(first.block.hash);
     first.callsFail = true;
     await expect(client.getSession(channelId, hash)).rejects.toThrow();
-    expect(second.asked).toEqual([['eth_call', hash]]);
+    expect(second.asked).toEqual([['eth_call', canonical(hash)]]);
     first.callsFail = false;
     await expect(client.getSession(channelId, hash)).resolves.toMatchObject({ deposit: 300_000n });
+  });
+
+  it('asks the next backend that has the block when the first one fails', async () => {
+    const [first, second] = [await backend('aa', 300_000n), await backend('aa', 300_000n)];
+    first.callsFail = true;
+    await expect(clientOf(first, second).getSession(channelId, first.block.hash)).resolves.toMatchObject({ deposit: 300_000n });
   });
 
   it.each([null, { number: 1234, hash: null, timestamp: 1_700_000_000 }])('fails when the finalized block cannot be read: %j', async (block) => {

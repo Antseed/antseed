@@ -4,7 +4,7 @@ import { AbiCoder, id } from 'ethers';
 /** One block: what an RPC that has it says of every channel there. */
 export interface RpcBlock { number: number; hash: string; timeSec: number; channel: { buyer: string; deposit: bigint; settled: bigint; status: number } }
 
-/** A JSON-RPC endpoint that has one finalized block. It answers an `eth_call` as of that block, by number or by hash, and fails one of a block it does not have. */
+/** A JSON-RPC endpoint that has one finalized block. It answers an `eth_call` as of that block, by number or by the hash in the form of EIP-1898, and fails one of a block it does not have, or that names the bare hash. */
 export class ChannelRpc {
   /** The `[method, last parameter]` of each block or channel read asked for. */
   readonly asked: Array<[string, unknown]> = [];
@@ -52,7 +52,9 @@ export class ChannelRpc {
     if (!call.data.startsWith(id('channels(bytes32)').slice(0, 10))) return { error: { code: 3, message: 'execution reverted' } };
     this.asked.push([method, tag]);
     if (this.callsFail) return { error: { code: -32000, message: 'rate limited' } };
-    if (tag !== hash && tag !== height) return { error: { code: -32000, message: `block not found: ${String(tag)}` } };
+    if (typeof tag === 'string' && tag.length === hash.length) return { error: { code: -32602, message: 'invalid argument 1: hex number > 64 bits' } };
+    const named = tag as { blockHash?: string; requireCanonical?: boolean };
+    if (tag !== height && !(named.blockHash === hash && named.requireCanonical === true)) return { error: { code: -32000, message: 'header not found' } };
     return { result: AbiCoder.defaultAbiCoder().encode(
       ['address', 'address', 'uint128', 'uint128', 'bytes32', 'uint256', 'uint256', 'uint256', 'uint8'],
       [channel.buyer, `0x${'22'.repeat(20)}`, channel.deposit, channel.settled, `0x${'00'.repeat(32)}`, 0, 0, 0, channel.status],

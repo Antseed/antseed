@@ -548,6 +548,11 @@ export class BuyerPaymentManager {
   private readonly _pendingReserveAuth = new Map<string, PendingReserveAuthorization>();
   /** channelId -> the highest deposit the chain showed (see `seeDeposit`), also when it could not be stored. */
   private readonly _seenDeposits = new Map<string, bigint>();
+  /** channelId -> the highest of them and when it was last seen, in ms. One stored earlier counts as seen when this buyer started. */
+  private readonly _depositSights = new Map<string, { deposit: bigint; at: number }>();
+  private readonly _startedAt = Date.now();
+  /** channelId -> what a channel holds whose highest deposit was reorganized away (see `lowerChannelDeposit`). */
+  private readonly _loweredDeposits = new Map<string, bigint>();
   /**
    * `${sellerPeerId}\n${protocol}\n${jobId}` -> billing of an accepted video
    * that has not been delivered yet. Its price is signed only after the buyer
@@ -582,8 +587,10 @@ export class BuyerPaymentManager {
       this._budget = new TotalBudget(
         config.maxTotalBudgetUsdc,
         () => channelStore.getBuyerPaymentChannels!(identity.wallet.address),
-        (row, deposit) => this.whileOpen(() => this._commitAuthorization(row, { highestReserveAmount: deposit.toString() })),
+        (row, fields) => this.whileOpen(() => this._commitAuthorization(row, fields)),
         this._seenDeposits,
+        (channelId, deposit) => this.seeChannelDeposit(channelId, deposit),
+        `${config.chainId}:${config.channelsContractAddress.toLowerCase()}`,
       );
     }
     this._channelsDomain = makeChannelsDomain(config.chainId, config.channelsContractAddress);
@@ -1403,9 +1410,9 @@ export class BuyerPaymentManager {
       );
     }
 
-    // The highest deposit seen counts also when it could not be stored.
+    // The highest deposit seen counts also when it could not be stored, but not once it was reorganized away.
     const depositCap = (): bigint | undefined => (maxCumulative && raiseToDeposit
-      ? maxOf([maxCumulative, BigInt(session.confirmedReserveAmount ?? '0'), this._seenDeposits.get(session.sessionId) ?? 0n])
+      ? this._loweredDeposits.get(session.sessionId) ?? maxOf([maxCumulative, this.getChannelDeposit(session)])
       : maxCumulative);
     const cap = depositCap();
     const signedCumulative = this._cumulativeAmount.get(sellerPeerId) ?? BigInt(session.authMax);
@@ -1564,15 +1571,18 @@ export class BuyerPaymentManager {
       if (!earlier) return null;
       const confirmed = maxOf([BigInt(earlier.confirmedReserveAmount ?? '0'), BigInt(row.confirmedReserveAmount ?? '0')]);
       return {
-        ...earlier,
-        confirmedReserveAmount: confirmed.toString(),
-        reserveAuthPending: earlier.reserveAuthPending === true && confirmed < BigInt(earlier.reserveMaxAmount ?? '0'),
-        replacedReserve: null,
+        fields: {
+          ...earlier,
+          confirmedReserveAmount: confirmed.toString(),
+          reserveAuthPending: earlier.reserveAuthPending === true && confirmed < BigInt(earlier.reserveMaxAmount ?? '0'),
+          replacedReserve: null,
+        },
+        afterWrite: () => {
+          this._pendingReserveAuth.delete(session.peerId);
+          this._hydrateReserve(this._channelStore.getChannel(session.sessionId)!);
+          restored = true;
+        },
       };
-    }, undefined, () => {
-      this._pendingReserveAuth.delete(session.peerId);
-      this._hydrateReserve(this._channelStore.getChannel(session.sessionId)!);
-      restored = true;
     }));
     return restored;
   }
@@ -1583,36 +1593,32 @@ export class BuyerPaymentManager {
     if (!session || this._closed) return;
 
     const seen = this.seeChannelDeposit(session.sessionId, onChainAmount);
-    let deposit = seen;
-    let pending: PendingReserveAuthorization | undefined;
-    let applied = false;
     await this.whileOpen(() => this._commitAuthorization(session, (stored) => {
       // A channel's deposit only grows: a read below the deposit already
       // confirmed comes from an RPC behind the chain, not from the chain.
-      deposit = maxOf([seen, BigInt(stored.confirmedReserveAmount ?? '0')]);
-      pending = this._pendingReserveAuth.get(sellerPeerId);
-      applied = pending != null && deposit >= pending.maxAmount;
+      const deposit = maxOf([seen, BigInt(stored.confirmedReserveAmount ?? '0')]);
+      const pending = this._pendingReserveAuth.get(sellerPeerId);
+      const applied = pending != null && deposit >= pending.maxAmount;
       return {
-        reserveAuthPending: pending != null && !applied,
-        confirmedReserveAmount: deposit.toString(),
-        updatedAt: Date.now(),
+        fields: { reserveAuthPending: pending != null && !applied, confirmedReserveAmount: deposit.toString(), updatedAt: Date.now() },
+        afterWrite: () => {
+          // The chain is authoritative even when it is ahead of our latest locally
+          // persisted authorization (for example after recovery on another device).
+          // A pending top-up the read has not seen yet keeps the ceiling
+          // topUpReserve gave it; the read only says what is confirmed so far.
+          // Dropping the ceiling below it left the buyer unable to sign for work
+          // already served past the old deposit, once the top-up had landed.
+          const ceiling = this._getCeiling(sellerPeerId);
+          this._currentReserveCeiling.set(sellerPeerId, pending != null && !applied && ceiling > deposit ? ceiling : deposit);
+          if (!pending || !applied) return;
+          this._pendingReserveAuth.delete(sellerPeerId);
+          // An initial ReserveAuth can land on-chain immediately before the browser
+          // crashes and lose its AuthAck. The authoritative channel read is an
+          // equivalent confirmation and must reopen signing before the first
+          // post-reload request is allowed through.
+          if (pending.confirmedAmount === 0n) this._confirmedPeers.add(sellerPeerId);
+        },
       };
-    }, undefined, () => {
-      // The chain is authoritative even when it is ahead of our latest locally
-      // persisted authorization (for example after recovery on another device).
-      // A pending top-up the read has not seen yet keeps the ceiling
-      // topUpReserve gave it; the read only says what is confirmed so far.
-      // Dropping the ceiling below it left the buyer unable to sign for work
-      // already served past the old deposit, once the top-up had landed.
-      const ceiling = this._getCeiling(sellerPeerId);
-      this._currentReserveCeiling.set(sellerPeerId, pending != null && !applied && ceiling > deposit ? ceiling : deposit);
-      if (!pending || !applied) return;
-      this._pendingReserveAuth.delete(sellerPeerId);
-      // An initial ReserveAuth can land on-chain immediately before the browser
-      // crashes and lose its AuthAck. The authoritative channel read is an
-      // equivalent confirmation and must reopen signing before the first
-      // post-reload request is allowed through.
-      if (pending.confirmedAmount === 0n) this._confirmedPeers.add(sellerPeerId);
     })).catch(async (err: unknown) => {
       // At once: what the caller does next may need the chain, and a restart forgets it.
       await this.storeSeenDeposits();
@@ -1730,17 +1736,16 @@ export class BuyerPaymentManager {
    * fields go over the row as it is stored by then, one commit at a time: a
    * store may show a commit only once it resolves, and a copy read before that
    * would undo a signed spend or reserve. `fields` may be worked out from that
-   * row, or be null to store nothing. `adopt` follows the stored write in memory,
-   * before the next commit, while the channel is live; what it returns is
-   * stored in the same turn, over the reserve from before this commit, and has
-   * already taken effect when that fails. Runs within `whileOpen`, so that what
+   * row, or be null to store nothing. `afterWrite` follows the stored write in
+   * memory, before the next commit, while the channel is live; what it returns
+   * is stored in the same turn, over the reserve from before this commit, and
+   * has already taken effect when that fails. Runs within `whileOpen`, so that what
    * a closed buyer had begun to sign is still stored.
    */
   private async _commitAuthorization(
     channel: StoredChannel,
-    fields: Partial<StoredChannel> | ((stored: StoredChannel) => Partial<StoredChannel> | null),
+    fields: Partial<StoredChannel> | ((stored: StoredChannel) => { fields: Partial<StoredChannel>; afterWrite: () => Partial<StoredChannel> | void } | null),
     metadata?: SpendingAuthMetadata,
-    adopt?: () => Partial<StoredChannel> | void,
   ): Promise<void> {
     await this._inTurn(channel.sessionId, async () => {
       const stored = this._channelStore.getChannel(channel.sessionId);
@@ -1748,14 +1753,15 @@ export class BuyerPaymentManager {
         withHighestReserve({ ...(row ?? channel), ...changed }, stored),
         metadata ?? (row ? this._channelStore.getChannelMetadata(row) : this._metadata.get(channel.peerId)),
       );
-      const changed = typeof fields === 'function' ? fields(stored ?? channel) : fields;
-      if (!changed) return;
+      const commit = typeof fields === 'function' ? fields(stored ?? channel) : { fields, afterWrite: undefined };
+      if (!commit) return;
+      const { fields: changed, afterWrite } = commit;
       // A higher spend was stored first: it stays, with its own signature.
       if (stored && changed.authMax !== undefined && BigInt(changed.authMax) < BigInt(stored.authMax)) return;
       await write(changed, stored);
       // Retired during the write, which may have brought the row back as it was.
-      if (!adopt || !this._isLive(channel) || this._statusToRepeat.has(channel.sessionId)) return;
-      const more = adopt();
+      if (!afterWrite || !this._isLive(channel) || this._statusToRepeat.has(channel.sessionId)) return;
+      const more = afterWrite();
       if (!more) return;
       await write(more, this._channelStore.getChannel(channel.sessionId)).catch((err: unknown) => {
         debugWarn(`[BuyerPayment] Could not store whether a reserve was sent on channel ${channel.sessionId.slice(0, 18)}...: ${err instanceof Error ? err.message : err}`);
@@ -1823,37 +1829,9 @@ export class BuyerPaymentManager {
     const current = this._isLive(session) ? this._channelStore.getChannel(session.sessionId) : null;
     if (!current) return false;
     const metadata = this._sanitizeMetadata(this._metadata.get(sellerPeerId));
-    let before: Partial<StoredChannel> | undefined;
     let refusal: unknown;
     let sent = false;
-    // Checked and sent in the turn of its write: no other commit comes in between.
-    await this._commitAuthorization(current, (row) => {
-      if (options.obsolete?.()) return null;
-      const earlier = reserveFieldsOf(row);
-      before = { ...earlier, replacedReserve: row.replacedReserve };
-      return {
-        deadline: pending.deadline,
-        latestBuyerSig: pending.signature,
-        reserveSalt: pending.salt,
-        ...(options.initialReserveAmount !== undefined
-          ? { initialReserveAmount: options.initialReserveAmount }
-          : {}),
-        reserveMaxAmount: pending.maxAmount.toString(),
-        latestReserveAuthSig: pending.signature,
-        latestReserveDeadline: pending.deadline,
-        reserveAuthPending: true,
-        confirmedReserveAmount: confirmedBeside(pending, row).toString(),
-        // One replayed that may never have been sent still goes back to what it replaced.
-        replacedReserve: this._budget ? (options.obsolete && row.replacedReserve) || earlier : null,
-        updatedAt: Date.now(),
-      };
-    }, undefined, () => {
-      try {
-        this._budget?.requireRoom('reserve', session.sessionId, pending.maxAmount);
-      } catch (err) {
-        refusal = err;
-        return before;
-      }
+    const send = (): void => {
       this._pendingReserveAuth.set(sellerPeerId, pending);
       // Replaying an initial reserve requires a fresh AuthAck. A top-up does not:
       // current sellers only acknowledge the initial/recovered channel, while
@@ -1870,8 +1848,41 @@ export class BuyerPaymentManager {
         reserveDeadline: pending.deadline,
       });
       this._currentReserveCeiling.set(sellerPeerId, pending.maxAmount);
-      sent = true;
-      return this._budget ? { replacedReserve: null } : undefined;
+    };
+    // Checked and sent in the turn of its write: no other commit comes in between.
+    await this._commitAuthorization(current, (row) => {
+      if (options.obsolete?.()) return null;
+      const earlier = reserveFieldsOf(row);
+      const afterWrite = (): Partial<StoredChannel> | void => {
+        try {
+          this._budget?.requireRoom('reserve', session.sessionId, pending.maxAmount);
+        } catch (err) {
+          refusal = err;
+          return { ...earlier, replacedReserve: row.replacedReserve };
+        }
+        send();
+        sent = true;
+        if (this._budget) return { replacedReserve: null };
+      };
+      return {
+        fields: {
+          deadline: pending.deadline,
+          latestBuyerSig: pending.signature,
+          reserveSalt: pending.salt,
+          ...(options.initialReserveAmount !== undefined
+            ? { initialReserveAmount: options.initialReserveAmount }
+            : {}),
+          reserveMaxAmount: pending.maxAmount.toString(),
+          latestReserveAuthSig: pending.signature,
+          latestReserveDeadline: pending.deadline,
+          reserveAuthPending: true,
+          confirmedReserveAmount: confirmedBeside(pending, row).toString(),
+          // One replayed that may never have been sent still goes back to what it replaced.
+          replacedReserve: this._budget ? (options.obsolete && row.replacedReserve) || earlier : null,
+          updatedAt: Date.now(),
+        },
+        afterWrite,
+      };
     });
     if (refusal) throw refusal;
     return sent || this._isLive(session);
@@ -2249,15 +2260,17 @@ export class BuyerPaymentManager {
     // no dedicated acknowledgement. Top-ups remain pending until an on-chain
     // session read observes their ceiling.
     if (pending?.confirmedAmount === 0n) {
-      let confirmed = pending.maxAmount;
       await this.whileOpen(() => this._commitAuthorization(session, (stored) => {
         // A chain read, or a newer authorization, was stored first.
         if (this._pendingReserveAuth.get(sellerPeerId) !== pending) return null;
-        confirmed = maxOf([pending.maxAmount, BigInt(stored.confirmedReserveAmount ?? '0')]);
-        return { reserveAuthPending: false, confirmedReserveAmount: confirmed.toString(), updatedAt: Date.now() };
-      }, undefined, () => {
-        this._currentReserveCeiling.set(sellerPeerId, confirmed);
-        this._pendingReserveAuth.delete(sellerPeerId);
+        const confirmed = maxOf([pending.maxAmount, BigInt(stored.confirmedReserveAmount ?? '0')]);
+        return {
+          fields: { reserveAuthPending: false, confirmedReserveAmount: confirmed.toString(), updatedAt: Date.now() },
+          afterWrite: () => {
+            this._currentReserveCeiling.set(sellerPeerId, confirmed);
+            this._pendingReserveAuth.delete(sellerPeerId);
+          },
+        };
       }));
     }
     debugLog(`[BuyerPayment] AuthAck confirmed: channel=${session.sessionId.slice(0, 18)}...`);
@@ -3524,13 +3537,35 @@ export class BuyerPaymentManager {
   async reserveBudgetLeft(channelId?: string): Promise<bigint | null> {
     if (!this._budget) return null;
     await this._budget.refresh();
-    this._budget.requireKnownReserves();
-    return this._budget.room('reserve', channelId);
+    return this._budget.reserveRoom(channelId);
   }
 
   /** Remember a deposit the chain showed, and return the highest one seen of the channel. It counts from now on; `storeSeenDeposits` stores it. */
   seeChannelDeposit(channelId: string, deposit: bigint): bigint {
-    return seeDeposit(this._seenDeposits, channelId, deposit);
+    const highest = seeDeposit(this._seenDeposits, channelId, deposit);
+    if (deposit === highest) this._depositSights.set(channelId, { deposit, at: Date.now() });
+    if (deposit > (this._loweredDeposits.get(channelId) ?? deposit)) this._loweredDeposits.set(channelId, deposit);
+    return highest;
+  }
+
+  /** What the channel holds: the highest deposit known, unless it was reorganized away. */
+  getChannelDeposit(channel: StoredChannel): bigint {
+    return this._loweredDeposits.get(channel.sessionId)
+      ?? maxOf([BigInt(channel.confirmedReserveAmount ?? '0'), this._seenDeposits.get(channel.sessionId) ?? 0n]);
+  }
+
+  /**
+   * Take a lower deposit, read from the block made at `blockTimeSec`, for what
+   * the channel holds. Only when that block is newer than the last sight of the
+   * higher one, which was reorganized away then: an older one is from an RPC
+   * behind the chain. A total budget keeps counting the higher one, because its
+   * top-up can land again.
+   */
+  lowerChannelDeposit(channel: StoredChannel, deposit: bigint, blockTimeSec: number): void {
+    const known = this.getChannelDeposit(channel);
+    const sight = this._depositSights.get(channel.sessionId);
+    const seenAt = sight && sight.deposit >= known ? sight.at : this._startedAt;
+    if (deposit < known && blockTimeSec * 1000 > seenAt) this._loweredDeposits.set(channel.sessionId, deposit);
   }
 
   /** With a total budget: store the deposits seen that an earlier write failed to, before a check that needs the chain can fail. */
@@ -3767,10 +3802,10 @@ export class BuyerPaymentManager {
     if (!state.confirmed) {
       const channel = this._channelStore.getChannel(channelId);
       if (channel) {
-        await (this._updateChannel(channel, {
+        await this._updateChannel(channel, {
           reserveAuthPending: false,
           confirmedReserveAmount: channel.reserveMaxAmount ?? state.price.toString(),
-        }).pending ?? this._channelStore.flush?.());
+        }).pending;
       }
       // Re-checked after the flush: an AuthAck and an on-chain confirmation
       // can both get here.
